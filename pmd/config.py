@@ -29,6 +29,8 @@ class Config:
     claude_model: str | None = None
     claude_effort: str | None = None
     codex_effort: str | None = None
+    git_name: str = ""
+    git_email: str = ""
 
     @property
     def db_path(self) -> Path:
@@ -60,4 +62,6 @@ def load(path: Path | None = None) -> Config:
         claude_model=raw.get("claude_model") or None,
         claude_effort=raw.get("claude_effort") or None,
         codex_effort=raw.get("codex_effort") or None,
+        git_name=str(raw.get("git_name") or "").strip(),
+        git_email=str(raw.get("git_email") or "").strip(),
     )

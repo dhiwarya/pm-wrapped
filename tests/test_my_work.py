@@ -186,7 +186,7 @@ def test_source_modes_and_controls_are_audited(conn, source):
     assert work.my_prs(conn)["items"][0]["agent_mode"] == "OFF"
     conn.execute("UPDATE source_agent SET mode = 'ASK' WHERE source_id = ?", (sid,))
     run("pulls", 15)
-    assert work.my_prs(conn)["items"][0]["turn"] == "AGENT"
+    assert work.my_prs(conn)["items"][0]["turn"] == "OWNER"  # Write credentials are absent.
     conn.execute("INSERT INTO work_control(source_id, kind, number, control, at) VALUES (?, 'PR', 12, 'PAUSED', ?)",
                  (sid, WED.isoformat()))
     run("pulls", 30)

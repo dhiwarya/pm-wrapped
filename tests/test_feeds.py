@@ -349,9 +349,29 @@ def test_migration_marks_existing_digest_snapshots_daily():
                      (records.stamp(WED), records.stamp(WED)))
         conn.execute("INSERT INTO digest(snapshot_id, day, text, cards) VALUES (2, ?, 'Invented', '[]')",
                      (WED.date().isoformat(),))
-        assert db.migrate(conn) == [7, 8]
+        assert db.migrate(conn) == [7, 8, 9]
         assert [r[0] for r in conn.execute("SELECT feed FROM run ORDER BY id")] == ["BASELINE", "BASELINE"]
         assert [r[0] for r in conn.execute("SELECT daily FROM snapshot ORDER BY id")] == [0, 1]
+
+
+def test_pulls_feed_invokes_work_after_snapshot_publication(config, conn, monkeypatch):
+    from pmd.work import loop
+
+    mock, factory, _, _ = setup_linked(conn, monkeypatch)
+    calls = []
+
+    def run_tick(db, settings, run_id, *, now, observed, github_factory):
+        with exclusive(config.data_dir / "locks" / "snapshot.lock", "test the released snapshot lock"):
+            assert db.execute("SELECT result FROM run WHERE id = ?", (run_id,)).fetchone()[0] == "OK"
+            assert db.execute("SELECT 1 FROM current_snapshot").fetchone()
+        assert settings == config and github_factory is factory
+        calls.append((run_id, {number for _, number in observed}))
+        return ""
+
+    monkeypatch.setattr(loop, "run_tick", run_tick)
+    result = controller.feed(config, "pulls", trigger="hand", now=WED, github_factory=factory)
+    assert result.result == "OK"
+    assert calls == [(result.run_id, {entry["pr"]["number"] for entry in mock["pulls"]})]
 
 
 def test_digest_uses_pull_readiness_from_the_snapshot_it_freezes(config, conn, client, monkeypatch):

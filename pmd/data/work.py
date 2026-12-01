@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
+from datetime import UTC, datetime
 from urllib.parse import quote
 
 from ..adapters.links import endpoints, identity, item_url
@@ -14,7 +15,7 @@ from .db import transaction
 INPUT_FIELDS = {"reviews": "REVIEW", "review_comments": "REVIEW_COMMENT", "comments": "COMMENT"}
 ITEM_FIELDS = ("source_id", "kind", "number", "title", "url", "author_raw", "github_state", "draft", "base", "head",
                "head_sha", "merge_state", "checks_state", "review_state", "state", "turn", "turn_person_id", "checked_at", "details")
-WORK_WRITES = {"upsert_item", "insert_events", "replace_links", "log_request", "update_item"}
+WORK_WRITES = {"upsert_item", "insert_events", "replace_links", "log_request", "update_item", "mark_handled", "refresh_pr_turn"}
 
 
 def owner_logins(conn):
@@ -107,9 +108,13 @@ def replace_links(conn, items, links, at, *, removed=()):
             conn.execute(f"INSERT INTO work_link ({', '.join(data)}) VALUES ({', '.join(':' + key for key in data)})", data)
 
 
-def log_request(conn, *, tick_id, method, host, path, status, at):
-    conn.execute("INSERT INTO work_request(tick_id, method, host, path, status, at) VALUES (?, ?, ?, ?, ?, ?)",
-                 (tick_id, method, host, path, status, at))
+def stamp(moment=None):
+    return (moment or datetime.now(UTC)).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def log_request(conn, *, tick_id=None, action_id=None, method, host, path, status, at=None):
+    conn.execute("INSERT INTO work_request(tick_id, action_id, method, host, path, status, at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                 (tick_id, action_id, method, host, path, status, at or stamp()))
 
 
 def _events(conn, item_id):
@@ -133,6 +138,69 @@ def _team(conn, project_id):
         "SELECT a.*, pp.person_id AS team FROM person_alias a LEFT JOIN project_person pp "
         "ON pp.person_id = a.person_id AND pp.project_id = ? WHERE a.kind = 'GITHUB'", (project_id,),
     )}
+
+
+def agent_item(conn, item_id):
+    row = conn.execute("""
+        SELECT w.*, s.key AS source_key, s.github_repo AS repository, s.project_id,
+               a.mode, a.check_command, a.check_network, a.protected_paths, a.branch_prefix,
+               coalesce(a.max_lines, 200) AS max_lines, coalesce(a.max_files, 10) AS max_files
+        FROM work_item w JOIN source s ON s.id = w.source_id
+        JOIN project p ON p.id = s.project_id JOIN source_agent a ON a.source_id = s.id
+        WHERE w.id = ? AND w.github_state = 'OPEN' AND s.enabled AND p.state = 'ACTIVE'
+          AND a.mode IN ('ASK', 'AUTO') AND s.github_repo <> ''
+    """, (item_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def setting(conn, key, default=None):
+    row = conn.execute("SELECT value FROM setting WHERE key = ?", (key,)).fetchone()
+    return row[0] if row else default
+
+
+def agent_control(conn, item):
+    return state.controls(_controls(conn, item), paused=setting(conn, "agent_paused", "0").lower() in
+                          ("1", "true", "on", "yes"))
+
+
+def agent_events(conn, item):
+    # Trust can change between polling and delivery. Use the current hand data.
+    team = _team(conn, item["project_id"])
+    owners, _ = owner_logins(conn)
+    sent = {row[0] for row in conn.execute("""
+        SELECT r.sent_url FROM work_reply r JOIN agent_action a ON a.id = r.action_id
+        WHERE a.work_item_id = ? AND r.sent_url <> ''
+    """, (item["id"],))}
+    for event in _events(conn, item["id"]):
+        actor = event["actor_raw"].lower()
+        yield dict(event, trusted=actor in owners or team.get(actor, (None, False))[1], agent_reply=event["url"] in sent)
+
+
+def mark_handled(conn, action_id, event_ids):
+    conn.executemany("UPDATE work_event SET handled_by_action_id = ? WHERE id = ? AND handled_by_action_id IS NULL",
+                     ((action_id, event_id) for event_id in event_ids))
+
+
+def refresh_pr_turn(conn, item, *, at, mode):
+    details = json.loads(item["details"])
+    pr = dict(state=item["github_state"], draft=item["draft"], review_state=item["review_state"],
+              checks_state=item["checks_state"], merge_status=details.get("merge_status", "unknown"),
+              ci_unread=details.get("ci_unread", False), approved_head=details.get("approved_head", False))
+    owners, _ = owner_logins(conn)
+    events = [e for e in agent_events(conn, item) if e["actor_raw"].lower() not in owners
+              and not e["agent_reply"] and e["github_id"] not in details.get("deleted_inputs", ())]
+    actions = [dict(row) for row in conn.execute("SELECT * FROM agent_action WHERE work_item_id = ?", (item["id"],))]
+    result = state.pr_state(pr, events=events, escalations=_open_escalations(conn, item["id"]), actions=actions,
+                            reviews=details.get("reviewers", ()), control=agent_control(conn, item), mode=mode)
+    turn_person = None
+    if result.turn == "OWNER":
+        turn_person = setting(conn, "owner_person_id")
+    elif result.reviewer:
+        turn_person = _team(conn, item["project_id"]).get(result.reviewer.lower(), (None, False))[0]
+    details["turn_reviewer"] = result.reviewer
+    conn.execute("UPDATE work_item SET state = ?, turn = ?, turn_person_id = ?, details = ?, "
+                 "changed_at = CASE WHEN state <> ? THEN max(changed_at, ?) ELSE changed_at END WHERE id = ?",
+                 (result.state, result.turn, turn_person, json.dumps(details), result.state, at, item["id"]))
 
 
 def _observed_events(item, previous, payload, team, owners):
@@ -189,6 +257,12 @@ def _stale_escalations(conn, item, item_id, events, deleted, control, closing_pr
         context = json.loads(escalation["context"])
         kind = escalation["kind"]
         head = context.get("head_sha") or escalation["start_sha"]
+        if control["owner_takes"] and conn.execute("""
+            SELECT 1 FROM escalation_answer WHERE escalation_id = ?
+              AND replace(lower(trim(choice)), '’', '''') = 'i''ll do it myself'
+        """, (escalation["id"],)).fetchone():
+            conn.execute("UPDATE escalation SET state = 'ANSWERED', closed_at = ? WHERE id = ?", (at, escalation["id"]))
+            continue
         stale = (item["github_state"] != "OPEN" or control["owner_takes"] or not item["active"]
                  or bool(_event_ids(escalation) & removed)
                  or ((kind == "APPROVE_PUSH" or escalation["action_kind"] == "RESOLVE_CONFLICT") and head
@@ -198,6 +272,10 @@ def _stale_escalations(conn, item, item_id, events, deleted, control, closing_pr
                  or (kind in ("PLAN", "CLOSE") and closing_pr is not None))
         if stale:
             conn.execute("UPDATE escalation SET state = 'STALE', closed_at = ? WHERE id = ?", (at, escalation["id"]))
+            conn.execute("""
+                UPDATE agent_action SET result = 'ABANDONED', ended_at = ?, summary = 'The prepared change is stale.'
+                WHERE id = ? AND result = 'PREPARED' AND prepared_sha <> ?
+            """, (at, escalation["action_id"], item["head_sha"]))
         else:
             remaining.append(escalation)
     return remaining
@@ -224,6 +302,9 @@ def update_item(conn, source, row, payload, kind, owners, reviews, at, *, closin
                "requested_teams": [team.get("name") or team.get("slug") for team in raw.get("requested_teams") or []],
                "closing_pr": closing_pr["item"] if closing_pr else None, "updated_at": raw.get("pmd_updated_at") or raw.get("updated_at") or "",
                "additions": raw.get("additions"), "deletions": raw.get("deletions"), "changed_files": raw.get("changed_files")}
+    if kind == "PR":
+        details.update(merge_status=row.get("merge_status", "unknown"), ci_unread=row.get("ci_unread", False),
+                       approved_head=row.get("approved_head", False))
     item = {"source_id": source["id"], "kind": kind, "number": number, "title": row["title"],
             "url": row["src_url"] or item_url(source["github_repo"], "ISSUE" if is_issue else "PR", number),
             "author_raw": (raw.get("user") or {}).get("login") or "", "github_state": github_state,
@@ -247,6 +328,11 @@ def update_item(conn, source, row, payload, kind, owners, reviews, at, *, closin
     if kind == "PR" and observed and "reviews" in payload:
         reviews_seen = {f"reviews:{r['id']}" for r in payload["reviews"] if r.get("id") and r.get("state") != "DISMISSED"}
         deleted.update(e["github_id"] for e in events if e["kind"] == "REVIEW" and e["github_id"] not in reviews_seen)
+    if kind == "PR":
+        seen = {f"{field}:{raw['id']}" for field in ("comments", "review_comments")
+                for raw in payload.get(field, ()) if raw.get("id")}
+        deleted.update(set(previous_details.get("deleted_inputs", ())) - seen)
+        details["deleted_inputs"] = sorted(deleted)
     escalations = _stale_escalations(conn, item, item_id, events, deleted, control, closing_pr, at)
     actions = [dict(a) for a in conn.execute("SELECT * FROM agent_action WHERE work_item_id = ? ORDER BY id DESC", (item_id,))]
     mode = _agent_mode(conn, source["id"])
@@ -264,7 +350,9 @@ def update_item(conn, source, row, payload, kind, owners, reviews, at, *, closin
                                            not_for_agent=choice in ("NOT_FOR_AGENT", "NOT_FOR_THE_AGENT") or bool(plan and plan["result"] == "NO_CHANGE"),
                                            control=control, mode=mode)
     elif kind == "PR":
-        live = [e for e in events if e["github_id"] not in deleted and e["actor_raw"].lower() not in owners]
+        scoped = {**item, "id": item_id, "project_id": source["project_id"]}
+        live = [e for e in agent_events(conn, scoped) if e["github_id"] not in deleted
+                and e["actor_raw"].lower() not in owners and not e["agent_reply"]]
         classification = state.pr_state(row, events=live, escalations=escalations, actions=actions, reviews=reviews,
                                         control=control, mode=mode)
     else:

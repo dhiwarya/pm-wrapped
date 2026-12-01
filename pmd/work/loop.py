@@ -1,0 +1,849 @@
+"""WK-3 through WK-7, after the pulls feed publishes its observations."""
+
+import json
+import math
+import re
+import sqlite3
+import time
+from contextlib import closing
+from datetime import timedelta
+from pathlib import Path
+
+from ..data import work
+from ..data.db import transaction
+from ..model import editor
+from ..run.lock import Busy, exclusive
+from ..sources.git import GitError, SECRET_NAME
+from ..sources.github import GitHubError, GitHubNotFound, login, read_token
+from . import decide, state
+from .actions import checks, conflict, review
+from .tree import BranchRefused, HeadMoved, WorkTree
+from .writer import GitHubWriter, PostError, WriteRefused, write_item, write_token_available
+
+ACTION_MODULE = {"RESOLVE_CONFLICT": conflict, "APPLY_INPUT": review, "FIX_CHECKS": checks}
+EDIT_ANSWER = {"do it this way", "change it", "try again with"}
+SELF_ANSWER = {"i'll do it myself", "i'll answer myself"}
+OPTIONS = {
+    "UNSURE": ["Do it this way: …", "I'll do it myself"],
+    "RULE": ["Do it this way: …", "Ignore this input", "I'll do it myself"],
+    "QUESTION": ["Send", "I'll answer myself"],
+    "APPROVE_PUSH": ["Push", "Change it: …", "Drop it"],
+    "CHECKS": ["Try again with: …", "I'll do it myself"],
+    "LIMIT": ["Wait for tomorrow", "Raise today's limit to …"],
+}
+
+
+def _safe_text(value):
+    return checks.TOKEN.sub(b"[redacted]", str(value).encode("utf-8", "replace")).decode()
+
+
+def _cents(amount):
+    return math.floor(amount * 100 + 1e-8) / 100
+
+
+def _json_file(path, value):
+    path.write_text(json.dumps(value, ensure_ascii=True, indent=2), encoding="utf-8")
+
+
+def _is_input_path(path):
+    return path == ".pmd-input" or path.startswith(".pmd-input/")
+
+
+def _merge_status(pr):
+    status = pr.get("mergeable_state") or "unknown"
+    if pr.get("mergeable") is False:
+        return "dirty"
+    return "unknown" if status == "clean" and pr.get("mergeable") is not True else status
+
+
+class WorkTick:
+    def __init__(self, conn, config, tick_id, now, github_factory, *, model=None, transport=None, tree_factory=WorkTree):
+        self.conn, self.config, self.tick_id = conn, config, tick_id
+        self.now, self.at = now, work.stamp(now)
+        self.deadline = time.monotonic() + 720
+        self.day = now.date()
+        self.start = work.stamp(now.replace(hour=0, minute=0, second=0, microsecond=0))
+        self.end = work.stamp(now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1))
+        self.github_factory = github_factory
+        self.token = read_token(config.data_dir / "secrets" / "github-token")
+        self.model = model
+        self.transport, self.tree_factory = transport, tree_factory
+
+    def read_client(self, action_id):
+        def log(method, host, path, status):
+            work.log_request(self.conn, tick_id=self.tick_id, action_id=action_id,
+                             method=method, host=host, path=path, status=status)
+        return closing(self.github_factory(self.token, log))
+
+    def budget(self):
+        daily = float(work.setting(self.conn, "agent_daily_budget_usd"))
+        raised = self.conn.execute("""
+            SELECT max(json_extract(context, '$.daily_budget_usd')) FROM escalation
+            WHERE kind = 'LIMIT' AND state = 'ANSWERED' AND json_extract(context, '$.limit_day') = ?
+        """, (self.day.isoformat(),)).fetchone()[0]
+        if raised is not None:
+            daily = max(daily, raised)
+        per_action = float(work.setting(self.conn, "agent_action_budget_usd"))
+        spent = self.conn.execute("SELECT coalesce(sum(model_cost), 0) FROM agent_action "
+                                  "WHERE started_at >= ? AND started_at < ?", (self.start, self.end)).fetchone()[0]
+        # Round down: Claude accepts a budget in cents.
+        return _cents(min(per_action, daily - spent))
+
+    def attempts(self, item, kind):
+        return self.conn.execute("""
+            SELECT count(*) FROM agent_action WHERE work_item_id = ? AND kind = ?
+              AND started_at >= ? AND started_at < ? AND check_result <> 'NOT_STARTED'
+        """, (item["id"], kind, self.start, self.end)).fetchone()[0]
+
+    def action(self, item, kind, events=(), answer=None):
+        return self.conn.execute("""
+            INSERT INTO agent_action(work_item_id, tick_id, kind, answers_event_ids, answers_escalation_id,
+                                     started_at, start_sha, branch)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
+        """, (item["id"], self.tick_id, kind, json.dumps([event["id"] for event in events]),
+              answer["id"] if answer else None, self.at, item["head_sha"], item["head"])).fetchone()[0]
+
+    def folder(self, action_id):
+        return self.config.data_dir / "actions" / str(action_id)
+
+    def start_artifacts(self, action_id):
+        folder = self.folder(action_id)
+        for subdir in ("input", "output"):
+            (folder / subdir).mkdir(parents=True, mode=0o700, exist_ok=True)
+        for name in ("action.log", "check.log", "diff.patch"):
+            (folder / name).touch(mode=0o600, exist_ok=True)
+        return folder
+
+    def note(self, action_id, message):
+        with (self.folder(action_id) / "action.log").open("a", encoding="utf-8") as log:
+            log.write(_safe_text(message) + "\n")
+
+    def finish(self, action_id, result, summary, *, check_result=None):
+        self.conn.execute("""
+            UPDATE agent_action SET result = ?, summary = ?, ended_at = ?,
+              check_result = coalesce(?, check_result) WHERE id = ?
+        """, (result, _safe_text(summary), work.stamp(), check_result, action_id))
+        self.note(action_id, f"{result} {summary}")
+
+    def escalate(self, item, action_id, kind, question, *, rule="", context=None, prepared="", choices=(), recommended=0):
+        details = {"head_sha": item["head_sha"], **(context or {})}
+        options = list(dict.fromkeys([*choices, *OPTIONS[kind]]))
+        if choices:
+            recommended = options.index(choices[recommended])
+        answer = self.conn.execute("SELECT answers_escalation_id FROM agent_action WHERE id = ?", (action_id,)).fetchone()
+        if answer and answer[0]:
+            self._close({"id": answer[0]})
+        row = self.conn.execute("SELECT * FROM escalation WHERE work_item_id = ? AND kind = ? AND state = 'OPEN'",
+                                (item["id"], kind)).fetchone()
+        if row:
+            prior = json.loads(row["context"])
+            cases = [*prior.get("cases", []), {"question": _safe_text(question), "rule": rule, **details}]
+            ids = set(prior.get("event_ids", ())) | set(details.get("event_ids", ()))
+            prior.update(cases=cases, event_ids=sorted(ids))
+            self.conn.execute("UPDATE escalation SET context = ? WHERE id = ?", (json.dumps(prior), row["id"]))
+            return
+        self.conn.execute("""
+            INSERT INTO escalation(work_item_id, action_id, kind, rule, question, context, options, recommended,
+                                   prepared, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (item["id"], action_id, kind, rule, _safe_text(question), json.dumps(details), json.dumps(options),
+              recommended, prepared, work.stamp()))
+
+    def _stacked(self, item):
+        return self.conn.execute("""
+            SELECT 1 FROM work_link l LEFT JOIN work_item below
+              ON below.source_id = l.to_source_id AND below.kind = 'PR' AND below.number = l.to_number
+            LEFT JOIN current_snapshot cs ON 1 = 1
+            LEFT JOIN pr_state p ON p.snapshot_id = cs.snapshot_id AND p.source_id = l.to_source_id AND p.number = l.to_number
+            WHERE l.from_source_id = ? AND l.from_number = ? AND l.from_kind = 'PR' AND l.kind = 'STACKED_ON'
+              AND l.gone_at IS NULL AND (below.github_state = 'OPEN' AND below.merge_state = 'CONFLICT'
+                                        OR p.state = 'OPEN' AND p.merge_status = 'dirty')
+        """, (item["source_id"], item["number"])).fetchone() is not None
+
+    def _inputs(self, item, control):
+        owners, _ = work.owner_logins(self.conn)
+        return decide.pending_inputs(work.agent_events(self.conn, item), owners=owners, dismissed=control["dismissed"],
+                                     deleted=json.loads(item["details"]).get("deleted_inputs", ()))
+
+    def _close(self, escalation, state="ANSWERED"):
+        self.conn.execute("UPDATE escalation SET state = ?, closed_at = ? WHERE id = ? AND state = 'OPEN'",
+                          (state, work.stamp(), escalation["id"]))
+
+    def _answers(self, item):
+        return [dict(row) for row in self.conn.execute("""
+            SELECT e.*, a.choice, a.text FROM escalation e JOIN escalation_answer a ON a.escalation_id = e.id
+            WHERE e.work_item_id = ? AND e.state = 'OPEN' ORDER BY a.id
+        """, (item["id"],))]
+
+    def _pending_reply(self, item):
+        return self.conn.execute("""
+            SELECT a.* FROM agent_action a JOIN work_reply r ON r.action_id = a.id
+            WHERE a.work_item_id = ? AND a.result = 'PUSHED' AND r.sent_url IS NULL ORDER BY a.id LIMIT 1
+        """, (item["id"],)).fetchone()
+
+    def observed_items(self, observed):
+        for (source_id, number), payload in observed.items():
+            raw = self.conn.execute("SELECT id FROM work_item WHERE source_id = ? AND number = ? AND kind = 'PR'",
+                                    (source_id, number)).fetchone()
+            if not raw or not (item := work.agent_item(self.conn, raw["id"])):
+                continue
+            owners, _ = work.owner_logins(self.conn)
+            if login(payload["pr"].get("user")) not in owners:
+                continue
+            yield item, payload
+
+    def run(self, observed):
+        self._recover(observed)
+        candidates = []
+        for item, payload in self.observed_items(observed):
+            control = work.agent_control(self.conn, item)
+            events = self._inputs(item, control)
+            answers = self._answers(item)
+            pending = self._pending_reply(item)
+            waiting = self.conn.execute("""
+                SELECT 1 FROM escalation WHERE work_item_id = ?
+                  AND (state = 'OPEN' OR json_extract(context, '$.wait_day') = ?)
+            """, (item["id"], self.day.isoformat())).fetchone()
+            kind = decide.choose_action(item, events, has_answer=bool(answers), has_reply=bool(pending),
+                                        waiting=bool(waiting) or self._stacked(item), control=control)
+            if kind:
+                candidates.append((decide.ORDER[kind], item["id"], kind, item, payload, events, answers, pending))
+        limit = int(work.setting(self.conn, "agent_actions_per_tick"))
+        for _, _, kind, item, payload, events, answers, pending in sorted(candidates)[:max(0, limit)]:
+            if time.monotonic() >= self.deadline:
+                break
+            control = work.agent_control(self.conn, item)
+            if control["paused"] or control["owner_takes"]:
+                continue
+            if kind == "ANSWER":
+                self.answer(item, payload, events, answers[0])
+            elif kind == "SEND_REPLY":
+                self.retry_replies(item, dict(pending))
+            else:
+                self.act(item, payload, kind, events if kind == "APPLY_INPUT" else [])
+            if fresh := work.agent_item(self.conn, item["id"]):
+                work.refresh_pr_turn(self.conn, fresh, at=self.at, mode=fresh["mode"])
+
+    def _recover(self, observed):
+        # A process can die after recording the commit but before recording the
+        # push result. Only reconcile commits on which delivery was started.
+        for action in self.conn.execute("""
+            SELECT a.*, w.source_id, w.number FROM agent_action a JOIN work_item w ON w.id = a.work_item_id
+            WHERE a.result IS NULL AND w.kind = 'PR'
+        """).fetchall():
+            payload = observed.get((action["source_id"], action["number"]))
+            if not payload:
+                continue
+            self.start_artifacts(action["id"])
+            head = (payload["pr"].get("head") or {}).get("sha")
+            if action["prepared_sha"] and head == action["prepared_sha"]:
+                self.pushed(action, head)
+            else:
+                self.finish(action["id"], "FAILED", "The previous action ended before recording a result.")
+
+    def act(self, item, payload, kind, events, *, answer=None, owner_text=""):
+        action_id = self.action(item, kind, events, answer)
+        self.start_artifacts(action_id)
+        work.refresh_pr_turn(self.conn, item, at=self.at, mode=item["mode"])
+        self.note(action_id, f"{kind} at {item['head_sha']}")
+        try:
+            stopped = decide.blocked_before_action(
+                kind=kind, fork=not decide.pull_repository(payload["pr"], item["repository"]),
+                stacked=self._stacked(item), events=events, attempts=self.attempts(item, kind) - 1, budget=self.budget(),
+            )
+            if stopped:
+                escalation, rule, reason = stopped
+                self.finish(action_id, "ESCALATED", reason, check_result="NOT_STARTED")
+                self.escalate(item, action_id, escalation, reason, rule=rule, context={
+                    "event_ids": [e["id"] for e in events], "input_urls": [e["url"] for e in events],
+                })
+                return
+            if self._stacked(item):
+                self.finish(action_id, "NO_CHANGE", "Waiting for the lower PR to resolve its conflict.", check_result="NOT_STARTED")
+                return
+            write_item(self.conn, item["id"])
+            attempt = Attempt(self, action_id, item, events, kind)
+            attempt.run(payload, owner_text, answer)
+        except HeadMoved as exc:
+            self.finish(action_id, "ABANDONED", str(exc))
+        except BranchRefused as exc:
+            self.finish(action_id, "ESCALATED", str(exc))
+            self.escalate(item, action_id, "RULE", str(exc), rule="R-W3")
+        except (GitError, GitHubError, OSError, WriteRefused, ValueError) as exc:
+            self.finish(action_id, "FAILED", str(exc))
+            if kind == "FIX_CHECKS" and self.attempts(item, kind) >= 2:
+                self.escalate(item, action_id, "CHECKS", "Two attempts did not fix the checks.", rule="R-W8")
+
+    def _action_row(self, action_id):
+        row = self.conn.execute("SELECT * FROM agent_action WHERE id = ?", (action_id,)).fetchone()
+        return dict(row) if row else None
+
+    def answer(self, item, payload, events, escalation):
+        choice, sep, inline = escalation["choice"].partition(":")
+        choice = choice.strip().lower().replace("’", "'").replace("_", " ")
+        text = (escalation["text"] or (inline if sep else "")).strip()
+        kind = escalation["kind"]
+        action = self._action_row(escalation["action_id"])
+        context = json.loads(escalation["context"])
+        try:
+            if ((choice == "push" and kind == "APPROVE_PUSH")
+                    or (choice == "go ahead" and kind == "RULE" and escalation["rule"] == "R-W6 case 3")):
+                if choice == "go ahead":
+                    self._answer_rule(item, action, escalation)
+                else:
+                    self._answer_push(item, action, escalation)
+            elif choice == "drop it" and kind == "APPROVE_PUSH" and action:
+                self.tree_factory(self.config, item).remove()
+                self.finish(action["id"], "ABANDONED", "The owner dropped the prepared change.")
+                self._close(escalation)
+            elif choice in {"send", "send the drafted answer"} and kind == "QUESTION":
+                self._answer_question(item, escalation, context, text)
+            elif action and action["kind"] in ACTION_MODULE and (
+                (choice in EDIT_ANSWER and text) or
+                (kind == "UNSURE" and escalation["choice"] in json.loads(escalation["options"])
+                 and choice not in EDIT_ANSWER | SELF_ANSWER)
+            ):
+                if action["result"] == "PREPARED":
+                    self.finish(action["id"], "ABANDONED", "The owner requested a revision.")
+                prior_ids = set(json.loads(action["answers_event_ids"]))
+                trusted = [event for event in events if event["trusted"] and event["id"] in prior_ids]
+                if escalation["rule"] == "R-W6 case 4":
+                    work.mark_handled(self.conn, action["id"], prior_ids - {e["id"] for e in trusted})
+                self.act(item, payload, action["kind"], trusted, answer=escalation, owner_text=text or escalation["choice"])
+                self._close(escalation)
+            elif choice in SELF_ANSWER or choice == "ignore this input" and kind == "RULE":
+                if choice in {"ignore this input", "i'll answer myself"} and action:
+                    work.mark_handled(self.conn, action["id"], context.get("event_ids", ()))
+                self._close(escalation)
+            elif choice == "wait for tomorrow" and kind == "LIMIT":
+                self.conn.execute("UPDATE escalation SET context = ? WHERE id = ?",
+                                  (json.dumps(dict(context, wait_day=self.day.isoformat())), escalation["id"]))
+                self._close(escalation)
+            elif kind == "LIMIT" and choice.startswith("raise today's limit to"):
+                amount = text or choice.removeprefix("raise today's limit to").strip()
+                if not re.fullmatch(r"\$?\d{1,8}(?:\.\d{1,2})?", amount) or float(amount.lstrip("$")) <= 0:
+                    self._close(escalation)
+                    self.escalate(item, escalation["action_id"], "LIMIT", "The owner's answer needs a dollar amount.")
+                    return
+                context.update(limit_day=self.day.isoformat(), daily_budget_usd=float(amount.lstrip("$")))
+                self.conn.execute("UPDATE escalation SET context = ? WHERE id = ?", (json.dumps(context), escalation["id"]))
+                self._close(escalation)
+            else:
+                self._close(escalation)
+                self.escalate(item, escalation["action_id"], "RULE", "This answer cannot be applied to the current escalation.",
+                              rule="R-W11", context={"event_ids": context.get("event_ids", ())})
+        except (GitError, GitHubError, PostError, OSError, ValueError) as exc:
+            if action:
+                self.note(action["id"], f"Answer pending: {exc}")
+
+    def _answer_push(self, item, action, escalation):
+        if not action or not action["prepared_sha"] or action["result"] != "PREPARED":
+            self._close(escalation)
+            self.escalate(item, escalation["action_id"], "RULE", "The checked commit is no longer available.", rule="R-W11")
+            return
+        if action["start_sha"] != item["head_sha"] or action["branch"] != item["head"]:
+            self.finish(action["id"], "ABANDONED", "The remote PR head moved before approval.")
+            self._close(escalation)
+            return
+        tree = self.tree_factory(self.config, item, deadline=self.deadline)
+        try:
+            self.deliver(item, action, tree, approved=escalation)
+        except HeadMoved as exc:
+            self.finish(action["id"], "ABANDONED", str(exc))
+            self._close(escalation)
+        except BranchRefused as exc:
+            self.finish(action["id"], "ESCALATED", str(exc))
+            self._close(escalation)
+            self.escalate(item, action["id"], "RULE", str(exc), rule="R-W11")
+
+    def _answer_rule(self, item, action, escalation):
+        if not action or action["result"] != "ESCALATED" or "Go ahead" not in json.loads(escalation["options"]):
+            self._close(escalation)
+            self.escalate(item, escalation["action_id"], "RULE", "This rule has no change available to approve.", rule="R-W11")
+            return
+        if action["start_sha"] != item["head_sha"] or action["branch"] != item["head"]:
+            self.finish(action["id"], "ABANDONED", "The remote PR head moved before approval.")
+            self._close(escalation)
+            return
+        fresh = self._authorize(item, action, approved=escalation)
+        ids = set(json.loads(action["answers_event_ids"]))
+        events = [e for e in work.agent_events(self.conn, fresh) if e["id"] in ids]
+        attempt = Attempt(self, action["id"], fresh, events, action["kind"])
+        try:
+            if action["prepared_sha"]:
+                self.deliver(fresh, action, attempt.tree, approved=escalation, override=True)
+            else:
+                attempt.confirm_rule(escalation)
+        except HeadMoved as exc:
+            self.finish(action["id"], "ABANDONED", str(exc))
+            self._close(escalation)
+        except RetryCheck as exc:
+            self.finish(action["id"], "FAILED", str(exc), check_result="FAILED")
+            self._close(escalation)
+            self.escalate(item, action["id"], "CHECKS", "The approved change failed the source checks.", rule="R-W11")
+        except (BranchRefused, OSError) as exc:
+            self._close(escalation)
+            self.escalate(item, action["id"], "RULE", str(exc), rule="R-W11")
+
+    def _answer_question(self, item, escalation, context, text):
+        event_id = context.get("event_id")
+        body = text or context.get("draft_answer", "")
+        if not event_id or not body:
+            self._close(escalation)
+            self.escalate(item, escalation["action_id"], "RULE", "The drafted answer is unavailable.", rule="R-W11")
+            return
+        action = self.conn.execute("SELECT * FROM agent_action WHERE answers_escalation_id = ? AND kind = 'SEND_REPLY'",
+                                   (escalation["id"],)).fetchone()
+        if action:
+            action = dict(action)
+        else:
+            action_id = self.action(item, "SEND_REPLY", answer=escalation)
+            action = self._action_row(action_id)
+            self.start_artifacts(action_id)
+            self.queue_reply(action_id, event_id, body)
+        try:
+            with self.read_client(action["id"]) as gh:
+                self.post_replies(item, action, gh, expected_head=action["start_sha"])
+        except (GitHubNotFound, HeadMoved, BranchRefused) as exc:
+            self.finish(action["id"], "ABANDONED", str(exc))
+            self._close(escalation)
+            self.escalate(item, action["id"], "RULE", "The approved reply no longer applies.", rule="R-W11")
+            return
+        self._close(escalation)
+        self.finish(action["id"], "NO_CHANGE", "Posted the owner's approved answer.")
+
+    def queue_reply(self, action_id, event_id, body):
+        body = _safe_text(body).strip()
+        if not body.startswith("PMD agent:"):
+            body = f"PMD agent: {body}"
+        self.conn.execute("INSERT INTO work_reply(action_id, event_id, body) VALUES (?, ?, ?)", (action_id, event_id, body))
+
+    def _authorize(self, item, action, *, approved, pushed=False):
+        if time.monotonic() >= self.deadline:
+            raise GitError("The work tick timed out before delivery.")
+        if not write_token_available(self.config.data_dir):
+            raise WriteRefused("GitHub write token is unavailable.")
+        fresh = write_item(self.conn, item["id"])
+        if any(fresh[field] != item[field] for field in ("repository", "base", "head")):
+            raise HeadMoved("The PR target changed before delivery.")
+        if fresh["mode"] == "ASK" and not approved and not pushed:
+            raise WriteRefused("The owner must approve delivery in ASK mode.")
+        if self._stacked(fresh):
+            raise WriteRefused("The lower PR still has a conflict.")
+        if pushed:
+            return fresh
+        current_events = {e["id"]: e for e in work.agent_events(self.conn, fresh)}
+        control = work.agent_control(self.conn, fresh)
+        deleted = json.loads(fresh["details"]).get("deleted_inputs", ())
+        for event_id in json.loads(action["answers_event_ids"]):
+            event = current_events.get(event_id)
+            if (not event or not event["trusted"] or str(event_id) in control["dismissed"]
+                    or event["github_id"] in control["dismissed"] or event["github_id"] in deleted):
+                raise BranchRefused("A review input was removed, dismissed, or is no longer from the project team.")
+        return fresh
+
+    def deliver(self, item, action, tree, *, approved=None, override=False):
+        fresh = self._authorize(item, action, approved=approved)
+        action_id = action["id"]
+        folder = self.folder(action_id)
+        try:
+            saved = json.loads((folder / "output" / "checked.json").read_text())
+            changes, patch = tree.diff(action["prepared_sha"])
+            checked_patch = (folder / "diff.patch").read_bytes()
+        except (OSError, ValueError, GitError):
+            raise BranchRefused("The checked commit or its recorded validation is unavailable.") from None
+        if patch != checked_patch or decide.protected_paths(changes, fresh):
+            raise BranchRefused("The prepared change no longer matches the checked, unprotected diff.")
+        if (saved["check_command"], saved["check_network"]) != (fresh["check_command"], fresh["check_network"]):
+            raise BranchRefused("The source check command changed. Request a new action to run the current checks.")
+        rule = decide.diff_rule(changes, set(saved["allowed"]), max_files=fresh["max_files"], max_lines=fresh["max_lines"])
+        if rule and not override:
+            raise BranchRefused(rule)
+        summary = action["summary"]
+        # Keep the commit and reply queue durable before attempting the push.
+        self.conn.execute("UPDATE agent_action SET result = NULL, ended_at = NULL WHERE id = ?", (action_id,))
+        with self.read_client(action_id) as gh:
+            try:
+                tree.push(self.conn, gh, action_id, action["start_sha"], action["prepared_sha"],
+                          authorize=lambda: self._authorize(item, action, approved=approved),
+                          approval_id=approved["id"] if approved else None)
+            except (GitError, GitHubError, ValueError, OSError):
+                if approved:
+                    self.finish(action_id, action["result"], summary)
+                raise
+            self.pushed(action, action["prepared_sha"])
+            if approved:
+                self._close(approved)
+            try:
+                self.post_replies(item, action, gh, expected_head=action["prepared_sha"])
+                if not self.conn.execute("SELECT 1 FROM work_reply WHERE action_id = ?", (action_id,)).fetchone():
+                    self._reread(item, gh, action["prepared_sha"])
+            except (GitHubError, PostError, GitError, ValueError, OSError) as exc:
+                self.note(action_id, f"Follow-up pending: {exc}")
+
+    def pushed(self, action, sha):
+        with transaction(self.conn):
+            self.conn.execute("UPDATE agent_action SET pushed_sha = ?, result = 'PUSHED', ended_at = ? WHERE id = ?",
+                              (sha, work.stamp(), action["id"]))
+            work.mark_handled(self.conn, action["id"], json.loads(action["answers_event_ids"]))
+        self.note(action["id"], f"PUSHED {sha}")
+
+    def _reread(self, item, gh, expected_head):
+        pr = gh.json(f"/repos/{item['repository']}/pulls/{item['number']}")
+        if (pr.get("head") or {}).get("sha") != expected_head:
+            raise HeadMoved("GitHub reports a different head; replies are pending a fresh poll.")
+        owners, _ = work.owner_logins(self.conn)
+        if (pr.get("state") != "open" or login(pr.get("user")) not in owners
+                or not decide.pull_repository(pr, item["repository"])
+                or (pr.get("head") or {}).get("ref") != item["head"]):
+            raise BranchRefused("GitHub did not confirm the owner PR for the reply.")
+        if expected_head != item["head_sha"]:
+            status = _merge_status(pr)
+            details = json.loads(item["details"])
+            details.update(merge_status=status, approved_head=False, ci_unread=False)
+            self.conn.execute("UPDATE work_item SET head_sha = ?, merge_state = ?, checks_state = 'PENDING', details = ? "
+                              "WHERE id = ? AND head_sha = ?", (expected_head, state.merge_state(status), json.dumps(details),
+                                                               item["id"], item["head_sha"]))
+
+    def post_replies(self, item, action, gh, *, expected_head):
+        action_id = action["id"]
+        self._reread(item, gh, expected_head)
+        writer = GitHubWriter(self.conn, self.config.data_dir, transport=self.transport)
+        rows = self.conn.execute("SELECT * FROM work_reply WHERE action_id = ? AND sent_url IS NULL ORDER BY id",
+                                 (action_id,)).fetchall()
+        events = {e["id"]: e for e in work.agent_events(self.conn, item)}
+        for row in rows:
+            event = events.get(row["event_id"])
+            try:
+                url = self.post_reply(item, action, gh, writer, row, event)
+            except (GitHubNotFound, BranchRefused):
+                if not action["prepared_sha"]:
+                    raise
+                self.note(action_id, "A reply target is no longer available.")
+                url = ""
+            with transaction(self.conn):
+                self.conn.execute("UPDATE work_reply SET sent_url = ? WHERE id = ?", (url, row["id"]))
+                urls = [r[0] for r in self.conn.execute("SELECT sent_url FROM work_reply WHERE action_id = ? AND sent_url <> '' "
+                                                       "ORDER BY id", (action_id,))]
+                self.conn.execute("UPDATE agent_action SET reply_urls = ? WHERE id = ?", (json.dumps(urls), action_id))
+                if event:
+                    work.mark_handled(self.conn, action_id, [event["id"]])
+
+    def post_reply(self, item, action, gh, writer, row, event):
+        if row["event_id"] is not None and (not event or not event["trusted"]):
+            raise BranchRefused("The reply input is no longer from the project team.")
+        comment_id = int(event["github_id"].split(":")[1]) if event and event["kind"] == "REVIEW_COMMENT" else None
+        prefix = f"/repos/{item['repository']}"
+        if comment_id:
+            remote = gh.json(f"{prefix}/pulls/comments/{comment_id}")
+            if remote.get("pull_request_url") != f"https://api.github.com{prefix}/pulls/{item['number']}":
+                raise BranchRefused("GitHub did not confirm the review comment's pull request.")
+            comment_id = remote.get("in_reply_to_id") or comment_id
+        if row["attempted"]:
+            group = "pulls" if comment_id else "issues"
+            previous = gh.paged(f"{prefix}/{group}/{item['number']}/comments", max_pages=None)
+            for comment in previous:
+                if comment.get("body") == row["body"] and (not comment_id or comment.get("in_reply_to_id") == comment_id):
+                    return comment.get("html_url") or ""
+        self._authorize(item, action, approved=action["answers_escalation_id"], pushed=bool(action["prepared_sha"]))
+        if event and not any(e["id"] == event["id"] and e["trusted"] for e in work.agent_events(self.conn, item)):
+            raise BranchRefused("The reply input is no longer from the project team.")
+        self.conn.execute("UPDATE work_reply SET attempted = 1 WHERE id = ?", (row["id"],))
+        if comment_id:
+            response = writer.reply(action["id"], item["id"], comment_id, row["body"], reader=gh)
+        else:
+            response = writer.comment(action["id"], item["id"], row["body"])
+        return response.get("html_url") or ""
+
+    def retry_replies(self, item, action):
+        try:
+            with self.read_client(action["id"]) as gh:
+                # After this action's push, feedback can still be acknowledged
+                # if the owner adds a later commit to the same PR.
+                self.post_replies(item, action, gh, expected_head=item["head_sha"])
+        except (GitHubNotFound, BranchRefused):
+            self.note(action["id"], "Reply target is no longer available.")
+            self.conn.execute("UPDATE work_reply SET sent_url = '' WHERE action_id = ? AND sent_url IS NULL", (action["id"],))
+        except (GitHubError, PostError, GitError, OSError, ValueError) as exc:
+            self.note(action["id"], f"Reply retry pending: {exc}")
+
+    def prune(self):
+        cutoff = work.stamp(self.now - timedelta(days=7))
+        for row in self.conn.execute("""
+            SELECT w.*, s.key AS source_key, s.github_repo AS repository
+            FROM work_item w JOIN source s ON s.id = w.source_id
+            WHERE w.kind = 'PR' AND w.github_state IN ('MERGED', 'CLOSED') AND w.changed_at < ? AND s.github_repo <> ''
+        """, (cutoff,)):
+            self.tree_factory(self.config, dict(row), deadline=self.deadline).remove()
+
+
+class Attempt:
+    def __init__(self, tick, action_id, item, events, kind):
+        self.tick, self.id, self.item, self.events, self.kind = tick, action_id, item, events, kind
+        self.folder = tick.folder(action_id)
+        seconds = int(work.setting(tick.conn, "agent_action_timeout_s"))
+        self.tree = tick.tree_factory(tick.config, item, deadline=min(tick.deadline, time.monotonic() + seconds))
+        self.conflicts = set()
+        self.merge_entries = set()
+        self.input_urls = [event["url"] for event in events]
+
+    def run(self, payload, owner_text, answer):
+        self.tree.prepare()
+        self.allowed = self.tree.pr_files() | {e["path"] for e in self.events if e["path"]}
+        if self.kind == "RESOLVE_CONFLICT":
+            self.conflicts, history = self.tree.merge()
+            if protected := decide.protected_paths(self.conflicts, self.item):
+                self.escalate("RULE", "Protected paths have conflicts: " + ", ".join(protected), "R-W6 case 2")
+                return
+            self.merge_entries = self.tree.merge_entries()
+            self.allowed.update(self.conflicts)
+            inputs = conflict.inputs(self.tree, payload["pr"], self.conflicts, history)
+        elif self.kind == "APPLY_INPUT":
+            inputs = review.inputs(self.tree, payload, self.events)
+        else:
+            with self.tick.read_client(self.id) as gh:
+                inputs = checks.inputs(self.tree, gh, self.item["repository"])
+            self.input_urls.extend(check["url"] for check in inputs["checks"] if check["url"])
+        if owner_text:
+            inputs["owner_answer"] = owner_text
+        inputs["allowed_files"] = sorted(self.allowed)
+        cost = self.tick.budget()
+        for attempt in (1, 2):
+            result = self.model(inputs, attempt, cost)
+            if result is None:
+                return
+            report, charged = result
+            cost = _cents(cost - charged)
+            try:
+                self.validate(report, answer)
+            except RetryCheck as exc:
+                if attempt == 1 and min(cost, self.tick.budget()) >= 0.01:
+                    inputs["retry"] = str(exc)
+                    cost = min(cost, self.tick.budget())
+                    continue
+                if exc.check == "markers":
+                    self.escalate("UNSURE", str(exc), "R-W6 case 1")
+                else:
+                    self.fail_checks(str(exc))
+            return
+
+    def model(self, inputs, attempt, budget):
+        number = str(attempt)
+        inputs = json.loads(_safe_text(json.dumps(inputs)))
+        _json_file(self.folder / "input" / f"{number}.json", inputs)
+        result = ACTION_MODULE[self.kind].act(self.tick.model, inputs, config=self.tick.config, cwd=self.tree.path,
+                                               timeout=self.tree.seconds_left(), budget_usd=budget)
+        cost = result.cost if math.isfinite(result.cost) and result.cost >= 0 else 0
+        self.tick.conn.execute("""
+            UPDATE agent_action SET provider = ?, model_cost = model_cost + ?, model_seconds = model_seconds + ? WHERE id = ?
+        """, (result.provider, cost, result.seconds, self.id))
+        self.tree.seconds_left()
+        if result.limited or cost > budget + 1e-8:
+            self.escalate("LIMIT", "Claude reported a usage limit or used the action's remaining budget.", "R-W6 case 9")
+            return None
+        if result.data is None and result.error and result.error != "the answer did not match the output form":
+            self.tick.finish(self.id, "FAILED", result.error)
+            if self.kind == "FIX_CHECKS" and self.tick.attempts(self.item, self.kind) >= 2:
+                self.tick.escalate(self.item, self.id, "CHECKS", "Two attempts did not fix the checks.", rule="R-W8")
+            return None
+        data = json.loads(_safe_text(json.dumps(result.data)))
+        _json_file(self.folder / "output" / f"{number}.json", data)
+        return editor.parse(data), cost
+
+    def escalate(self, kind, reason, rule="", **options):
+        context = {"event_ids": [e["id"] for e in self.events], "input_urls": [e["url"] for e in self.events]}
+        context.update(options.pop("context", {}))
+        self.tick.finish(self.id, "ESCALATED", reason)
+        self.tick.escalate(self.item, self.id, kind, reason, rule=rule, context=context, **options)
+
+    def fail_checks(self, reason):
+        self.tick.finish(self.id, "FAILED", reason, check_result="FAILED")
+        if self.tick.attempts(self.item, self.kind) >= 2:
+            self.tick.escalate(self.item, self.id, "CHECKS", "The source check command still fails after two attempts.",
+                               rule="R-W8", prepared=str(self.folder / "check.log"))
+
+    def validate(self, report, answer):
+        if report is None or report.plan is not None:
+            self.escalate("UNSURE", "The model report did not match the PR action form.", "R-W6 case 1")
+            return
+        if report.outcome == "UNSURE" or report.doubts or any(part.how == "UNSURE" for part in report.inputs):
+            doubt = report.doubts[0] if report.doubts else None
+            self.escalate("UNSURE", doubt.about if doubt else "The model reported doubt about this action.", "R-W6 case 1",
+                          choices=doubt.options if doubt else (), recommended=doubt.recommended if doubt else 0)
+            return
+        expected = {str(e["id"]) for e in self.events}
+        if (sorted(part.event for part in report.inputs) != sorted(expected)
+                or sorted(part.path for part in report.conflicts) != sorted(self.conflicts)):
+            self.escalate("UNSURE", "The report does not account for every input and conflict exactly once.", "R-W6 case 1")
+            return
+        paths = self.tree.changed_paths() | self.conflicts
+        if markers := self.tree.markers(paths):
+            raise RetryCheck("markers", "Conflict markers remain in: " + ", ".join(markers))
+        staged = self.tree.staged_paths()
+        if any(_is_input_path(path) or SECRET_NAME.search(Path(path).name) for path in staged):
+            self.tick.finish(self.id, "FAILED", "An input or secret-pattern path is staged.", check_result="FAILED")
+            return
+        if protected := decide.protected_paths(paths, self.item):
+            self.escalate("RULE", "Changed protected paths: " + ", ".join(protected), "R-W6 case 2")
+            return
+        self.tree.stage()
+        if self.tree.conflicts():
+            raise RetryCheck("markers", "The index contains unresolved conflict entries.")
+        changes, patch = self.tree.diff()
+        allowed = self.allowed | self.tree.unmodified_merge_paths(self.merge_entries)
+        rule = decide.diff_rule(changes, allowed, max_files=self.item["max_files"], max_lines=self.item["max_lines"])
+        self._record_diff(changes, patch)
+        if any(_is_input_path(path) or SECRET_NAME.search(Path(path).name) for path in changes):
+            self.tick.finish(self.id, "FAILED", "An input or secret-pattern path is staged.", check_result="FAILED")
+            return
+        if rule:
+            _json_file(self.folder / "output" / "override.json",
+                       dict(allowed=sorted(allowed), conflicts=sorted(self.conflicts), report=report.model_dump(),
+                            input_urls=self.input_urls))
+            self.escalate("RULE", rule, "R-W6 case 3", choices=["Do it this way: …", "Go ahead"],
+                          prepared=str(self.folder / "diff.patch"))
+            return
+        if self.run_checks(patch):
+            self.complete(report, changes, allowed, answer)
+
+    def run_checks(self, patch):
+        ok, log, network_note = checks.check(self.tree, self.item)
+        with (self.folder / "check.log").open("ab") as stream:
+            stream.write(log)
+        if network_note:
+            self.tick.note(self.id, network_note)
+        self.tick.conn.execute("UPDATE agent_action SET check_result = ? WHERE id = ?",
+                               (("PASSED" if ok else "FAILED") + (f" ({network_note})" if network_note else ""), self.id))
+        if not ok:
+            raise RetryCheck("command", "The source check command failed. Log tail:\n" + log[-8000:].decode("utf-8", "replace"))
+        self.tree.stage()
+        if self.tree.head() != self.item["head_sha"] or self.tree.diff()[1] != patch:
+            self.tick.finish(self.id, "FAILED", "The check command changed the candidate diff.", check_result="FAILED")
+            return False
+        return True
+
+    def complete(self, report, changes, allowed, answer):
+        if self.review_questions(report):
+            return
+        if report.outcome == "NO_CHANGE" and changes and self.kind != "RESOLVE_CONFLICT":
+            self.escalate("UNSURE", "The report says no change, but the work tree has a diff.", "R-W6 case 1")
+            return
+        if not changes and not self.conflicts and self.kind == "FIX_CHECKS":
+            self.fail_checks("The model produced no change for the failing checks.")
+            return
+        if not changes and not self.conflicts:
+            if report.outcome == "CHANGED" or any(part.how == "APPLIED" for part in report.inputs):
+                self.escalate("UNSURE", "The model reported a change but produced no diff.", "R-W6 case 1")
+            else:
+                self.tick.finish(self.id, "NO_CHANGE", report.summary)
+            return
+        self.prepare(report, allowed, answer)
+
+    def confirm_rule(self, escalation):
+        data = json.loads((self.folder / "output" / "override.json").read_text())
+        report = editor.parse(data["report"])
+        self.conflicts = set(data["conflicts"])
+        self.input_urls = data["input_urls"]
+        if self.tree.remote_head() != self.item["head_sha"]:
+            raise HeadMoved("The remote PR head moved before approval.")
+        paths = self.tree.changed_paths()
+        if (not report or self.tree.conflicts() or self.tree.markers(paths)
+                or decide.protected_paths(paths, self.item) or any(_is_input_path(path) for path in paths)):
+            raise BranchRefused("The rule-stopped change no longer passes the mandatory checks.")
+        self.tree.stage()
+        changes, patch = self.tree.diff()
+        if patch != (self.folder / "diff.patch").read_bytes():
+            raise BranchRefused("The rule-stopped diff changed before approval.")
+        if not self.run_checks(patch) or self.review_questions(report):
+            self.tick._close(escalation)
+            return
+        if not changes or report.outcome != "CHANGED":
+            raise BranchRefused("The checked diff and the model's report disagree.")
+        self.prepare(report, set(data["allowed"]), escalation, override=True)
+
+    def _record_diff(self, changes, patch):
+        (self.folder / "diff.patch").write_bytes(patch)
+        self.tick.conn.execute("UPDATE agent_action SET files_changed = ?, lines_changed = ? WHERE id = ?",
+                               (len(changes), sum(lines or 0 for lines in changes.values()), self.id))
+
+    def review_questions(self, report):
+        events = {str(e["id"]): e for e in self.events}
+        questions = [part for part in report.inputs if part.how == "QUESTION"]
+        if questions:
+            for part in questions:
+                event = events[part.event]
+                if not part.draft_answer.strip():
+                    self.escalate("UNSURE", "The model omitted a drafted answer to a review question.", "R-W6 case 1")
+                    return True
+                self.escalate("QUESTION", "A reviewer asked a question.", "R-W6 case 6",
+                              context=dict(event_id=event["id"], event_ids=[event["id"]], url=event["url"],
+                                           draft_answer=part.draft_answer), prepared=part.draft_answer)
+            return True
+        if any(part.how == "NOT_APPLICABLE" for part in report.inputs):
+            self.escalate("RULE", "A review input was outside the action's scope or could not be applied.", "R-W6 case 6")
+            return True
+        return False
+
+    def prepare(self, report, allowed, answer, *, override=False):
+        action = self.tick._action_row(self.id)
+        self.tick._authorize(self.item, action, approved=True)
+        self.tree.seconds_left()
+        urls = list(self.input_urls)
+        if answer or self.kind != "APPLY_INPUT":
+            urls.append(self.item["url"])
+        sha = self.tree.commit(self.id, report.summary, urls)
+        if self.tree.diff(sha)[1] != (self.folder / "diff.patch").read_bytes():
+            raise GitError("The commit differs from the checked diff.")
+        _json_file(self.folder / "output" / "checked.json",
+                   dict(allowed=sorted(allowed), check_command=self.item["check_command"], check_network=self.item["check_network"]))
+        with transaction(self.tick.conn):
+            self.tick.conn.execute("UPDATE agent_action SET prepared_sha = ?, summary = ? WHERE id = ?",
+                                   (sha, report.summary, self.id))
+            self.queue_replies(report, sha)
+        patch = str(self.folder / "diff.patch")
+        if override:
+            self.tick.deliver(self.item, self.tick._action_row(self.id), self.tree, approved=answer, override=True)
+        elif write_item(self.tick.conn, self.item["id"])["mode"] == "ASK":
+            self.tick.finish(self.id, "PREPARED", report.summary)
+            action = self.tick._action_row(self.id)
+            stat = f"{action['files_changed']} files, {action['lines_changed']} changed lines"
+            self.tick.escalate(self.item, self.id, "APPROVE_PUSH", f"Push the checked commit? {stat}.",
+                               context={"diff_stat": stat}, prepared=patch)
+        else:
+            self.tick.deliver(self.item, self.tick._action_row(self.id), self.tree)
+
+    def queue_replies(self, report, sha):
+        link = f"https://github.com/{self.item['repository']}/commit/{sha}"
+        if self.kind == "RESOLVE_CONFLICT":
+            files = ", ".join(sorted(self.conflicts))
+            message = f"Merged `{self.item['base']}`."
+            if files:
+                message = f"Merged `{self.item['base']}` and resolved conflicts in {files}."
+            self.tick.queue_reply(self.id, None, f"{message} {link}")
+        elif self.kind == "APPLY_INPUT":
+            for part in report.inputs:
+                self.tick.queue_reply(self.id, int(part.event), f"{part.reply.strip() or 'applied in'} {link}")
+
+
+class RetryCheck(Exception):
+    def __init__(self, check, message):
+        super().__init__(message)
+        self.check = check
+
+
+def run_tick(conn, config, tick_id, *, now, observed, github_factory, model=None, transport=None, tree_factory=WorkTree):
+    try:
+        with exclusive(config.data_dir / "work.lock", "work tick"):
+            tick = WorkTick(conn, config, tick_id, now, github_factory, model=model, transport=transport,
+                            tree_factory=tree_factory)
+            if write_token_available(config.data_dir):
+                tick.run(observed)
+            else:
+                for item, _ in tick.observed_items(observed):
+                    work.refresh_pr_turn(conn, item, at=tick.at, mode="OFF")
+            tick.prune()
+    except Busy:
+        return "A work tick is in progress."
+    except (GitError, GitHubError, OSError, ValueError, sqlite3.Error) as exc:
+        return f"Work tick could not finish: {_safe_text(exc)}"
+    return ""

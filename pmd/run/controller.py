@@ -199,6 +199,13 @@ def _run(conn, config, name, trigger, project_key, source_key, now, github_facto
             R.publish(conn, snap)
             R.end_run(conn, run_id, result, **R.model_totals(conn, run_id))
         published = True
+        if name == "PULLS":
+            from ..work.loop import run_tick
+
+            observed = {(sid, number): payload for (sid, part), read in fetched.items() if part == "PULLS" and read.read
+                        for number, payload in read.objects.items()}
+            if problem := run_tick(conn, config, run_id, now=local_now, observed=observed, github_factory=github_factory):
+                problems.append(problem)
         if digest_text is not None:
             _write_digest_file(conn, config, run_id, day, digest_text)
         return Outcome(run_id, result, snapshot_id=snap, problems=problems)
@@ -371,6 +378,7 @@ def _draft(config, draft, run_id):
     draft.execute("BEGIN")
     with draft:
         previous = draft.execute("SELECT snapshot_id FROM live.current_snapshot").fetchone()
+        draft.execute("DELETE FROM main.setting")
         for table in db.HAND_TABLES:
             draft.execute(f"INSERT INTO main.{table} SELECT * FROM live.{table}")
         draft.execute("INSERT INTO main.run SELECT * FROM live.run WHERE id = ?", (run_id,))

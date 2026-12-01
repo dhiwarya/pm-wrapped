@@ -52,12 +52,24 @@ def doctor_checks(config: Config) -> list[tuple[bool, str]]:
         results.append((True, "Codex CLI available for fallback" if codex else "Codex fallback unavailable: Codex CLI is not on PATH"))
     token = config.data_dir / "secrets" / "github-token"
     results.append((True, "GitHub token present" if token.exists() else "no GitHub token: PRs, reviews and issues will not be read"))
+    write_token = secrets / "github-write-token"
+    results.append((True, "GitHub write token present" if write_token.is_file()
+                    else "no GitHub write token: the work agent is OFF"))
+    if write_token.exists():
+        results.append((write_token.is_file() and stat.S_IMODE(write_token.stat().st_mode) == 0o600,
+                        "GitHub write token must be a file with mode 600"))
+    results.append((True, "systemd-run available" if shutil.which("systemd-run")
+                    else "systemd-run unavailable: check commands will run without network isolation"))
     try:
         from .data import db
 
         conn = db.open_store(config.db_path)
         version = conn.execute("SELECT max(version) FROM schema_version").fetchone()[0]
+        enabled = conn.execute("SELECT 1 FROM source_agent WHERE mode IN ('ASK', 'AUTO') LIMIT 1").fetchone()
         conn.close()
+        if enabled:
+            results.append((bool(config.git_name.strip() and config.git_email.strip()),
+                            "git_name and git_email are required for the work agent"))
         results.append((True, f"database {config.db_path} opens, schema version {version}"))
     except Exception as exc:  # noqa: BLE001 - report any failure
         results.append((False, f"database {config.db_path} failed to open: {exc}"))

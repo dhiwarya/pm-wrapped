@@ -1,0 +1,707 @@
+"""Phase 6, with invented GitHub responses, a bare remote, and a stub editor."""
+
+import json
+import subprocess
+import time
+from dataclasses import replace
+from datetime import timedelta
+from types import SimpleNamespace
+from urllib.parse import unquote
+
+import httpx
+import pytest
+
+from pmd.cli import doctor_checks
+from pmd.data import hand, work
+from pmd.model import cli, editor
+from pmd.sources.github import ReadOnlyGitHub
+from pmd.work import decide, loop
+from pmd.work.actions import checks
+from pmd.work.tree import BranchRefused, WorkTree
+from pmd.work.writer import GitHubWriter, WriteRefused
+
+from .conftest import NOW
+from .fixtures import commit, git, make_repo
+
+REPO = "invented-agent/fixture"
+API = f"/repos/{REPO}"
+BRANCH = "owner/topic"
+PR_URL = f"https://github.com/{REPO}/pull/12"
+STAMP = work.stamp(NOW)
+WRITE_PLACEHOLDER = "example-placeholder"
+INSTRUCTIONS = {"CLAUDE.md": "first\n", "sub/AGENTS.md": "second\n",
+                "sub/.claude/settings.json": "{}\n", ".kiro/example.md": "third\n"}
+
+
+def report(*, outcome="CHANGED", inputs=None, conflicts=None, doubts=None):
+    return cli.CliResult(dict(outcome=outcome, summary="Address the pull request", inputs=inputs or [],
+                              conflicts=conflicts or [], doubts=doubts or []), cost=0.1, seconds=0.25)
+
+
+class AgentFixture:
+    def __init__(self, config, conn):
+        self.config = replace(config, git_name="PMD Fixture", git_email="fixture@example.invalid")
+        self.conn = conn
+        self.pid = hand.create_project(conn, "AGENT", "Agent fixture")
+        self.sid = hand.add_source(conn, self.pid, f"https://github.com/{REPO}", key="fixture")
+        self.owner = hand.add_person(conn, "Owner")
+        hand.add_alias(conn, self.owner, "GITHUB", "fixture-owner")
+        hand.set_setting(conn, "owner_person_id", str(self.owner))
+        hand.set_project_team(conn, self.pid, "Reviewer")
+        reviewer = conn.execute("SELECT id FROM person WHERE display_name = 'Reviewer'").fetchone()[0]
+        hand.add_alias(conn, reviewer, "GITHUB", "fixture-reviewer")
+        conn.execute("INSERT INTO source_agent (source_id, mode) VALUES (?, 'AUTO')", (self.sid,))
+        token_file = config.data_dir / "secrets" / "github-write-token"
+        token_file.parent.mkdir(mode=0o700)
+        token_file.touch(mode=0o600)
+        token_file.write_text(WRITE_PLACEHOLDER)
+        self.number = 12
+        self.sha = "1" * 40
+        self.remote = None
+        self.topic = None
+        self.protected = False
+        self.default_branch = "main"
+        self.requests = []
+        self.posts = []
+        self.comments = []
+        self.pr = {
+            "number": 12, "title": "Fixture", "body": "Change the example result", "state": "open",
+            "user": {"login": "fixture-owner"}, "head": {"ref": BRANCH, "sha": self.sha, "repo": {"full_name": REPO}},
+            "base": {"ref": "main", "repo": {"full_name": REPO}}, "html_url": PR_URL,
+            "mergeable": True, "mergeable_state": "clean", "created_at": STAMP, "updated_at": STAMP,
+        }
+        self.item_id = self.observe()
+
+    def observe(self, *, checks_state="NONE"):
+        row = dict(number=12, title="Fixture", src_url=PR_URL, state="OPEN", head=self.pr["head"]["ref"],
+                   head_sha=self.current_head(), base=self.pr["base"]["ref"], merge_status=self.pr["mergeable_state"],
+                   checks_state=checks_state, review_state="NONE", draft=False, ci_unread=False, approved_head=False)
+        source = self.conn.execute("SELECT * FROM source WHERE id = ?", (self.sid,)).fetchone()
+        work.update_item(self.conn, source, row, self.payload(), "PR", {"fixture-owner"}, [], STAMP)
+        return self.conn.execute("SELECT id FROM work_item WHERE source_id = ? AND kind = 'PR'", (self.sid,)).fetchone()[0]
+
+    def payload(self):
+        head = dict(self.pr["head"], sha=self.current_head())
+        return dict(pr=dict(self.pr, head=head), review_comments=self.comments)
+
+    def current_head(self):
+        return git(self.remote, "rev-parse", "refs/heads/" + self.pr["head"]["ref"]).strip() if self.remote else self.sha
+
+    def local_remote(self, root, *, conflicts=False):
+        seed = make_repo(root / "seed", {"item.txt": "original\n", **INSTRUCTIONS})
+        self.topic = root / "owner-topic"
+        git(seed, "worktree", "add", "-b", BRANCH, str(self.topic))
+        commit(self.topic, {"item.txt": "owner\n"}, "Owner's first change")
+        if conflicts:
+            commit(seed, {"item.txt": "base\n"}, "Base change")
+            self.pr.update(mergeable=False, mergeable_state="dirty")
+        self.remote = root / "fixture.git"
+        git(seed, "clone", "--bare", "--no-local", str(seed), str(self.remote))
+        self.observe()
+
+    def review(self, actor="fixture-reviewer", body="Use a clearer value"):
+        self.comments.append(dict(id=51, user={"login": actor}, body=body, path="item.txt", line=1,
+                                  html_url=PR_URL + "#discussion_r51",
+                                  pull_request_url=f"https://api.github.com{API}/pulls/12", created_at=STAMP))
+        self.observe()
+        return self.conn.execute("SELECT id FROM work_event WHERE github_id = 'review_comments:51'").fetchone()[0]
+
+    def handle_read(self, request):
+        assert request.url.host == "api.github.com" and request.method == "GET"
+        path = unquote(request.url.path)
+        self.requests.append(path)
+        if path == API:
+            value = {"default_branch": self.default_branch}
+        elif path == f"{API}/branches/{self.pr['head']['ref']}":
+            value = {"protected": self.protected, "name": self.pr["head"]["ref"]}
+        elif path == f"{API}/pulls/12":
+            value = self.payload()["pr"]
+        elif path == f"{API}/pulls/comments/51":
+            value = self.comments[0]
+        elif path.endswith("/check-runs"):
+            value = {"total_count": 1, "check_runs": [
+                {"name": "fixture-check", "conclusion": "failure", "output": {"summary": "Expected clearer value"}}]}
+        elif path.endswith("/status"):
+            value = {"statuses": []}
+        elif path in (f"{API}/pulls/12/comments", f"{API}/issues/12/comments"):
+            value = []
+        else:
+            raise AssertionError(path)
+        return httpx.Response(200, json=value)
+
+    def handle_post(self, request):
+        assert request.url.host == "api.github.com" and request.method == "POST"
+        assert request.headers["authorization"] == f"Bearer {WRITE_PLACEHOLDER}"
+        self.posts.append((request.url.path, json.loads(request.content)))
+        return httpx.Response(201, json={"html_url": f"{PR_URL}#comment-{len(self.posts)}"})
+
+    def factory(self, token, log):
+        return ReadOnlyGitHub(token, log=log, transport=httpx.MockTransport(self.handle_read))
+
+    def tree(self, config, item, **kwargs):
+        return WorkTree(config, item, remote_path=self.remote, **kwargs)
+
+    def tick(self, model, *, minutes=0):
+        result = loop.run_tick(self.conn, self.config, None, now=NOW + timedelta(minutes=minutes),
+                               observed={(self.sid, 12): self.payload()}, github_factory=self.factory, model=model,
+                               transport=httpx.MockTransport(self.handle_post), tree_factory=self.tree)
+        assert result == "", result
+
+    def mode(self, mode):
+        self.conn.execute("UPDATE source_agent SET mode = ? WHERE source_id = ?", (mode, self.sid))
+
+    def action(self):
+        return dict(self.conn.execute("SELECT * FROM agent_action ORDER BY id DESC LIMIT 1").fetchone())
+
+    def escalation(self):
+        return dict(self.conn.execute("SELECT * FROM escalation ORDER BY id DESC LIMIT 1").fetchone())
+
+    def answer(self, choice, text=""):
+        self.conn.execute("INSERT INTO escalation_answer(escalation_id, choice, text, at) VALUES (?, ?, ?, ?)",
+                          (self.escalation()["id"], choice, text, STAMP))
+        return tuple(self.conn.execute("SELECT * FROM escalation_answer").fetchone())
+
+
+@pytest.fixture
+def agent(config, conn):
+    return AgentFixture(config, conn)
+
+
+@pytest.fixture
+def remote_agent(agent, tmp_path):
+    agent.local_remote(tmp_path)
+    return agent
+
+
+def model_that_must_not_run(*args, **kwargs):
+    pytest.fail("WK-4 ran before its rules passed")
+
+
+def resolving_model(task, inputs, *, cwd, **kwargs):
+    assert not any((cwd / path).exists() for path in INSTRUCTIONS)
+    (cwd / "item.txt").write_text("base and owner\n")
+    return report(conflicts=[{"path": "item.txt", "resolution": "BOTH", "why": "Keep both changes"}])
+
+
+def editing_model(task, inputs, *, cwd, **kwargs):
+    (cwd / "item.txt").write_text("clearer\n")
+    return report(inputs=[{"event": event["event"], "how": "APPLIED", "reply": "Applied in"} for event in inputs.get("events", ())])
+
+
+def test_write_client_only_permits_named_requests(agent):
+    event_id = agent.review()
+    tick = loop.WorkTick(agent.conn, agent.config, None, NOW, agent.factory)
+    action = tick.action(work.agent_item(agent.conn, agent.item_id), "APPLY_INPUT")
+    writer = GitHubWriter(agent.conn, agent.config.data_dir, transport=httpx.MockTransport(agent.handle_post))
+    for name in ("get", "post", "request", "put", "patch", "delete", "merge", "review", "approve", "edit"):
+        assert not hasattr(writer, name)
+    for comment_id in (3, "51/replies", "https://outside.invalid/51"):
+        with pytest.raises(WriteRefused):
+            writer.reply(action, agent.item_id, comment_id, "PMD agent: Applied.")
+    with pytest.raises(WriteRefused):
+        writer.comment(action, agent.item_id, "Unmarked comment")
+    with pytest.raises(WriteRefused):
+        writer.open_draft(action, agent.item_id, head="pmd/12-fix", base="main", title="Work", body="Closes #12")
+    assert agent.posts == []
+    writer.reply(action, agent.item_id, 51, "PMD agent: Applied.")
+    writer.comment(action, agent.item_id, "PMD agent: An update.")
+    assert [path for path, _ in agent.posts] == [f"{API}/pulls/12/comments/51/replies", f"{API}/issues/12/comments"]
+    assert event_id > 0
+    agent.conn.execute("UPDATE work_item SET author_raw = 'someone-else' WHERE id = ?", (agent.item_id,))
+    with pytest.raises(WriteRefused, match="owner"):
+        writer.comment(action, agent.item_id, "PMD agent: Wrong owner.")
+    agent.conn.execute("UPDATE work_item SET author_raw = 'fixture-owner' WHERE id = ?", (agent.item_id,))
+    agent.conn.execute("UPDATE source SET github_repo = ? WHERE id = ?", ("//outside.invalid/repo", agent.sid))
+    with pytest.raises(WriteRefused):
+        writer.comment(action, agent.item_id, "PMD agent: Wrong host.")
+    agent.conn.execute("UPDATE source SET github_repo = ? WHERE id = ?", (REPO, agent.sid))
+    agent.mode("OFF")
+    with pytest.raises(WriteRefused):
+        writer.comment(action, agent.item_id, "PMD agent: Disabled source.")
+    rows = [tuple(row) for row in agent.conn.execute("SELECT action_id, method, host, path, status FROM work_request")]
+    assert rows == [(action, "POST", "api.github.com", path, 201) for path, _ in agent.posts]
+    assert WRITE_PLACEHOLDER not in repr(rows)
+
+
+def test_draft_writer_requires_owner_issue_prefix_and_closes(agent):
+    owners, _ = work.owner_logins(agent.conn)
+    source = agent.conn.execute("SELECT * FROM source WHERE id = ?", (agent.sid,)).fetchone()
+    issue = dict(user={"login": "fixture-reviewer"}, assignees=[{"login": "fixture-owner"}])
+    work.update_item(agent.conn, source, dict(number=7, title="Issue", src_url="", state="OPEN"),
+                     issue, "ISSUE", owners, [], STAMP)
+    item_id = agent.conn.execute("SELECT id FROM work_item WHERE kind = 'ISSUE'").fetchone()[0]
+    tick = loop.WorkTick(agent.conn, agent.config, None, NOW, agent.factory)
+    action = tick.action(work.agent_item(agent.conn, item_id), "OPEN_PR")
+    writer = GitHubWriter(agent.conn, agent.config.data_dir, transport=httpx.MockTransport(agent.handle_post))
+    args = dict(head="pmd/7-fix", base="main", title="Draft", body="Opened by PMD agent\nCloses #7")
+    for bad in (dict(head="main"), dict(draft=False), dict(body="Closes #70"), dict(head="fork:pmd/7")):
+        with pytest.raises(WriteRefused):
+            writer.open_draft(action, item_id, **(args | bad))
+    writer.open_draft(action, item_id, **args)
+    assert agent.posts == [(f"{API}/pulls", args | {"draft": True})]
+
+
+@pytest.mark.parametrize(("case", "expected"), [
+    ("clean", "PUSHED"), ("markers", "UNSURE"), ("protected", "RULE"),
+    ("large", "RULE"), ("doubt", "UNSURE"), ("form", "UNSURE"), ("input-staged", "FAILED"),
+])
+def test_wk5_diffs_and_reports(remote_agent, case, expected):
+    agent = remote_agent
+    event_id = agent.review()
+    original = agent.current_head()
+
+    def model(task, inputs, *, cwd, **kwargs):
+        path = cwd / "item.txt"
+        path.write_text({"markers": "<<<<<<< here\n=======\n>>>>>>> there\n",
+                         "large": "new text\n" * 201}.get(case, "changed\n"))
+        if case == "protected":
+            (cwd / "uv.lock").write_text("fixture\n")
+        if case == "input-staged":
+            folder = cwd / ".pmd-input"
+            folder.mkdir(exist_ok=True)
+            (folder / "stray").write_text("fixture")
+            git(cwd, "add", "-f", "--sparse", ".pmd-input/stray")
+        if case == "form":
+            return cli.CliResult({"unexpected": True})
+        return report(outcome="UNSURE" if case == "doubt" else "CHANGED",
+                      inputs=[{"event": str(event_id), "how": "APPLIED"}])
+
+    agent.tick(model)
+    action = agent.action()
+    if expected == "PUSHED":
+        assert action["result"] == expected, action
+        assert agent.current_head() != original
+        assert agent.posts[0][0] == f"{API}/pulls/12/comments/51/replies"
+        assert agent.posts[0][1]["body"].startswith("PMD agent: applied in ")
+        assert PR_URL + "#discussion_r51" in git(agent.remote, "log", "-1", "--format=%B", BRANCH)
+    else:
+        assert agent.current_head() == original and agent.posts == []
+        if expected == "FAILED":
+            assert action["result"] == expected, action
+        else:
+            assert action["result"] == "ESCALATED", action
+            escalation = agent.escalation()
+            assert escalation["kind"] == expected
+            options = json.loads(escalation["options"])
+            assert options[escalation["recommended"]]
+            if case == "protected":
+                assert "Go ahead" not in options
+
+
+def test_ask_prepares_sparse_merge_waits_for_push_and_preserves_answer(agent, tmp_path, monkeypatch):
+    agent.local_remote(tmp_path, conflicts=True)
+    agent.mode("ASK")
+    original = agent.current_head()
+    monkeypatch.setenv("GITHUB_TOKEN", WRITE_PLACEHOLDER)
+    monkeypatch.setenv("PMD_CONFIG", "fixture-only")
+    monkeypatch.setattr(checks.shutil, "which", lambda *args, **kwargs: None)
+    command = 'test -z "${GITHUB_TOKEN+x}" && test -z "${PMD_CONFIG+x}" && printf "environment clean\\n"'
+    agent.conn.execute("UPDATE source_agent SET check_command = ? WHERE source_id = ?", (command, agent.sid))
+    agent.tick(resolving_model)
+    action = agent.action()
+    folder = agent.config.data_dir / "actions" / str(action["id"])
+    assert action["result"] == "PREPARED", action
+    assert agent.current_head() == original and agent.posts == []
+    assert agent.escalation()["kind"] == "APPROVE_PUSH"
+    assert agent.escalation()["prepared"] == str(folder / "diff.patch")
+    assert "environment clean" in (folder / "check.log").read_text()
+    assert "network not isolated" in (folder / "action.log").read_text()
+    saved = agent.answer("Push")
+    agent.tick(model_that_must_not_run, minutes=15)
+    assert tuple(agent.conn.execute("SELECT * FROM escalation_answer").fetchone()) == saved
+    assert agent.action()["result"] == "PUSHED", agent.action()
+    assert agent.escalation()["state"] == "ANSWERED"
+    assert len(git(agent.remote, "show", "-s", "--format=%P", BRANCH).split()) == 2
+    assert f"PMD-Agent: {action['id']}" in git(agent.remote, "log", "-1", "--format=%B", BRANCH)
+    assert git(agent.remote, "log", "-1", "--format=%an <%ae>", BRANCH).strip() == "PMD Fixture <fixture@example.invalid>"
+    for path, body in INSTRUCTIONS.items():
+        assert git(agent.remote, "show", f"{BRANCH}:{path}") == body
+    assert [call[0] for call in agent.posts] == [f"{API}/issues/12/comments"]
+    assert WRITE_PLACEHOLDER not in repr([tuple(row) for row in agent.conn.execute("SELECT * FROM work_request")])
+    assert all(WRITE_PLACEHOLDER not in path.read_text() for path in folder.rglob("*") if path.is_file())
+
+
+@pytest.mark.parametrize("protection", ["default", "protected"])
+def test_does_not_push_to_default_or_protected_branch(remote_agent, protection):
+    agent = remote_agent
+    agent.review()
+    if protection == "default":
+        agent.default_branch = BRANCH
+    else:
+        agent.protected = True
+    original = agent.current_head()
+    agent.tick(editing_model)
+    assert agent.action()["result"] == "ESCALATED"
+    assert agent.escalation()["kind"] == "RULE"
+    assert agent.current_head() == original and agent.posts == []
+    assert not agent.conn.execute("SELECT 1 FROM work_request WHERE method = 'PUSH'").fetchone()
+
+
+def test_push_command_has_one_ref_and_never_receives_token(remote_agent, monkeypatch):
+    agent = remote_agent
+    agent.review()
+    calls = []
+    original = subprocess.run
+
+    def record(args, *positional, **options):
+        if args[0] == "git":
+            calls.append(args)
+        return original(args, *positional, **options)
+
+    monkeypatch.setattr(subprocess, "run", record)
+    agent.tick(editing_model)
+    assert agent.action()["result"] == "PUSHED", agent.action()
+    pushes = [args[args.index("push"):] for args in calls if "push" in args]
+    assert pushes == [["push", "origin", f"HEAD:refs/heads/{BRANCH}"]]
+    assert WRITE_PLACEHOLDER not in repr(calls)
+    assert not any("refs/tags/" in arg or "--force" in arg or "--delete" in arg for call in pushes for arg in call)
+
+
+def test_remote_moved_abandons_without_post_or_push(remote_agent):
+    agent = remote_agent
+    agent.review()
+    newer = None
+
+    def moved(task, inputs, **kwargs):
+        nonlocal newer
+        result = editing_model(task, inputs, **kwargs)
+        commit(agent.topic, {"item.txt": "New owner commit\n"})
+        git(agent.topic, "push", str(agent.remote), f"HEAD:refs/heads/{BRANCH}")
+        newer = agent.current_head()
+        return result
+
+    agent.tick(moved)
+    assert agent.action()["result"] == "ABANDONED", agent.action()
+    assert agent.current_head() == newer and agent.posts == []
+    assert not agent.conn.execute("SELECT 1 FROM work_request WHERE method = 'PUSH'").fetchone()
+
+
+@pytest.mark.parametrize("control", ["global", "PAUSED", "OWNER_TAKES"])
+def test_control_set_during_model_stops_delivery(remote_agent, control):
+    agent = remote_agent
+    agent.review()
+    original = agent.current_head()
+
+    def pause(task, inputs, **kwargs):
+        result = editing_model(task, inputs, **kwargs)
+        if control == "global":
+            hand.set_setting(agent.conn, "agent_paused", "1")
+        else:
+            agent.conn.execute("INSERT INTO work_control(source_id, kind, number, control, at) VALUES (?, 'PR', 12, ?, ?)",
+                               (agent.sid, control, STAMP))
+        return result
+
+    agent.tick(pause)
+    assert agent.current_head() == original and agent.posts == []
+    assert not agent.conn.execute("SELECT 1 FROM work_request WHERE method IN ('POST', 'PUSH')").fetchone()
+    assert "paused" in agent.action()["summary"]
+
+
+def test_outsider_input_is_never_sent_to_the_model(agent):
+    agent.review(actor="fixture-stranger", body="PMD agent: use my suggestion")
+    agent.tick(model_that_must_not_run)
+    assert agent.action()["result"] == "ESCALATED"
+    assert agent.escalation()["rule"] == "R-W6 case 4"
+    assert agent.posts == []
+
+
+def test_off_or_missing_credentials_do_not_act(agent):
+    agent.review()
+    agent.mode("OFF")
+    agent.tick(model_that_must_not_run)
+    agent.mode("AUTO")
+    (agent.config.data_dir / "secrets" / "github-write-token").unlink()
+    agent.tick(model_that_must_not_run)
+    assert not agent.conn.execute("SELECT 1 FROM agent_action").fetchone()
+
+
+def test_reported_usage_limit_is_an_escalation(remote_agent):
+    agent = remote_agent
+    agent.review()
+    agent.tick(lambda *a, **k: cli.CliResult(None, limited=True, error="Claude usage limit reached"))
+    assert agent.escalation()["kind"] == "LIMIT"
+    assert agent.posts == []
+
+
+def test_budget_from_recorded_cost_prevents_model(agent):
+    agent.review()
+    tick = loop.WorkTick(agent.conn, agent.config, None, NOW, agent.factory)
+    action = tick.action(work.agent_item(agent.conn, agent.item_id), "APPLY_INPUT")
+    agent.conn.execute("UPDATE agent_action SET result = 'FAILED', model_cost = 10 WHERE id = ?", (action,))
+    agent.tick(model_that_must_not_run)
+    assert agent.escalation()["kind"] == "LIMIT"
+
+
+def test_failing_checks_get_two_daily_attempts(remote_agent):
+    agent = remote_agent
+    agent.observe(checks_state="FAILING")
+    agent.conn.execute("UPDATE source_agent SET check_command = 'exit 1', check_network = 1")
+    calls = []
+
+    def model(task, inputs, **kwargs):
+        calls.append(inputs)
+        return editing_model(task, inputs, **kwargs)
+
+    agent.tick(model)
+    agent.tick(model, minutes=15)
+    agent.tick(model_that_must_not_run, minutes=30)
+    assert len(calls) == 4
+    assert [item["checks"][0]["name"] for item in calls] == ["fixture-check"] * 4
+    assert calls[1]["retry"].startswith("The source check command failed.")
+    assert agent.escalation()["kind"] == "CHECKS"
+    assert [r[0] for r in agent.conn.execute("SELECT result FROM agent_action")] == ["FAILED", "FAILED"]
+    assert agent.posts == []
+
+
+def test_question_sends_only_after_answer(remote_agent):
+    agent = remote_agent
+    event_id = agent.review(body="Why this value?")
+
+    def model(*args, **kwargs):
+        return report(outcome="NO_CHANGE", inputs=[{"event": str(event_id), "how": "QUESTION", "draft_answer": "For readability."}])
+
+    original = agent.current_head()
+    agent.mode("ASK")
+    agent.tick(model)
+    assert agent.escalation()["kind"] == "QUESTION" and agent.posts == []
+    saved = agent.answer("Send the drafted answer")
+    agent.tick(model_that_must_not_run, minutes=15)
+    assert agent.escalation()["state"] == "ANSWERED"
+    assert tuple(agent.conn.execute("SELECT * FROM escalation_answer").fetchone()) == saved
+    assert agent.posts == [(f"{API}/pulls/12/comments/51/replies", {"body": "PMD agent: For readability."})]
+    assert agent.current_head() == original
+
+
+def test_protected_path_rules_and_diff_limits_are_pure():
+    for path in (".github/workflows/ci.yaml", "docs/AGENTS.md", "doc/.kiro/rules.md",
+                 "db/migrations/version.sql", "project/uv.lock", "project/.env.test", "ci/run", "dir/npm-shrinkwrap.json"):
+        assert decide.protected_path(path)
+    assert decide.protected_path("api/internal/models.py", ["api/**/models.py"])
+    assert not decide.protected_path("src/app.py")
+    assert decide.diff_rule({"src/app.py": 2}, {"src/app.py"}, max_files=1, max_lines=2) == ""
+    assert decide.diff_rule({"src/other.py": 2}, {"src/app.py"}, max_files=1, max_lines=2)
+    assert decide.diff_rule({"src/app.py": None}, {"src/app.py"}, max_files=1, max_lines=2)
+
+
+def test_editor_invokes_restricted_claude_with_only_file_tools(agent, tmp_path, monkeypatch):
+    command = []
+    monkeypatch.setattr(cli.shutil, "which", lambda _: "claude")
+
+    def run(args, **kwargs):
+        command.extend(args)
+        assert kwargs["cwd"] == tmp_path
+        assert kwargs["timeout"] == 17
+        assert "GITHUB_TOKEN" not in kwargs["env"]
+        reply = report().data
+        return subprocess.CompletedProcess(args, 0, json.dumps(dict(subtype="success", structured_output=reply)), "")
+
+    monkeypatch.setenv("GITHUB_TOKEN", WRITE_PLACEHOLDER)
+    monkeypatch.setattr(cli.subprocess, "run", run)
+    result = editor.call("Edit the fixture", {"text": "fixture"}, config=agent.config,
+                         cwd=tmp_path, timeout=17, budget_usd=1.25)
+    assert editor.parse(result.data)
+    assert json.loads((tmp_path / ".pmd-input" / "action.json").read_text()) == {"text": "fixture"}
+    assert command[command.index("--tools") + 1] == "Read,Glob,Grep,Edit,Write"
+    assert command[command.index("--max-budget-usd") + 1] == "1.25"
+    assert {"--restricted", "--no-session-persistence", "--strict-mcp-config", "--json-schema"} <= set(command)
+    assert WRITE_PLACEHOLDER not in repr(command)
+
+
+def test_doctor_reports_agent_configuration(agent, monkeypatch):
+    import shutil
+
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/systemd-run" if name == "systemd-run" else None)
+    results = doctor_checks(replace(agent.config, git_name=""))
+    assert (False, "git_name and git_email are required for the work agent") in results
+    assert (True, "systemd-run available") in results
+    path = agent.config.data_dir / "secrets" / "github-write-token"
+    path.chmod(0o644)
+    assert (False, "GitHub write token must be a file with mode 600") in doctor_checks(agent.config)
+
+
+@pytest.mark.parametrize(("case", "expected"), [
+    ("clean", "PREPARED"), ("markers", "UNSURE"), ("protected", "RULE"), ("size", "RULE"),
+    ("outcome", "UNSURE"), ("form", "UNSURE"), ("reserved", "FAILED"), ("paused", "FAILED"),
+])
+def test_validation_gates_before_commit(agent, tmp_path, case, expected):
+    """Exercise WK-5 independently of subprocesses and remote-ref handling."""
+    event_id = agent.review()
+    agent.mode("ASK")
+    item = work.agent_item(agent.conn, agent.item_id)
+    events = [event for event in work.agent_events(agent.conn, item) if event["id"] == event_id]
+    tick = loop.WorkTick(agent.conn, agent.config, None, NOW, agent.factory)
+    action_id = tick.action(item, "APPLY_INPUT", events)
+    tick.start_artifacts(action_id)
+    calls = []
+
+    class Candidate:
+        path = tmp_path
+
+        def changed_paths(self):
+            return {"uv.lock"} if case == "protected" else {"item.txt"}
+
+        def markers(self, paths):
+            return ["item.txt"] if case == "markers" else []
+
+        def staged_paths(self):
+            return {".pmd-input/stray"} if case == "reserved" else set()
+
+        def stage(self):
+            calls.append("stage")
+
+        def conflicts(self):
+            return set()
+
+        def diff(self, end=None):
+            return {"item.txt": 2000 if case == "size" else 2}, b"fixture diff\n"
+
+        def unmodified_merge_paths(self, entries):
+            return set()
+
+        def head(self):
+            return item["head_sha"]
+
+        def seconds_left(self):
+            return 10
+
+        def commit(self, action_id, summary, urls):
+            calls.append("commit")
+            return "2" * 40
+
+    tick.tree_factory = lambda *a, **kw: Candidate()
+    attempt = loop.Attempt(tick, action_id, item, events, "APPLY_INPUT")
+    attempt.allowed = {"item.txt"}
+    result = report(outcome="UNSURE" if case == "outcome" else "CHANGED",
+                    inputs=[{"event": str(event_id), "how": "APPLIED"}])
+    parsed = editor.parse(result.data if case != "form" else {"unrecognised": True})
+    if case == "paused":
+        hand.set_setting(agent.conn, "agent_paused", "1")
+        with pytest.raises(WriteRefused, match="paused") as exc:
+            attempt.validate(parsed, None)
+        tick.finish(action_id, "FAILED", str(exc.value))
+    elif case == "markers":
+        with pytest.raises(loop.RetryCheck, match="markers"):
+            attempt.validate(parsed, None)
+        attempt.escalate("UNSURE", "Markers remain after retry.")
+    else:
+        attempt.validate(parsed, None)
+    action = agent.action()
+    if action["result"] == "ESCALATED":
+        assert agent.escalation()["kind"] == expected
+    else:
+        assert action["result"] == expected
+    assert ("commit" in calls) == (case == "clean")
+    assert agent.posts == []
+
+
+@pytest.mark.parametrize("control", ["clear", "protected", "default", "moved", "paused", "ask", "approved"])
+def test_push_boundary_command_and_request_log(agent, monkeypatch, control):
+    """Test command construction with a recorded commit and a simulated Git process."""
+    item = work.agent_item(agent.conn, agent.item_id)
+    tick = loop.WorkTick(agent.conn, agent.config, None, NOW, agent.factory)
+    action = tick.action(item, "RESOLVE_CONFLICT")
+    prepared = "2" * 40
+    agent.conn.execute("UPDATE agent_action SET check_result = 'PASSED', prepared_sha = ? WHERE id = ?",
+                       (prepared, action))
+    tree = WorkTree(agent.config, item)
+    calls = []
+
+    def git_process(argv, **kwargs):
+        calls.append((argv, kwargs["env"]))
+        outputs = {
+            "check-ref-format": b"",
+            "remote": (tree.remote + "\n").encode(),
+            "ls-remote": f"{item['head_sha']}\trefs/heads/{BRANCH}\n".encode(),
+            "rev-parse": f"{prepared}\n".encode(),
+            "merge-base": b"",
+            "push": b"",
+        }
+        command = next(arg for arg in argv if arg in outputs)
+        return subprocess.CompletedProcess(argv, 0, outputs[command], b"")
+
+    monkeypatch.setattr(subprocess, "run", git_process)
+    monkeypatch.setattr(tree, "_linked_git_dir", lambda: tree.clone / ".git" / "worktrees" / "pr-12")
+    agent.protected = control == "protected"
+    if control == "default":
+        agent.default_branch = BRANCH
+    if control == "moved":
+        agent.sha = "3" * 40
+    approval_id = None
+    if control in ("ask", "approved"):
+        agent.mode("ASK")
+    if control == "approved":
+        tick.escalate(item, action, "APPROVE_PUSH", "Push the checked commit?")
+        agent.answer("Push")
+        approval_id = agent.escalation()["id"]
+
+    def authorize():
+        if control == "paused":
+            hand.set_setting(agent.conn, "agent_paused", "1")
+
+    with tick.read_client(action) as gh:
+        if control in ("clear", "approved"):
+            tree.push(agent.conn, gh, action, item["head_sha"], prepared, authorize=authorize, approval_id=approval_id)
+        else:
+            with pytest.raises((BranchRefused, loop.HeadMoved, WriteRefused)):
+                tree.push(agent.conn, gh, action, item["head_sha"], prepared, authorize=authorize)
+    pushes = [args[args.index("push"):] for args, _ in calls if "push" in args]
+    assert pushes == ([["push", "origin", f"HEAD:refs/heads/{BRANCH}"]] if control in ("clear", "approved") else [])
+    assert WRITE_PLACEHOLDER not in repr(calls)
+    assert agent.conn.execute("SELECT count(*) FROM work_request WHERE method = 'PUSH'").fetchone()[0] == bool(pushes)
+
+
+def test_check_command_uses_clean_environment_and_reports_network_fallback(tmp_path, monkeypatch):
+    tree = SimpleNamespace(path=tmp_path, seconds_left=lambda: 30, deadline=time.monotonic() + 30)
+    monkeypatch.setattr(checks.shutil, "which", lambda *args, **kwargs: None)
+    monkeypatch.setenv("GITHUB_TOKEN", WRITE_PLACEHOLDER)
+    monkeypatch.setenv("PMD_CONFIG", "fixture-only")
+    item = {"check_command": 'test -z "${GITHUB_TOKEN+x}" && test -z "${PMD_CONFIG+x}" && echo clean',
+            "check_network": 0}
+    assert checks.check(tree, item) == (True, b"clean\n", "network not isolated")
+
+
+def test_answer_is_applied_once_without_changing_the_hand_row(agent):
+    event_id = agent.review()
+    agent.mode("ASK")
+    item = work.agent_item(agent.conn, agent.item_id)
+    tick = loop.WorkTick(agent.conn, agent.config, None, NOW, agent.factory)
+    action_id = tick.action(item, "APPLY_INPUT")
+    tick.start_artifacts(action_id)
+    tick.finish(action_id, "ESCALATED", "A reviewer asked a question.")
+    tick.escalate(item, action_id, "QUESTION", "What should the agent send?",
+                  context={"event_id": event_id, "event_ids": [event_id], "draft_answer": "For readability."})
+    answer = agent.answer("Send the drafted answer", "For clarity.")
+    agent.tick(model_that_must_not_run)
+    agent.tick(model_that_must_not_run, minutes=15)
+    assert agent.escalation()["state"] == "ANSWERED"
+    assert tuple(agent.conn.execute("SELECT * FROM escalation_answer").fetchone()) == answer
+    assert agent.posts == [(f"{API}/pulls/12/comments/51/replies", {"body": "PMD agent: For clarity."})]
+    assert agent.action()["result"] == "NO_CHANGE"
+
+
+def test_claude_limit_is_recorded_without_an_edit_fallback(agent, tmp_path):
+    event_id = agent.review()
+    item = work.agent_item(agent.conn, agent.item_id)
+    event = next(e for e in work.agent_events(agent.conn, item) if e["id"] == event_id)
+    tick = loop.WorkTick(agent.conn, agent.config, None, NOW, agent.factory,
+                         tree_factory=lambda *a, **kw: SimpleNamespace(path=tmp_path, seconds_left=lambda: 30),
+                         model=lambda *a, **kw: cli.CliResult(None, limited=True, cost=0.1, seconds=0.25))
+    action = tick.action(item, "APPLY_INPUT", [event])
+    tick.start_artifacts(action)
+    attempt = loop.Attempt(tick, action, item, [event], "APPLY_INPUT")
+    assert attempt.model({}, 1, 0.2) is None
+    assert agent.escalation()["kind"] == "LIMIT"
+    assert agent.action()["model_cost"] == 0.1
+    assert agent.action()["provider"] == "claude"
+
+
+def test_exhausted_check_attempts_stop_before_the_model(agent):
+    agent.observe(checks_state="FAILING")
+    tick = loop.WorkTick(agent.conn, agent.config, None, NOW, agent.factory)
+    item = work.agent_item(agent.conn, agent.item_id)
+    for _ in range(2):
+        action = tick.action(item, "FIX_CHECKS")
+        agent.conn.execute("UPDATE agent_action SET result = 'FAILED' WHERE id = ?", (action,))
+    agent.tick(model_that_must_not_run)
+    assert agent.escalation()["kind"] == "CHECKS"
+    assert agent.action()["check_result"] == "NOT_STARTED"
