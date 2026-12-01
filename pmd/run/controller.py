@@ -10,13 +10,15 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from ..adapters import Result, aidlc, github as gh_adapter, wbs
+from ..adapters import Result, aidlc, github as gh_adapter, links as link_adapter, wbs
 from ..config import Config
-from ..data import db, retention, run as R
+from ..data import db, retention, run as R, work as W
 from ..model import provider
 from ..rules import compare, schedule
+from ..rules.workdays import working_days_between
 from ..sources import git
 from ..sources.github import GitHubError, ReadOnlyGitHub, fetch_issues, fetch_pulls, fetch_repo, read_token
+from ..work import state as work_state
 from . import assessment, digest
 from .lock import Busy, exclusive
 
@@ -26,7 +28,8 @@ TABLE_PARTS = {
     "unit_state": "DOCS", "unit_stage_state": "DOCS", "task_state": "DOCS",
     "pr_state": "PULLS", "review_state": "PULLS", "issue_state": "ISSUES",
 }
-HEALTH_REFRESH = ("BASELINE", "PULLS", "DOCS", "PROSE", "HEALTH")
+HEALTH_REFRESH = ("BASELINE", "PULLS", "ISSUES", "DOCS", "PROSE", "HEALTH")
+LINK_REFRESH = ("BASELINE", "PULLS", "ISSUES", "PROSE")
 PR_LINKS = {"PR", "PR_SEARCH"}
 DOC_LINKS = {"TASK", "TASK_PREFIX", "UNIT"}
 
@@ -187,7 +190,8 @@ def _run(conn, config, name, trigger, project_key, source_key, now, github_facto
             prior = current["id"] if current else None
             snapshot_time = max(now, datetime.fromisoformat(current["created_at"])) if current else now
             snap = R.new_snapshot(conn, run_id, snapshot_time)
-            _merge(conn, prior, snap, run_id, name, projects, sources, source_key, fetched, prose, local_now)
+            _merge(conn, prior, snap, run_id, name, projects, sources, source_key, fetched, prose, local_now,
+                   publish_work=True)
             if name in HEALTH_REFRESH:
                 _publish_health(conn, prior, snap, projects, local_now, judgments, preserve=name not in ("BASELINE", "HEALTH"))
             digest_text = _write_changes(conn, run_id, name, snap, current, projects, now, local_now)
@@ -230,9 +234,12 @@ def _fetch(conn, config, run_id, name, projects, sources, source_key, checkpoint
     credentials = config.data_dir / "secrets" / "github-token"
     token = read_token(credentials) if {"PULLS", "ISSUES"} & set(parts) else None
     fetched = {}
+    owners, _ = W.owner_logins(conn)
 
     def log_request(method, host, path, status):
         R.log_request(conn, run_id=run_id, onboarding_id=None, method=method, host=host, path=path, status=status)
+        if owners:
+            W.log_request(conn, tick_id=run_id, method=method, host=host, path=path, status=status, at=R.stamp())
 
     for p in projects:
         for s in sources[p["id"]].values():
@@ -268,7 +275,9 @@ def _fetch(conn, config, run_id, name, projects, sources, source_key, checkpoint
                         read_at = legacy[0] if legacy else ""
                     since = datetime.fromisoformat(read_at) if read_at else None
                     fetch = {"BASELINE": fetch_repo, "PULLS": fetch_pulls, "ISSUES": fetch_issues}[name]
-                    counts = fetch(client, s["github_repo"], folder, since=since, now=now)
+                    known = W.poll_records(conn, sid, owners)
+                    counts = fetch(client, s["github_repo"], folder, since=since, now=now, owners=owners,
+                                   known_work=known if name == "BASELINE" else known[name])
                     client.save_cache(cache)
                 parsed = gh_adapter.extract(folder, source_id=sid, project_id=p["id"], snapshot_id=0,
                                             branch_pattern=p["branch_unit_pattern"], task_key_pattern=p["task_key_pattern"])
@@ -441,6 +450,8 @@ def _assess(conn, config, run_id, name, projects, sources, source_key, fetched, 
                 if not assessment.read(draft, conn, run_id, snap, previous, p, inputs, work, name == "BASELINE", budget):
                     problems.append(f"{p['key']}: some project prose could not be read")
                 assessment.stated_blockers(draft, snap, previous, pid, local_now.date(), holidays, source_ids={s.id for s in inputs})
+                if inputs and name == "BASELINE":
+                    _rebuild_links(draft, previous, snap, local_now.date())
                 for source in inputs:
                     facts = [dict(row) for row in draft.execute(
                         "SELECT * FROM fact WHERE snapshot_id = ? AND src_source_id = ? AND read_by = 'MODEL'", (snap, source.id))]
@@ -495,13 +506,27 @@ def _github_inputs(conn, previous, snap, sid, part, objects):
         if number in prior:
             old = json.loads(prior[number])
             item, old_item = (payload["pr"], old["pr"]) if part == "PULLS" else (payload, old)
+            item["pmd_updated_at"] = item.get("updated_at") or ""
             if all(item.get(key) == old_item.get(key) for key in ("title", "body")):
                 item["updated_at"] = old_item.get("updated_at", "")
+            # Comment endpoints return a delta; timeline and sub-issues return the whole list.
+            deleted = set(old.get("deleted_inputs", ())) | set(payload.get("deleted_inputs", ()))
+            for field in ("comments", "review_comments"):
+                new = payload.get(field, ())
+                deleted -= {f"{field}:{c['id']}" for c in new if c.get("id")}
+                if new or field in old or field in payload:
+                    comments = {c.get("id") or c.get("html_url"): c for c in (*old.get(field, ()), *new)}
+                    payload[field] = [c for c in comments.values() if f"{field}:{c.get('id')}" not in deleted]
+            if deleted:
+                payload["deleted_inputs"] = sorted(deleted)
+            for field in ("timeline", "sub_issues"):
+                if field not in payload and field in old:
+                    payload[field] = old[field]
         inputs.append({"snapshot_id": snap, "source_id": sid, "part": part, "number": number, "payload": json.dumps(payload)})
     return inputs
 
 
-def _merge(conn, previous, snap, run_id, name, projects, sources, source_key, fetched, prose, local_now):
+def _merge(conn, previous, snap, run_id, name, projects, sources, source_key, fetched, prose, local_now, *, publish_work=False):
     """Apply the prepared source reads to whichever snapshot precedes this one."""
     scope = {p["id"]: p for p in projects}
     parts = SOURCE_PARTS if name == "BASELINE" else (name,) if name in SOURCE_PARTS else ()
@@ -520,6 +545,8 @@ def _merge(conn, previous, snap, run_id, name, projects, sources, source_key, fe
         item_links.update({key: {link["kind"] for link in values} for key, values in links.items()})
 
     def disposition(table, row, pid):
+        if table == "link" or table == "blocker" and row["kind"] in ("LINK_OPEN", "CONFLICT"):
+            return "replace" if name in LINK_REFRESH else "keep"
         if table == "change":
             replaces_changes = name in ("DIGEST", "BASELINE") and (pid in scope or (pid is None and not scope_key))
             return "replace" if replaces_changes else "keep"
@@ -638,6 +665,125 @@ def _merge(conn, previous, snap, run_id, name, projects, sources, source_key, fe
         if name in ("BASELINE", "PROSE"):
             assessment.stated_blockers(conn, snap, previous, pid, local_now.date(), _holidays(conn, pid),
                                        source_ids=prose.keys())
+
+    if name in LINK_REFRESH:
+        items, repositories, links, problems = _rebuild_links(conn, previous, snap, local_now.date())
+        if publish_work:
+            for problem in problems:
+                R.add_problem(conn, run_id=run_id, stage="ST-2", adapter=problem.adapter,
+                              path=problem.path, reason=problem.reason)
+            if {"PULLS", "ISSUES"} & set(parts):
+                _update_work(conn, snap, stamp, fetched, items, repositories, links)
+
+
+def _rebuild_links(conn, previous, snap, today):
+    projects = {p["id"]: p for p in R.projects(conn)}
+    sources = {s["id"]: s for pid in projects for s in R.sources(conn, pid) if s["github_repo"]}
+    objects = {(row["source_id"], row["part"], row["number"]): json.loads(row["payload"])
+               for row in R.snapshot_rows(conn, "github_input", snap) if row["source_id"] in sources}
+    items = {}
+    for table, kind, part in (("pr_state", "PR", "PULLS"), ("issue_state", "ISSUE", "ISSUES")):
+        for row in conn.execute(f"SELECT * FROM {table} WHERE snapshot_id = ?", (snap,)):
+            sid, number = row["source_id"], row["number"]
+            if sid in sources:
+                items[sid, kind, number] = {"kind": kind, "row": dict(row),
+                                            "payload": objects.get((sid, part, number), {"pr": {}} if kind == "PR" else {})}
+    derived = link_adapter.extract(items, sources, projects, map(dict, R.snapshot_rows(conn, "fact", snap)))
+    links = derived.rows.get("link", [])
+    conn.execute("DELETE FROM link WHERE snapshot_id = ?", (snap,))
+    R.insert_many(conn, "link", [dict(row, snapshot_id=snap) for row in links])
+
+    def is_open(key):
+        return key in items and items[key]["row"]["state"].upper() == "OPEN"
+
+    def blocker(key, kind, detail):
+        row = items[key]["row"]
+        return {"snapshot_id": snap, "project_id": row["project_id"], "kind": kind, "subject_type": key[1],
+                "subject_key": str(key[2]), "detail": detail, "since": today.isoformat(),
+                **{col: row[col] for col in R.SRC_COLUMNS}}
+
+    prior = {(r["kind"], r["src_source_id"], r["subject_type"], r["subject_key"], r["detail"]): r["since"]
+             for r in R.snapshot_rows(conn, "blocker", previous) if r["kind"] in ("LINK_OPEN", "CONFLICT")}
+    found = [blocker(key, "CONFLICT", "GitHub reports a merge conflict")
+             for key, item in items.items() if key[1] == "PR" and item["row"]["merge_status"] == "dirty" and is_open(key)]
+    for link in links:
+        if link["kind"] not in ("DEPENDS_ON", "STACKED_ON"):
+            continue
+        start, target = link_adapter.endpoints(link)
+        if is_open(start) and is_open(target):
+            repo = sources[target[0]]["github_repo"]
+            found.append(blocker(start, "LINK_OPEN", f"{repo}#{target[2]} is open"))
+    conn.execute("DELETE FROM blocker WHERE snapshot_id = ? AND kind IN ('LINK_OPEN', 'CONFLICT')", (snap,))
+    holidays = {pid: _holidays(conn, pid) for pid in {b["project_id"] for b in found}}
+    for row in found:
+        key = (row["kind"], row["src_source_id"], row["subject_type"], row["subject_key"], row["detail"])
+        row["since"] = prior.get(key, row["since"])
+        row["age_days"] = working_days_between(date.fromisoformat(row["since"]), today, holidays[row["project_id"]])
+    # DEPENDS_ON and STACKED_ON may both point to the same open PR.
+    R.insert_many(conn, "blocker", list({(r["src_source_id"], r["subject_type"], r["subject_key"], r["kind"], r["detail"]): r
+                                        for r in found}.values()))
+    return items, sources, links, derived.problems
+
+
+def _update_work(conn, snap, stamp, fetched, items, sources, links):
+    owners, _ = W.owner_logins(conn)
+    if not owners:
+        return
+    reviews = {}
+    for row in conn.execute("SELECT * FROM review_state WHERE snapshot_id = ? ORDER BY reviewer_raw", (snap,)):
+        reviews.setdefault((row["source_id"], "PR", row["pr_number"]), []).append(dict(row))
+    def owner_items():
+        return W.my_prs(conn)["items"] + W.my_issues(conn)["items"]
+
+    def identity(item):
+        return item["source_id"], item["kind"], item["number"]
+
+    prior = {identity(item) for item in owner_items() if item["github_state"] == "OPEN"}
+    seen_pulls = {}
+    for key, item in items.items():
+        sid, kind, number = key
+        read = fetched.get((sid, "PULLS"))
+        if kind != "PR" or not read or not read.read or number not in read.objects:
+            continue
+        for role in ("PR", "REVIEW_OWED"):
+            outcome = W.update_item(conn, sources[sid], item["row"], item["payload"], role, owners, reviews.get(key, []), stamp)
+            if role == "PR" and outcome:
+                seen_pulls[key] = outcome
+
+    closing = {}
+    for link in links:
+        if link["kind"] != "CLOSES":
+            continue
+        start, target = link_adapter.endpoints(link)
+        if start in items and items[start]["row"]["state"] == "OPEN":
+            classification = seen_pulls.get(start)
+            if not classification:
+                saved = conn.execute("SELECT state, turn, details, github_state FROM work_item "
+                                     "WHERE source_id = ? AND kind = ? AND number = ?", start).fetchone()
+                if saved and saved["github_state"] == "OPEN":
+                    classification = work_state.State(saved["state"], saved["turn"],
+                                                      json.loads(saved["details"]).get("turn_reviewer", ""))
+                else:
+                    classification = work_state.pr_state(items[start]["row"], reviews=reviews.get(start, ()))
+            closing.setdefault(target, []).append({
+                "classification": classification, "item": {"source_key": sources[start[0]]["key"],
+                "repository": sources[start[0]]["github_repo"], "number": start[2], "title": items[start]["row"]["title"],
+                "url": items[start]["row"]["src_url"], "state": classification.state},
+            })
+    for key, item in items.items():
+        sid, kind, number = key
+        if kind != "ISSUE":
+            continue
+        read = fetched.get((sid, "ISSUES"))
+        observed = bool(read and read.read and number in read.objects)
+        if observed or key in prior:
+            candidates = sorted(closing.get(key, ()), key=lambda value: (
+                value["item"]["repository"], value["item"]["number"]))
+            W.update_item(conn, sources[sid], item["row"], item["payload"], kind, owners, [], stamp,
+                          closing_pr=next(iter(candidates), None), observed=observed)
+    keys = {identity(item) for item in owner_items()}
+    link_stamp = conn.execute("SELECT created_at FROM snapshot WHERE id = ?", (snap,)).fetchone()[0]
+    W.replace_links(conn, keys, links, link_stamp, removed=prior - keys)
 
 
 def _holidays(conn, pid):

@@ -3,6 +3,7 @@
 import ast
 import json
 from datetime import UTC, datetime
+from importlib.util import resolve_name
 from pathlib import Path
 
 import httpx
@@ -217,23 +218,45 @@ def _imports(package: Path) -> set[str]:
     names = set()
     for f in package.rglob("*.py"):
         tree = ast.parse(f.read_text())
+        owner = ".".join(("pmd", package.name, *f.relative_to(package).parent.parts))
+        aliases = {}
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):
-                base = node.module or ""
-                level = "." * node.level
-                names.add(level + base)
-                names.update(f"{level}{base}.{a.name}".replace("..", ".") for a in node.names)
+                module = resolve_name("." * node.level + (node.module or ""), owner)
+                names.add(module)
+                for alias in node.names:
+                    name = f"{module}.{alias.name}"
+                    names.add(name)
+                    aliases[alias.asname or alias.name] = name
             elif isinstance(node, ast.Import):
-                names.update(a.name for a in node.names)
+                for alias in node.names:
+                    names.add(alias.name)
+                    name = alias.asname or alias.name.split(".")[0]
+                    aliases[name] = alias.name if alias.asname else name
+
+        def qualified(node):
+            if isinstance(node, ast.Name):
+                return aliases.get(node.id, node.id)
+            if isinstance(node, ast.Attribute):
+                return f"{qualified(node.value)}.{node.attr}"
+            return ""
+
+        names.update(qualified(node) for node in ast.walk(tree) if isinstance(node, ast.Attribute))
     return names
 
 
 def test_import_rule():
-    """PR-2: run and onboard never import data.hand; web never imports data.run."""
+    """PR-2 and PR-20: hand, run and work use their own write interfaces."""
+    from pmd.data.work import WORK_WRITES
+
     root = Path(__file__).resolve().parents[1] / "pmd"
-    for pkg in ("run", "onboard", "adapters", "sources", "rules", "model"):
+    for pkg in ("run", "onboard", "adapters", "sources", "rules", "model", "work", "web"):
         found = _imports(root / pkg)
-        assert not any(n.endswith("data.hand") or n.endswith("data import hand") or n == "..data.hand" for n in found), (pkg, found)
-        assert not any(n.endswith(".hand") and "data" in n for n in found), (pkg, found)
-    web = _imports(root / "web")
-    assert not any(n.endswith("data.run") or n.endswith(".data.run") for n in web), web
+        if pkg != "web":
+            assert not any(n == "pmd.data.hand" or n.startswith("pmd.data.hand.") for n in found), (pkg, found)
+        if pkg in ("work", "web"):
+            assert not any(n == "pmd.data.run" or n.startswith("pmd.data.run.") for n in found), (pkg, found)
+        if pkg == "web":
+            assert not ({f"pmd.data.work.{n}" for n in {*WORK_WRITES, "*"}} & found), found
+        if pkg != "work":
+            assert not any(n.startswith(("pmd.work.tree", "pmd.work.writer")) for n in found), (pkg, found)

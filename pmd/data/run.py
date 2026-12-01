@@ -17,10 +17,11 @@ from .db import RUN_TABLES, transaction
 SRC_COLUMNS = ("src_source_id", "src_commit", "src_path", "src_line_from", "src_line_to", "src_object", "src_number", "src_url")
 SOURCE_TABLES = ("unit_state", "unit_stage_state", "task_state", "pr_state", "review_state", "issue_state", "fact")
 CARRY_TABLES = (*SOURCE_TABLES, "blocker", "item_state", "proposal", "unmatched_name", "change",
-                "model_source", "source_checkpoint", "github_input")
+                "model_source", "source_checkpoint", "github_input", "link")
 PROJECT_JOINS = {
     "item_state": ("JOIN evidence_item e ON e.id = x.evidence_item_id JOIN gate g ON g.id = e.gate_id", "g.project_id"),
     "proposal": ("JOIN gate g ON g.id = x.gate_id", "g.project_id"),
+    "link": ("JOIN source s ON s.id = x.from_source_id", "s.project_id"),
     **{table: ("JOIN source s ON s.id = x.source_id", "s.project_id")
        for table in ("model_source", "source_checkpoint", "github_input")},
 }

@@ -25,6 +25,9 @@ HAND_TABLES = (
     "person_alias",
     "evidence_link",
     "onboarding_decision",
+    "source_agent",
+    "work_control",
+    "escalation_answer",
 )
 
 # Tables written by the run and onboarding processes only (Part 2 §6-3).
@@ -54,6 +57,7 @@ RUN_TABLES = (
     "model_source",
     "source_checkpoint",
     "github_input",
+    "link",
 )
 
 

@@ -143,3 +143,45 @@ def saved_pulls() -> list[dict]:
          "reviews": [{"user": {"login": "bayu-dev"}, "state": "APPROVED", "submitted_at": "2026-11-21T01:00:00Z", "html_url": ""}],
          "requests": [], "checks": "NONE"},
     ]
+
+
+def saved_work(repo, pulls):
+    """Owner work, comments, timeline and sub-issues from an invented repository."""
+    root = f"https://github.com/{repo}"
+    mine, owed, _ = pulls
+    mine["pr"]["body"] = "Closes #1\nDepends on #2\nSee #4 and https://github.com/synthetic-neighbour/untracked/issues/8"
+    mine["pr"]["base"]["ref"] = owed["pr"]["head"]["ref"]
+    owed["pr"]["requested_reviewers"] = [{"login": "RANI-P"}]
+    issues = [
+        {"number": number, "title": title, "body": body, "state": "open", "assignees": assignees,
+         "labels": [{"name": "pilot"}], "user": {"login": "bayu-dev"}, "html_url": f"{root}/issues/{number}",
+         "updated_at": "2026-11-25T01:50:00Z"}
+        for number, title, body, assignees in (
+            (1, "Landing page", "", [{"login": "Rani-P"}]),
+            (2, "Release dependency", "", []),
+            (3, "Sub-issue for 1.001", "In unit/alpha", []),
+            (4, "Related work", "", []),
+        )
+    ]
+    at = "2026-11-25T01:45:00Z"
+    pr_comment = {"id": 41, "body": "Please confirm the label and see #2.", "user": {"login": "bayu-dev"},
+                  "created_at": at, "html_url": f"{root}/pull/12#issuecomment-41"}
+    inline = {"id": 42, "body": "Can this be clearer?", "user": {"login": "visitor"}, "created_at": at,
+              "path": "sample.py", "line": 7, "html_url": f"{root}/pull/12#discussion_r42"}
+    issue_comment = {"id": 43, "body": "Tracked in #12.", "user": {"login": "bayu-dev"}, "created_at": at,
+                     "html_url": f"{root}/issues/1#issuecomment-43"}
+    return {
+        "/issues": (issues, '"issues"'),
+        "/pulls/12": ({**mine["pr"], "mergeable": False, "mergeable_state": "dirty"}, None),
+        "/issues/12/timeline": ([], '"pull-timeline"'),
+        "/issues/12/comments": ([pr_comment], '"pr-comments"'),
+        "/pulls/12/comments": ([inline], '"inline"'),
+        "/issues/1/comments": ([issue_comment], '"issue-comments"'),
+        "/issues/1/timeline": ([
+            {"id": 71, "event": "cross-referenced", "source": {"issue": issues[3]}, "created_at": at},
+            {"id": 72, "event": "connected", "source": {"issue": owed["pr"]}, "created_at": at},
+            {"id": 73, "event": "disconnected", "source": {"issue": owed["pr"]}, "created_at": at},
+            {"id": 74, "event": "assigned", "assignee": {"login": "Rani-P"}, "created_at": at},
+        ], '"issue-timeline"'),
+        "/issues/1/sub_issues": ([issues[2]], '"sub-issues"'),
+    }

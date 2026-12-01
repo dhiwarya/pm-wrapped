@@ -25,6 +25,30 @@ class GitHubPermissionError(GitHubError):
     pass
 
 
+class GitHubNotFound(GitHubError):
+    pass
+
+
+def login(user):
+    return ((user or {}).get("login") or "").lower()
+
+
+def owner_pull(pr, owners):
+    head = (pr.get("head") or {}).get("repo") or {}
+    base = (pr.get("base") or {}).get("repo") or {}
+    same_repository = head.get("full_name") and base.get("full_name")
+    from_fork = head["full_name"].lower() != base["full_name"].lower() if same_repository else head.get("fork")
+    return login(pr.get("user")) in owners and not from_fork
+
+
+def owner_issue(issue, owners):
+    return any(login(assignee) in owners for assignee in issue.get("assignees") or ()) or login(issue.get("assignee")) in owners
+
+
+def review_owed(pr, owners):
+    return login(pr.get("user")) not in owners and any(login(reviewer) in owners for reviewer in pr.get("requested_reviewers") or ())
+
+
 class ReadOnlyGitHub:
     def __init__(self, token: str | None, *, log: Callable[[str, str, str, int | None], None] | None = None,
                  transport: httpx.BaseTransport | None = None, timeout: float = 30.0) -> None:
@@ -73,6 +97,8 @@ class ReadOnlyGitHub:
             raise GitHubError("GitHub rate limit reached")
         if response.status_code == 403 and "resource not accessible" in response.text.lower():
             raise GitHubPermissionError(f"GitHub denied read access to {path}")
+        if response.status_code == 404:
+            raise GitHubNotFound(f"GitHub answered 404 for {path}")
         if response.status_code >= 400:
             raise GitHubError(f"GitHub answered {response.status_code} for {path}")
         if response.status_code == 304 and saved:
@@ -140,8 +166,27 @@ def checks_state(gh: ReadOnlyGitHub, repo: str, sha: str) -> str:
     return "NONE"
 
 
+def _work_comments(gh, repo, number, record, *, pull=False):
+    prefix = f"/repos/{repo}"
+    params = {"since": record["checked_at"]} if record.get("checked_at") else None
+    fields = {"comments": (f"{prefix}/issues/{number}/comments", f"{prefix}/issues/comments")}
+    if pull:
+        fields["review_comments"] = (f"{prefix}/pulls/{number}/comments", f"{prefix}/pulls/comments")
+    answers = {field: gh.paged(path, params, max_pages=None) for field, (path, _) in fields.items()}
+    deleted = []
+    for field, comment_id in record.get("verify_comments", ()):
+        if field not in fields or any(str(c.get("id")) == comment_id for c in answers[field]):
+            continue
+        try:
+            answers[field].append(gh.json(f"{fields[field][1]}/{comment_id}"))
+        except GitHubNotFound:
+            deleted.append(f"{field}:{comment_id}")
+    return {**answers, "deleted_inputs": deleted}
+
+
 def fetch_pulls(gh: ReadOnlyGitHub, repo: str, dest: Path, *, since: datetime | None,
-                 closed_window_days: int = 30, now: datetime | None = None) -> dict:
+                 closed_window_days: int = 30, now: datetime | None = None,
+                 owners=(), known_work=None) -> dict:
     """Save what the run needs as JSON files under ``dest`` (Part 3 §10-2).
 
     Open PRs are listed every run. Closed PRs and issues are listed back to
@@ -154,23 +199,30 @@ def fetch_pulls(gh: ReadOnlyGitHub, repo: str, dest: Path, *, since: datetime | 
     open_prs = gh.paged(f"/repos/{repo}/pulls", {"state": "open", "sort": "updated", "direction": "desc"}, max_pages=None)
     closed_prs = gh.paged(f"/repos/{repo}/pulls", {"state": "closed", "sort": "updated", "direction": "desc"},
                           stop=lambda p: p.get("updated_at", "") < horizon_iso, max_pages=None)
+    known_work = known_work or {}
+    listed = {p["number"]: p for p in closed_prs + open_prs}
+    for number in sorted(known_work.keys() - listed.keys()):
+        listed[number] = gh.json(f"/repos/{repo}/pulls/{number}")
     pulls = []
     unread_checks = 0
-    for pr in {p["number"]: p for p in open_prs + closed_prs}.values():
-        number = pr["number"]
-        if pr["state"] == "open":
+    for number, pr in listed.items():
+        if pr["state"] == "open" or number in known_work and "merged_at" not in pr:
             # Only the individual PR endpoint reports mergeability. Use its head
             # for checks, even when the branch moved after the list request.
             pr = gh.json(f"/repos/{repo}/pulls/{number}")
         entry = {"pr": pr, "reviews": [], "requests": [], "checks": "NONE"}
         entry["reviews"] = gh.paged(f"/repos/{repo}/pulls/{number}/reviews", max_pages=None)
         if pr.get("state") == "open":
-            if pr.get("requested_reviewers"):
-                timeline = gh.paged(f"/repos/{repo}/issues/{number}/timeline")
+            mine = owner_pull(pr, owners)
+            if mine or pr.get("requested_reviewers"):
+                timeline = gh.paged(f"/repos/{repo}/issues/{number}/timeline", max_pages=None)
+                entry["timeline"] = timeline
                 entry["requests"] = [
                     {"login": (t.get("requested_reviewer") or {}).get("login", ""), "at": t.get("created_at", "")}
                     for t in timeline if t.get("event") == "review_requested"
                 ]
+            if mine:
+                entry.update(_work_comments(gh, repo, number, known_work.get(number, {}), pull=True))
             head_sha = (pr.get("head") or {}).get("sha")
             if head_sha:
                 try:
@@ -183,8 +235,9 @@ def fetch_pulls(gh: ReadOnlyGitHub, repo: str, dest: Path, *, since: datetime | 
                     # Only reuse the checks and reviews for the version we just read.
                     latest = gh.json(f"/repos/{repo}/pulls/{number}")
                     if (latest["state"] == "closed" or
-                            (latest["head"]["sha"] == head_sha and latest["base"]["sha"] == pr["base"]["sha"]
-                             and latest["updated_at"] == pr["updated_at"])):
+                            ((latest.get("head") or {}).get("sha") == head_sha
+                             and (latest.get("base") or {}).get("sha") == (pr.get("base") or {}).get("sha")
+                             and latest.get("updated_at") == pr.get("updated_at"))):
                         entry["pr"] = latest
         pulls.append(entry)
     (dest / "pulls.json").write_text(json.dumps(pulls), encoding="utf-8")
@@ -192,22 +245,36 @@ def fetch_pulls(gh: ReadOnlyGitHub, repo: str, dest: Path, *, since: datetime | 
 
 
 def fetch_issues(gh: ReadOnlyGitHub, repo: str, dest: Path, *, since: datetime | None,
-                 closed_window_days: int = 30, now: datetime | None = None) -> dict:
+                 closed_window_days: int = 30, now: datetime | None = None,
+                 owners=(), known_work=None) -> dict:
     dest.mkdir(parents=True, exist_ok=True)
     horizon = since or ((now or datetime.now(UTC)) - timedelta(days=closed_window_days))
     horizon_iso = horizon.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     url = f"/repos/{repo}/issues"
     updated = gh.paged(url, {"state": "all", "since": horizon_iso, "sort": "updated"}, max_pages=None)
     open_issues = gh.paged(url, {"state": "open"}, max_pages=None) if since is None else []
-    issues = {i["number"]: i for i in [*open_issues, *updated] if "pull_request" not in i}
+    assigned = [i for owner in sorted(owners) for i in gh.paged(
+        url, {"state": "open", "assignee": owner}, max_pages=None)] if since is not None else []
+    issues = {i["number"]: i for i in [*open_issues, *updated, *assigned] if "pull_request" not in i}
+    known_work = known_work or {}
+    for number in sorted(known_work.keys() - issues.keys()):
+        issues[number] = gh.json(f"{url}/{number}")
+    for number, issue in issues.items():
+        if issue.get("state") == "open" and owner_issue(issue, owners):
+            issue.update(_work_comments(gh, repo, number, known_work.get(number, {})))
+            issue["timeline"] = gh.paged(f"{url}/{number}/timeline", max_pages=None)
+            issue["sub_issues"] = gh.paged(f"{url}/{number}/sub_issues", max_pages=None)
     (dest / "issues.json").write_text(json.dumps(list(issues.values())), encoding="utf-8")
     return {"issues": len(issues)}
 
 
 def fetch_repo(gh: ReadOnlyGitHub, repo: str, dest: Path, *, since: datetime | None,
-                 closed_window_days: int = 30, now: datetime | None = None) -> dict:
-    return {**fetch_pulls(gh, repo, dest, since=since, closed_window_days=closed_window_days, now=now),
-            **fetch_issues(gh, repo, dest, since=since, closed_window_days=closed_window_days, now=now)}
+                 closed_window_days: int = 30, now: datetime | None = None,
+               owners=(), known_work=None) -> dict:
+    known_work = known_work or {}
+    args = dict(since=since, closed_window_days=closed_window_days, now=now, owners=owners)
+    return {**fetch_pulls(gh, repo, dest, **args, known_work=known_work.get("PULLS")),
+            **fetch_issues(gh, repo, dest, **args, known_work=known_work.get("ISSUES"))}
 
 
 def recent_prs(gh: ReadOnlyGitHub, repo: str, limit: int = 200) -> list[dict]:

@@ -74,8 +74,15 @@ def setup_linked(conn, monkeypatch):
     monkeypatch.setattr(controller, "read_token", lambda path: "invented-value")
 
     def handler(request):
+        assert request.method == "GET"
         path = request.url.path
         mock["paths"].append(path)
+        if answer := mock.get("github_answers", {}).get(path):
+            body, etag, *status = answer
+            mock.setdefault("requests", []).append((path, dict(request.url.params), request.headers.get("if-none-match")))
+            if etag and request.headers.get("if-none-match") == etag:
+                return httpx.Response(304)
+            return httpx.Response(status[0] if status else 200, json=body, headers={"etag": etag} if etag else {})
         for entry in mock["pulls"]:
             number = entry["pr"]["number"]
             if path.endswith(f"/pulls/{number}"):
@@ -342,7 +349,7 @@ def test_migration_marks_existing_digest_snapshots_daily():
                      (records.stamp(WED), records.stamp(WED)))
         conn.execute("INSERT INTO digest(snapshot_id, day, text, cards) VALUES (2, ?, 'Invented', '[]')",
                      (WED.date().isoformat(),))
-        assert db.migrate(conn) == [7]
+        assert db.migrate(conn) == [7, 8]
         assert [r[0] for r in conn.execute("SELECT feed FROM run ORDER BY id")] == ["BASELINE", "BASELINE"]
         assert [r[0] for r in conn.execute("SELECT daily FROM snapshot ORDER BY id")] == [0, 1]
 
