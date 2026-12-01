@@ -87,13 +87,23 @@ def cmd_web(config: Config, config_path: Path | None = None) -> int:
 
 
 def cmd_run(config: Config, args) -> int:
-    from .run.controller import run
+    from .run.controller import feed, run, tick
 
-    outcome = run(config, trigger=args.trigger.upper(), project_key=args.project, baseline=args.baseline)
-    print(f"{outcome.result}: run {outcome.run_id or '-'} {outcome.message}".rstrip())
-    for p in outcome.problems:
-        print("  problem: " + p)
-    return 0 if outcome.result in ("OK", "PARTIAL", "SKIPPED") else 1
+    if args.command == "tick":
+        outcomes = tick(config, trigger=args.trigger)
+    elif args.command == "feed":
+        outcomes = [(args.name, feed(config, args.name, trigger=args.trigger, project_key=args.project))]
+    else:
+        outcomes = [("baseline", run(config, trigger=getattr(args, "trigger", "hand"),
+                                    project_key=args.project, source_key=getattr(args, "source", None)))]
+    exit_code = 0
+    for name, outcome in outcomes:
+        prefix = f"{name} " if name else ""
+        details = " ".join("; ".join(filter(None, (outcome.message, *outcome.problems))).splitlines())
+        print(f"{prefix}{outcome.result}: run {outcome.run_id or '-'} {details}".rstrip())
+        if outcome.result not in ("OK", "PARTIAL", "SKIPPED"):
+            exit_code = 1
+    return exit_code
 
 
 def cmd_onboard(config: Config, args) -> int:
@@ -133,10 +143,21 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("web", help="serve the dashboard on the loopback address")
     sub.add_parser("doctor", help="check the installation")
-    p_run = sub.add_parser("run", help="read the sources and publish a snapshot")
+    from .rules.schedule import FEEDS
+
+    p_base = sub.add_parser("baseline", help="read all inputs for one project")
+    p_base.add_argument("--project", required=True)
+    p_base.add_argument("--source", help="one enabled source key")
+    p_feed = sub.add_parser("feed", help="refresh one feed")
+    p_feed.add_argument("name", choices=FEEDS)
+    p_feed.add_argument("--project", help="one project key (default: all active projects)")
+    p_tick = sub.add_parser("tick", help="run each due feed")
+    for command in (p_feed, p_tick):
+        command.add_argument("--trigger", choices=["schedule", "hand"], required=True)
+    p_run = sub.add_parser("run", help="read a baseline for all active projects")
     p_run.add_argument("--trigger", choices=["schedule", "hand"], default="hand")
     p_run.add_argument("--project", help="one project key (default: all active projects)")
-    p_run.add_argument("--baseline", action="store_true", help="read everything, not only changes")
+    p_run.add_argument("--baseline", action="store_true", help=argparse.SUPPRESS)
     p_onb = sub.add_parser("onboard", help="read a project's sources and propose its setup")
     p_onb.add_argument("--project", required=True)
     sub.add_parser("backup", help="make a consistent copy of the dashboard database")
@@ -144,8 +165,10 @@ def main(argv: list[str] | None = None) -> int:
     p_restore.add_argument("backup", type=Path)
     args = parser.parse_args(argv)
     config = load(args.config)
-    if args.command in ("run", "onboard"):
-        return {"run": cmd_run, "onboard": cmd_onboard}[args.command](config, args)
+    if args.command in ("baseline", "feed", "tick", "run"):
+        return cmd_run(config, args)
+    if args.command == "onboard":
+        return cmd_onboard(config, args)
     if args.command in ("backup", "restore"):
         return cmd_copy(config, args)
     if args.command == "web":

@@ -12,6 +12,7 @@ from pathlib import Path
 from .db import transaction
 
 SNAPSHOT_DAYS = 90
+FEED_SNAPSHOT_DAYS = 2
 WORK_DAYS = 14
 # Phase 2 tables have no snapshot foreign key. Phase 3 tables cascade from it.
 SNAPSHOT_ROWS = ("unit_state", "unit_stage_state", "task_state", "pr_state", "review_state", "issue_state",
@@ -21,19 +22,24 @@ WORK_DIR = re.compile(r"(?:onboard-)?[1-9][0-9]*")
 
 def prune_snapshots(conn: sqlite3.Connection, local_now: datetime, keep_days: int) -> int:
     cutoff = local_now.date() - timedelta(days=keep_days)
+    setting = conn.execute("SELECT value FROM setting WHERE key = 'feed_snapshot_days'").fetchone()
+    feed_days = int(setting[0]) if setting else FEED_SNAPSHOT_DAYS
+    feed_cutoff = local_now - timedelta(days=feed_days)
     with transaction(conn):
         current = conn.execute("SELECT snapshot_id FROM current_snapshot").fetchone()
         if current is None:
             return 0
         weeks = set()
         expired = []
-        rows = conn.execute("SELECT id, created_at, published_at FROM snapshot ORDER BY created_at DESC, id DESC")
+        rows = conn.execute("SELECT id, created_at, published_at, daily FROM snapshot ORDER BY created_at DESC, id DESC")
         for row in rows:
-            day = datetime.fromisoformat(row["created_at"]).astimezone(local_now.tzinfo).date()
+            created = datetime.fromisoformat(row["created_at"]).astimezone(local_now.tzinfo)
+            day = created.date()
             week = day.isocalendar()[:2]
-            if day < cutoff and row["id"] != current[0] and (not row["published_at"] or week in weeks):
-                expired.append((row["id"],))
-            if row["published_at"]:
+            if created < feed_cutoff and row["id"] != current[0]:
+                if not row["published_at"] or not row["daily"] or day < cutoff and week in weeks:
+                    expired.append((row["id"],))
+            if row["daily"] and row["published_at"]:
                 weeks.add(week)
         for table in SNAPSHOT_ROWS:
             conn.executemany(f"DELETE FROM {table} WHERE snapshot_id = ?", expired)
@@ -89,6 +95,18 @@ def remove_mirrors(root: Path, source_ids) -> None:
             target.unlink()
         elif target.is_dir():
             shutil.rmtree(target)
+
+
+def remove_github_cache(root: Path, source_ids) -> None:
+    if root.is_symlink():
+        raise OSError("the GitHub cache directory is a symbolic link")
+    for feed in ("baseline", "pulls", "issues"):
+        folder = root / feed
+        if folder.is_symlink():
+            raise OSError("a GitHub feed cache directory is a symbolic link")
+        for source_id in source_ids:
+            for suffix in (".json", ".tmp"):
+                (folder / f"{source_id}{suffix}").unlink(missing_ok=True)
 
 
 def remove_digest_files(root: Path, days: list[str]) -> None:

@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from pmd.data import hand
 from pmd.model import cli
 from pmd.onboard.agent import onboard
-from pmd.run.controller import run
+from pmd.run.controller import feed, run, tick
 from pmd.web.app import create_app
 
 from .conftest import ORIGIN, post
@@ -29,8 +29,12 @@ def live(config, conn, tmp_path):
         spawned.append(args)
         if args[0] == "onboard":
             onboard(config, args[2], now=clock["now"], claude=lambda prompt, schema, *, cwd, config: cli.CliResult(MODEL_ANSWER, cost=0.1))
-        elif args[0] == "run":
-            run(config, trigger="HAND", project_key=args[args.index("--project") + 1] if "--project" in args else None, now=clock["now"])
+        elif args[0] == "baseline":
+            run(config, project_key=args[2], now=clock["now"])
+        elif args[0] == "feed":
+            feed(config, args[1], trigger=args[3], now=clock["now"])
+        elif args[0] == "tick":
+            list(tick(config, trigger=args[2], now=clock["now"]))
 
     app = create_app(config, now=lambda: clock["now"], spawn=spawn)
     repo = make_aidlc_repo(tmp_path / "widgets")
@@ -73,7 +77,8 @@ def test_add_from_a_repository_review_and_run(live, conn):
     gates_now = {g["key"]: g["date"] for g in hand.list_gates(conn, hand.get_project(conn, "WIDGETS")["id"])}
     assert gates_now == {"G1": "2026-12-04", "G2": "2027-01-22"}
 
-    r = post(live, "/run", {"project": "WIDGETS"})
+    r = post(live, "/p/WIDGETS/baseline")
+    assert live.spawned[-1] == ["baseline", "--project", "WIDGETS"]
     assert "Run started" in r.text and "/runs" in str(r.url)
     assert "OK" in r.text and "facts" in r.text
     today = live.get("/").text
@@ -118,7 +123,7 @@ def test_sources_reading_links_and_names(live, conn):
     assert "Link removed" in r.text
     conn.execute("UPDATE source SET enabled = 0 WHERE github_repo = 'acme/widgets'")  # test only: no network
     post(live, f"/p/WIDGETS/proposals/{next(iter(proposal_ids(conn, 'WBS').values()))}", {"action": "accept"})
-    post(live, "/run", {})
+    post(live, "/p/WIDGETS/baseline")
     settings = live.get("/settings").text
     assert "Names with no person" in settings and "Rani" in settings
     r = post(live, "/settings/names", {"value": "Rani", "kind": "WBS", "person": "Rani Putri"})
@@ -229,14 +234,14 @@ def test_timeline_uses_only_wbs_and_clears_after_its_removal(live, conn):
     hand.create_gate(conn, pid, "MANUALGATE", "Hand gate", "2034-03-14")
     assert "Timeline skipped" in live.get("/timeline").text
     post(live, f"/p/WIDGETS/proposals/{next(iter(proposal_ids(conn, 'WBS').values()))}", {"action": "accept"})
-    post(live, "/run")
+    post(live, "/feeds/docs/run")
     for view in ("table", "chart"):
         page = live.get(f"/timeline?view={view}").text
         assert "Sign-in flow" in page and "G1" in page
         assert "MANUALGATE" not in page and "Hand-only item" not in page
     git(live.repo, "mv", "plan/wbs.csv", "plan/schedule.csv")
     git(live.repo, "commit", "-qm", "Move the file")
-    post(live, "/run")
+    post(live, "/feeds/docs/run")
     page = live.get("/timeline").text
     assert "Timeline skipped" in page and "Sign-in flow" not in page
     assert "Hand-only item" in live.get("/p/WIDGETS?tab=tasks").text

@@ -9,7 +9,7 @@ import httpx
 import pytest
 
 from pmd.data import hand
-from pmd.run.controller import run
+from pmd.run.controller import feed, run
 from pmd.run.lock import exclusive
 from pmd.sources.github import ReadOnlyGitHub
 
@@ -105,25 +105,27 @@ def test_one_broken_source_is_partial_and_carries_rows_over(config, conn, linked
     del first, sid2
 
 
-def test_scheduled_run_skips_weekends_and_runs_once_a_day(config, conn, linked):
-    assert run(config, trigger="SCHEDULE", now=SAT).result == "SKIPPED"  # PR-10
+def test_scheduled_digest_skips_weekends_and_runs_once_a_day(config, conn):
+    hand.create_project(conn, "WIDGET", "Widget portal")
+    assert feed(config, "digest", trigger="SCHEDULE", now=SAT).result == "SKIPPED"  # PR-10
     assert conn.execute("SELECT count(*) FROM snapshot").fetchone()[0] == 0
-    assert run(config, trigger="SCHEDULE", now=WED).result == "OK"
-    assert run(config, trigger="SCHEDULE", now=WED).result == "SKIPPED"  # R-R3
+    assert feed(config, "digest", trigger="SCHEDULE", now=WED).result == "OK"
+    assert feed(config, "digest", trigger="SCHEDULE", now=WED).result == "SKIPPED"  # R-R3
     assert run(config, trigger="HAND", now=WED).result == "OK"
 
 
-def test_only_one_run_at_a_time(config, conn, linked):
-    with exclusive(config.data_dir / "run.lock", "test"):
+def test_only_one_baseline_at_a_time(config, conn):
+    with exclusive(config.data_dir / "locks" / "baseline.lock", "test"):
         out = run(config, now=WED)
     assert out.result == "REFUSED" and "in progress" in out.message
 
 
-def test_github_answers_become_prs_reviews_and_blockers(config, conn, linked, client):
+def test_github_answers_become_prs_reviews_and_blockers(config, conn, linked, client, monkeypatch):
     conn.execute("UPDATE source SET github_repo = 'acme/widgets' WHERE id = ?", (linked["sid"],))  # test only
-    secrets = config.data_dir / "secrets"
-    secrets.mkdir(parents=True, mode=0o700)
-    (secrets / "github-token").write_text("test-token")
+    from pmd.run import controller
+
+    credential = "invented-value"
+    monkeypatch.setattr(controller, "read_token", lambda path: credential)
     pulls = saved_pulls()
     ready_pr = {**pulls[1]["pr"], "number": 14, "title": "Pilot notes", "head": {"ref": "pilot", "sha": "listed-sha"},
                 "html_url": "https://github.com/acme/widgets/pull/14"}
@@ -172,7 +174,7 @@ def test_github_answers_become_prs_reviews_and_blockers(config, conn, linked, cl
     assert ("CHECK_FAILING", "12") in kinds and ("CHANGES_REQUESTED", "13") in kinds
     methods = {r[0] for r in conn.execute("SELECT method FROM request_log WHERE run_id = ?", (out.run_id,))}
     assert methods == {"GET"}  # acceptance point 4
-    assert "test-token" not in json.dumps([dict(r) for r in conn.execute("SELECT * FROM request_log")])
+    assert credential not in json.dumps([dict(r) for r in conn.execute("SELECT * FROM request_log")])
     assert prs[14]["approved_head"] and prs[14]["head_sha"] == "current-sha"
     for page in ("/", "/pulls"):
         html = client.get(page).text
@@ -180,15 +182,15 @@ def test_github_answers_become_prs_reviews_and_blockers(config, conn, linked, cl
         assert "Fix the failing checks." in html and 'href="https://github.com/acme/widgets/pull/14"' in html
     assert "runbook 1.003" not in client.get("/pulls").text
 
-    assert run(config, now=WED, trigger="SCHEDULE", github_factory=factory).result == "OK"
+    assert feed(config, "digest", trigger="SCHEDULE", now=WED).result == "OK"
     digest = client.get("/changes").text
     assert "Ready to merge · acme/widgets#14 · Pilot notes" in digest
     assert "Needs attention · acme/widgets#12" in digest
-    (secrets / "github-token").unlink()
+    credential = None
     assert run(config, now=WED, github_factory=factory).result == "PARTIAL"
     queue = client.get("/pulls").text
     assert "Unverified · 3" in queue and "Ready to merge" not in queue and "Awaiting GitHub data" in queue
-    (secrets / "github-token").write_text("test-token")
+    credential = "invented-value"
     deny_checks = True
     outcome = run(config, now=WED, github_factory=factory)
     assert outcome.result == "PARTIAL"
@@ -205,7 +207,7 @@ def test_github_answers_become_prs_reviews_and_blockers(config, conn, linked, cl
 def test_new_commits_are_read_on_the_next_run(config, conn, linked):
     run(config, now=WED)
     commit(linked["repo"], {"plan/wbs.csv": "WBS No,Task,Milestone,Owner,Start,Finish,Status,Depends on\n1.001,Sign-in flow,G1,Rani,2026-11-10,2026-11-20,Done,\n"})
-    out = run(config, now=WED)
+    out = feed(config, "docs", trigger="hand", now=WED)
     tasks = rows(conn, "task_state", out.snapshot_id)
     assert [(t["key"], t["status"]) for t in tasks] == [("1.001", "DONE")]
     assert not [b for b in rows(conn, "blocker", out.snapshot_id) if b["kind"] == "TASK_LATE"]

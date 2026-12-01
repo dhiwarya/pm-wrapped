@@ -20,7 +20,8 @@ class Source:
     checkout: Path
     mirror: Path
     github: Path
-    github_read: bool
+    docs_read: bool
+    github_through: dict[str, str]
 
 
 def previous_read(conn, snapshot, source_id):
@@ -64,9 +65,7 @@ def _old_facts(rows, source, passages):
         for key in ("id", "snapshot_id", "project_id"):
             del fact[key]
         fact["carried_over"] = 0
-        if fact["src_url"] and not source.github_read:
-            continue  # the fetch stage already carried these rows over
-        if fact["src_path"] and fact["src_commit"] != source.commit:
+        if source.docs_read and fact["src_path"] and fact["src_commit"] != source.commit:
             path = source.checkout / fact["src_path"]
             if not path.is_file():
                 continue
@@ -85,7 +84,7 @@ def _identity(fact):
     return tuple(fact[k] for k in ("kind", "subject_type", "subject_key", "quote", "src_path", "src_url") if k in fact)
 
 
-def read(conn, run_id, snap, prev, project, sources, work, baseline, now, budget):
+def read(conn, log_conn, run_id, snap, prev, project, sources, work, baseline, budget):
     pid = project["id"]
     known = {"project": [project["key"]], "unit": sorted({r["unit"] for table in ("unit_state", "unit_stage_state") for r in R.rows(conn, table, snap, pid)}),
              "task": sorted({r["key"] for r in [*R.rows(conn, "task_state", snap, pid), *R.hand_tasks(conn, pid)]}),
@@ -95,45 +94,58 @@ def read(conn, run_id, snap, prev, project, sources, work, baseline, now, budget
     ok = True
     previous = [r for r in R.previous_rows(conn, "fact", prev, pid) if r["read_by"] == "MODEL"]
     for source in sources:
-        marker = None if baseline else previous_read(conn, prev, source.id)
+        marker = previous_read(conn, prev, source.id)
         prior_commit = marker["commit_sha"] if marker else ""
-        prior_time = marker["read_at"] if marker else ""
-        files = reader.file_inputs(source.mirror, source.checkout, source.id, source.commit, prior_commit)
+        cursors = {part: marker[f"{part.lower()}_read_at"] if marker else "" for part in ("PULLS", "ISSUES")}
+        files = reader.file_inputs(source.mirror, source.checkout, source.id, source.commit,
+                                   "" if baseline else prior_commit) if source.docs_read else ()
         try:
-            passages = [*files, *(reader.github_inputs(source.github, source.id, prior_time) if source.github_read else ())]
+            passages = list(files)
+            for part in source.github_through:
+                passages.extend(reader.github_inputs(source.github, source.id, "" if baseline else cursors[part], part=part))
             old = list(_old_facts((r for r in previous if r["src_source_id"] == source.id), source, passages))
         except (OSError, ValueError):
-            record(conn, run_id, pid, "ST-4", cli.CliResult(None, provider="none"), error="could not prepare the prose input")
-            if marker:
-                R.insert(conn, "model_source", {**dict(marker), "snapshot_id": snap})
-            ok = False
-            continue
+            record(log_conn, run_id, pid, "ST-4", cli.CliResult(None, provider="none"), error="could not prepare the prose input")
+            passages, old = [], []
+            input_failed = True
+        else:
+            input_failed = False
         retained = {_identity(f): f for f in old}
-        complete = True
+        complete = not input_failed
         for batch in reader.batches(passages):
             answer = budget.call(reader.prompt({**known, "source_id": source.id}, batch), reader.SCHEMA, work)
             facts, dropped, problem = reader.checked(answer.data, batch, known) if answer.data is not None else ([], 0, answer.error or "prose reading failed")
-            record(conn, run_id, pid, "ST-4", answer, len(facts), dropped, problem)
+            record(log_conn, run_id, pid, "ST-4", answer, len(facts), dropped, problem)
             for fact in facts:
                 # Give new and carried rows the same identity, including nullable references.
                 retained[_identity({**dict.fromkeys(R.SRC_COLUMNS), **fact})] = fact
             complete &= not problem
             if answer.data is None:
                 break
+        if not complete:
+            for row in previous:
+                if row["src_source_id"] == source.id:
+                    fact = dict(row)
+                    del fact["id"]
+                    fact["carried_over"] = 1
+                    retained.setdefault(_identity(fact), fact)
         R.insert_many(conn, "fact", [{**f, "snapshot_id": snap, "project_id": pid} for f in retained.values()])
+        if complete:
+            cursors.update(source.github_through)
         if complete or marker:
             R.insert(conn, "model_source", {"snapshot_id": snap, "source_id": source.id,
                                             "commit_sha": source.commit if complete else prior_commit,
-                                            "read_at": R.stamp(now) if complete and source.github_read else prior_time})
+                                            "read_at": max(cursors.values()), "pulls_read_at": cursors["PULLS"],
+                                            "issues_read_at": cursors["ISSUES"]})
         ok &= complete
     return ok
 
 
-def stated_blockers(conn, snap, previous, pid, today, holidays):
+def stated_blockers(conn, snap, previous, pid, today, holidays, *, source_ids):
     prior = R.previous_rows(conn, "blocker", previous, pid)
     people = R.people_index(conn)
     for fact in R.rows(conn, "fact", snap, pid):
-        if fact["kind"] != "blocker.stated":
+        if fact["kind"] != "blocker.stated" or fact["src_source_id"] not in source_ids:
             continue
         value = json.loads(fact["value"])
         kind = fact["subject_type"].upper()
@@ -149,12 +161,12 @@ def stated_blockers(conn, snap, previous, pid, today, holidays):
                                    **{k: fact[k] for k in R.SRC_COLUMNS}})
 
 
-def propose(conn, run_id, snap, project, today, holidays, unread, work, budget):
+def proposals_for(conn, snap, project, today, holidays, unread, *, all_open=False):
     pid = project["id"]
     open_gates = [gate for gate in R.gates(conn, pid) if is_open_gate(gate)]
-    horizon = int(R.setting(conn, "gate_horizon", "2") or 2)
+    horizon = len(open_gates) if all_open else int(R.setting(conn, "gate_horizon", "2") or 2)
     if not open_gates:
-        return True
+        return [], [], {}
     tasks = [*R.rows(conn, "task_state", snap, pid), *R.hand_tasks(conn, pid)]
     prs = R.rows(conn, "pr_state", snap, pid)
     facts = R.rows(conn, "fact", snap, pid)
@@ -184,10 +196,13 @@ def propose(conn, run_id, snap, project, today, holidays, unread, work, budget):
         ):
             contexts.append(context)
             allowed[gate["id"]] = ids
-    ok = True
-    if contexts:
-        answer = budget.call(judge.prompt(contexts), judge.SCHEMA, work)
-        ok = answer.data is not None and judge.checked(answer.data, proposals, allowed)
-        record(conn, run_id, pid, "ST-5", answer, error="" if ok else answer.error or "some gate judgments lacked valid citations")
-    R.insert_many(conn, "proposal", [{**p, "snapshot_id": snap, "reasons": json.dumps(p["reasons"])} for p in proposals])
+    return proposals, contexts, allowed
+
+
+def judge_with_model(log_conn, run_id, pid, proposals, contexts, allowed, work, budget):
+    if not contexts:
+        return True
+    answer = budget.call(judge.prompt(contexts), judge.SCHEMA, work)
+    ok = answer.data is not None and judge.checked(answer.data, proposals, allowed)
+    record(log_conn, run_id, pid, "ST-5", answer, error="" if ok else answer.error or "some gate judgments lacked valid citations")
     return ok

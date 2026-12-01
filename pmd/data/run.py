@@ -15,7 +15,15 @@ from ..adapters.wbs import is_wbs_path
 from .db import RUN_TABLES, transaction
 
 SRC_COLUMNS = ("src_source_id", "src_commit", "src_path", "src_line_from", "src_line_to", "src_object", "src_number", "src_url")
-CARRY_TABLES = ("unit_state", "unit_stage_state", "task_state", "pr_state", "review_state", "issue_state", "fact")
+SOURCE_TABLES = ("unit_state", "unit_stage_state", "task_state", "pr_state", "review_state", "issue_state", "fact")
+CARRY_TABLES = (*SOURCE_TABLES, "blocker", "item_state", "proposal", "unmatched_name", "change",
+                "model_source", "source_checkpoint", "github_input")
+PROJECT_JOINS = {
+    "item_state": ("JOIN evidence_item e ON e.id = x.evidence_item_id JOIN gate g ON g.id = e.gate_id", "g.project_id"),
+    "proposal": ("JOIN gate g ON g.id = x.gate_id", "g.project_id"),
+    **{table: ("JOIN source s ON s.id = x.source_id", "s.project_id")
+       for table in ("model_source", "source_checkpoint", "github_input")},
+}
 
 
 def stamp(moment: datetime | None = None) -> str:
@@ -96,11 +104,11 @@ def people_index(conn: sqlite3.Connection) -> dict[str, int]:
 
 # ---------------------------------------------------------------- run lifecycle
 
-def start_run(conn: sqlite3.Connection, trigger: str, scope: str, baseline: bool, now: datetime) -> int:
+def start_run(conn: sqlite3.Connection, trigger: str, scope: str, baseline: bool, now: datetime, *, feed: str = "BASELINE") -> int:
     with transaction(conn):
         return int(conn.execute(
-            "INSERT INTO run(trigger, scope, baseline, started_at) VALUES (?, ?, ?, ?)",
-            (trigger, scope, int(baseline), stamp(now)),
+            "INSERT INTO run(trigger, scope, baseline, started_at, feed) VALUES (?, ?, ?, ?, ?)",
+            (trigger, scope, int(baseline), stamp(now), feed),
         ).lastrowid)
 
 
@@ -113,12 +121,11 @@ def end_run(conn: sqlite3.Connection, run_id: int, result: str, error: str = "",
         )
 
 
-def scheduled_run_published_on(conn: sqlite3.Connection, day_start_utc: str, day_end_utc: str) -> bool:
-    """R-R3: has a scheduled run of this local day already published a snapshot?"""
+def scheduled_run_published_on(conn, feed, day_start_utc, day_end_utc, scope=""):
     return conn.execute(
-        "SELECT 1 FROM run WHERE trigger = 'SCHEDULE' AND result IN ('OK', 'PARTIAL') "
-        "AND started_at >= ? AND started_at < ?",
-        (day_start_utc, day_end_utc),
+        "SELECT 1 FROM run WHERE feed = ? AND trigger = 'SCHEDULE' AND result IN ('OK', 'PARTIAL') "
+        "AND started_at >= ? AND started_at < ? AND (scope = '' OR scope = ?)",
+        (feed, day_start_utc, day_end_utc, scope),
     ).fetchone() is not None
 
 
@@ -186,65 +193,82 @@ def insert_many(conn: sqlite3.Connection, table: str, rows: list[dict]) -> None:
             insert(conn, table, row)
 
 
-def carry_over(conn: sqlite3.Connection, from_snapshot: int, to_snapshot: int, project_id: int, source_id: int,
-               *, github_only: bool = False) -> int:
-    """Copy rows of one source from the last snapshot, marked "not read today" (Part 2 §6-6)."""
-    copied = 0
-    with transaction(conn):
-        for table in CARRY_TABLES:
-            cols = [r["name"] for r in conn.execute(f'PRAGMA table_info("{table}")') if r["name"] not in ("id", "snapshot_id", "carried_over")]
-            names = ",".join(f'"{c}"' for c in cols)
-            cur = conn.execute(
-                f'INSERT INTO "{table}" (snapshot_id, carried_over, {names}) '
-                f'SELECT ?, 1, {names} FROM "{table}" WHERE snapshot_id = ? AND project_id = ? AND src_source_id = ?'
-                + (' AND src_object IS NOT NULL' if github_only else ''),
-                (to_snapshot, from_snapshot, project_id, source_id),
-            )
-            copied += cur.rowcount
-        if not github_only:
-            conn.execute("INSERT INTO model_source SELECT ?, source_id, commit_sha, read_at FROM model_source "
-                         "WHERE snapshot_id = ? AND source_id = ?", (to_snapshot, from_snapshot, source_id))
-    return copied
-
-
 def previous_rows(conn: sqlite3.Connection, table: str, snapshot_id: int | None, project_id: int) -> list[sqlite3.Row]:
     if snapshot_id is None:
         return []
     return conn.execute(f'SELECT * FROM "{table}" WHERE snapshot_id = ? AND project_id = ?', (snapshot_id, project_id)).fetchall()
 
 
-def carry_unselected(conn, previous, snapshot, selected):
-    """A scoped run replaces one project in the global snapshot."""
-    with transaction(conn):
-        for p in projects(conn):
-            pid = p["id"]
-            if pid == selected:
-                continue
-            fact_ids = {}
-            for table in (*CARRY_TABLES, "blocker", "unmatched_name"):
-                for row in rows(conn, table, previous, pid):
-                    data = dict(row)
-                    old_id = data.pop("id")
-                    data["snapshot_id"] = snapshot
-                    if "carried_over" in data:
-                        data["carried_over"] = 1
-                    new_id = insert(conn, table, data)
-                    if table == "fact":
-                        fact_ids[old_id] = new_id
-            for table, join in (("item_state", "JOIN evidence_item e ON e.id = x.evidence_item_id JOIN gate g ON g.id = e.gate_id"),
-                                ("proposal", "JOIN gate g ON g.id = x.gate_id")):
-                for row in conn.execute(f"SELECT x.* FROM {table} x {join} WHERE x.snapshot_id = ? AND g.project_id = ?", (previous, pid)):
-                    data = dict(row)
-                    del data["id"]
-                    data["snapshot_id"] = snapshot
-                    if table == "proposal":
-                        reasons = json.loads(data["reasons"])
-                        for reason in reasons:
-                            reason["facts"] = [fact_ids[i] for i in reason["facts"] if i in fact_ids]
-                        data["reasons"] = json.dumps(reasons)
-                    insert(conn, table, data)
-            conn.execute("INSERT INTO model_source SELECT ?, m.source_id, m.commit_sha, m.read_at FROM model_source m "
-                         "JOIN source s ON s.id = m.source_id WHERE m.snapshot_id = ? AND s.project_id = ?", (snapshot, previous, pid))
+def snapshot_rows(conn, table, snapshot):
+    """Include the project for rows whose project is reached through a hand record."""
+    join, project = PROJECT_JOINS.get(table, ("", "x.project_id"))
+    return conn.execute(f'SELECT x.rowid AS _rowid, x.*, {project} AS owner_project FROM "{table}" x {join} WHERE x.snapshot_id = ?', (snapshot,))
+
+
+def fact_key(row):
+    """A citation can be moved to an equivalent fact in the next snapshot."""
+    return tuple(row[k] for k in ("project_id", "subject_type", "subject_key", "kind", "value", "fact_date", "read_by", "quote",
+                                  "src_source_id", "src_path", "src_object", "src_number", "src_url"))
+
+
+def remap_reasons(reasons, fact_ids):
+    for reason in json.loads(reasons):
+        original = reason["facts"]
+        ids = [fact_ids[i] for i in original if i in fact_ids]
+        if not original or ids:
+            yield {**reason, "facts": ids}
+
+
+def carry_over(conn, previous, snapshot, disposition):
+    """Copy each unrefreshed row. Only a failed source changes the freshness flag."""
+    if previous is None:
+        return
+    fact_ids = {}
+    for table in CARRY_TABLES:
+        keep, replace, stale, refreshed = [], [], [], []
+        for row in snapshot_rows(conn, table, previous):
+            action = disposition(table, row)
+            if action == "replace":
+                replace.append(row)
+            elif action == "unread" and "carried_over" in row.keys() and not row["carried_over"]:
+                stale.append(row)
+            elif action == "read" and "carried_over" in row.keys() and row["carried_over"]:
+                refreshed.append(row)
+            else:
+                keep.append(row)
+        # SQL copies ordinary rows in bulk. Proposal citations refer to new fact IDs.
+        if table == "proposal":
+            for row in keep:
+                data = dict(row)
+                del data["id"], data["owner_project"], data["_rowid"]
+                data.update(snapshot_id=snapshot, reasons=json.dumps(list(remap_reasons(row["reasons"], fact_ids))))
+                insert(conn, table, data)
+            continue
+        cols = [r["name"] for r in conn.execute(f'PRAGMA table_info("{table}")') if r["name"] not in ("id", "snapshot_id")]
+        names = ",".join(f'"{col}"' for col in cols)
+        args = [snapshot]
+        flags = []
+        for rows, value in ((stale, 1), (refreshed, 0)):
+            if rows:
+                flags.append(f"WHEN rowid IN (SELECT value FROM json_each(?)) THEN {value}")
+                args.append(json.dumps([r["_rowid"] for r in rows]))
+        select = ",".join(f'CASE {" ".join(flags)} ELSE carried_over END'
+                          if col == "carried_over" and flags else f'"{col}"' for col in cols)
+        if table in PROJECT_JOINS:
+            selected = [r["_rowid"] for r in (*keep, *stale, *refreshed)]
+            clause = "IN"
+        else:
+            selected = [r["_rowid"] for r in replace]
+            clause = "NOT IN"
+        args.extend((previous, json.dumps(selected)))
+        cur = conn.execute(
+            f'INSERT INTO "{table}" (snapshot_id, {names}) SELECT ?, {select} FROM "{table}" '
+            f'WHERE snapshot_id = ? AND rowid {clause} (SELECT value FROM json_each(?)) ORDER BY rowid',
+            args,
+        )
+        if table == "fact" and cur.rowcount:
+            copied = conn.execute("SELECT id FROM fact WHERE snapshot_id = ? ORDER BY id", (snapshot,))
+            fact_ids = dict(zip(sorted(r["id"] for r in [*keep, *stale, *refreshed]), (row["id"] for row in copied), strict=True))
 
 
 def model_totals(conn, run_id):

@@ -10,6 +10,7 @@ import json
 import sqlite3
 
 from ..adapters.wbs import is_wbs_path
+from ..rules import schedule
 
 SOURCE_TABLES = {"task": "task_state", "unit": "unit_state", "stage": "unit_stage_state", "pr": "pr_state",
                  "review": "review_state", "blocker": "blocker", "fact": "fact"}
@@ -34,6 +35,22 @@ def running(conn: sqlite3.Connection) -> bool:
 
 def runs(conn: sqlite3.Connection, limit: int = 40) -> list[sqlite3.Row]:
     return conn.execute("SELECT * FROM run ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+
+
+def feed_status(conn: sqlite3.Connection) -> dict[str, dict]:
+    values = dict(conn.execute("SELECT key, value FROM setting"))
+    status = {}
+    for name in schedule.FEEDS:
+        last = conn.execute("SELECT * FROM run WHERE feed = ? ORDER BY id DESC LIMIT 1", (name.upper(),)).fetchone()
+        successful = conn.execute("SELECT * FROM run WHERE feed = ? AND result = 'OK' ORDER BY id DESC LIMIT 1",
+                                  (name.upper(),)).fetchone()
+        status[name] = {"settings": schedule.settings(name, values.get), "last_run": last,
+                        "last_success": successful, "running": bool(last and last["result"] == "RUNNING")}
+    return status
+
+
+def feed_history(conn: sqlite3.Connection, limit: int = 60) -> list[sqlite3.Row]:
+    return runs(conn, limit)
 
 
 def run_record(conn, run_id):
@@ -82,12 +99,16 @@ def snapshot_rows(conn: sqlite3.Connection, table: str, snapshot_id: int | None,
     return conn.execute(f"SELECT * FROM {table} WHERE snapshot_id = ? AND project_id = ? ORDER BY id", (snapshot_id, project_id)).fetchall()
 
 
-def pull_sources(conn, run_id):
+def pull_sources(conn, snap):
     return conn.execute(
-        "SELECT s.id, s.github_repo, p.name AS project, EXISTS (SELECT 1 FROM run_source rs "
-        "WHERE rs.run_id = ? AND rs.source_id = s.id AND rs.github_read = 1) AS refreshed "
+        "SELECT s.id, s.github_repo, p.name AS project, "
+        "CASE WHEN c.source_id IS NOT NULL THEN EXISTS (SELECT 1 FROM run_source rs "
+        "WHERE rs.run_id = c.run_id AND rs.source_id = s.id AND rs.github_read = 1) "
+        "ELSE EXISTS (SELECT 1 FROM run_source rs JOIN snapshot x ON x.run_id = rs.run_id JOIN run r ON r.id = rs.run_id "
+        "WHERE x.id <= ? AND r.feed = 'BASELINE' AND rs.source_id = s.id AND rs.github_read = 1) END AS refreshed "
         "FROM source s JOIN project p ON p.id = s.project_id "
-        "WHERE s.enabled AND s.github_repo <> '' AND p.state = 'ACTIVE' ORDER BY p.name, s.github_repo", (run_id,)
+        "LEFT JOIN source_checkpoint c ON c.snapshot_id = ? AND c.source_id = s.id AND c.part = 'PULLS' "
+        "WHERE s.enabled AND s.github_repo <> '' AND p.state = 'ACTIVE' ORDER BY p.name, s.github_repo", (snap, snap)
     ).fetchall()
 
 

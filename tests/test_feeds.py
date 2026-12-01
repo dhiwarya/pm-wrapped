@@ -1,0 +1,404 @@
+"""Scheduler and feed publication with invented data and stubbed sources."""
+
+import json
+from datetime import timedelta
+
+import httpx
+
+from pmd.cli import main
+from pmd.data import hand, run as records, views
+from pmd.rules import schedule
+from pmd.run import controller
+from pmd.run.lock import exclusive
+from pmd.sources.github import ReadOnlyGitHub
+
+from .conftest import post
+from .fixtures import STATE, WBS, aidlc_files, saved_pulls, write
+from .test_phase3 import model_answer
+from .test_run import SAT, WED, rows
+
+
+def test_due_intervals_and_times():
+    pulls = schedule.settings("pulls", lambda key, default: default)
+    opening = WED.replace(hour=8)
+    assert not schedule.due(opening - timedelta(seconds=1), None, pulls)
+    assert schedule.due(opening, None, pulls)
+    assert not schedule.due(opening + timedelta(minutes=14), opening, pulls)
+    assert schedule.due(opening + timedelta(minutes=15), opening, pulls)
+    assert not schedule.due(opening.replace(hour=20), None, pulls)
+    assert not schedule.due(SAT.replace(hour=9), None, pulls)
+    assert not schedule.due(opening, None, dict(pulls, enabled="0"))
+    health = schedule.settings("health", lambda key, default: default)
+    morning = opening.replace(hour=7)
+    assert not schedule.due(morning - timedelta(seconds=1), None, health)
+    assert schedule.due(morning, morning - timedelta(days=1), health)
+    assert not schedule.due(morning, morning, health)
+    assert not schedule.due(SAT.replace(hour=9), None, health)
+
+
+def stable(conn, table, snap):
+    return [{k: v for k, v in row.items() if k not in ("id", "snapshot_id")} for row in rows(conn, table, snap)]
+
+
+def setup_linked(conn, monkeypatch):
+    pid = hand.create_project(conn, "DEMO", "Demo project")
+    sid = hand.add_source(conn, pid, "/invented/local", key="demo")
+    conn.execute("UPDATE source SET github_repo = 'example-fixtures/demo' WHERE id = ?", (sid,))
+    mapping = {"columns": {"key": "WBS No", "title": "Task", "gate": "Milestone", "owner": "Owner",
+                           "start": "Start", "finish": "Finish", "status": "Status", "depends_on": "Depends on"},
+               "date_format": "YYYY-MM-DD", "status": {"In progress": "IN_PROGRESS", "Not started": "NOT_STARTED", "Done": "DONE"}}
+    hand.set_reading(conn, pid, wbs_source=str(sid), wbs_path="plan/wbs.csv", wbs_mapping=json.dumps(mapping),
+                     dashboard_source=str(sid), dashboard_path="aidlc-docs/construction/dashboard/dashboard-state.json")
+    gid = hand.create_gate(conn, pid, "G1", "Pilot", "2026-12-18")
+    accepted = hand.create_item(conn, gid, "Pilot list agreed")
+    hand.set_item_state(conn, accepted, "MET")
+    item = hand.create_item(conn, gid, "PR merged")
+    hand.add_link(conn, item, "PR", "12")
+    mock = {"commit": "first", "wbs": WBS, "state": STATE, "issue": "Original issue",
+            "paths": [], "seen_etag": [], "git_calls": [], "checks": [], "pulls": saved_pulls()}
+    for entry in mock["pulls"]:
+        entry["pr"]["html_url"] = f"https://github.com/example-fixtures/demo/pull/{entry['pr']['number']}"
+
+    def export(mirror, sha, dest, paths):
+        mock["git_calls"].append("export")
+        contents = {**aidlc_files(), "plan/wbs.csv": mock["wbs"], "aidlc-docs/aidlc-state.md": mock["state"]}
+        write(dest, {path: contents[path] for path in contents
+                     if any(path == wanted or path.startswith(wanted + "/") for wanted in paths)})
+
+    monkeypatch.setattr(controller.git, "ensure_mirror", lambda *a, **kw: mock["git_calls"].append("fetch"))
+    monkeypatch.setattr(controller.git, "default_branch", lambda path: "main")
+    monkeypatch.setattr(controller.git, "branch_exists", lambda *a: True)
+    monkeypatch.setattr(controller.git, "head", lambda *a: (mock["commit"], "2026-11-25T01:00:00Z"))
+    monkeypatch.setattr(controller.git, "export", export)
+    monkeypatch.setattr(controller.git, "run_git", lambda *a, **kw: b"aidlc-docs/aidlc-state.md\0plan/wbs.csv\0")
+    monkeypatch.setattr(controller, "read_token", lambda path: "invented-value")
+
+    def handler(request):
+        path = request.url.path
+        mock["paths"].append(path)
+        for entry in mock["pulls"]:
+            number = entry["pr"]["number"]
+            if path.endswith(f"/pulls/{number}"):
+                return httpx.Response(200, json={**entry["pr"], "mergeable": True, "mergeable_state": "clean"})
+            if path.endswith(f"/pulls/{number}/reviews"):
+                return httpx.Response(200, json=entry["reviews"], headers={"etag": '"reviews"'}) if not request.headers.get(
+                    "if-none-match") else _unchanged(request)
+        if path.endswith("/pulls"):
+            return httpx.Response(200, json=[entry["pr"] for entry in mock["pulls"]
+                                              if entry["pr"]["state"] == request.url.params["state"]])
+        if path.endswith("/issues"):
+            return httpx.Response(200, json=[{"number": 1, "title": mock["issue"], "state": "open",
+                                             "html_url": "https://github.com/example-fixtures/demo/issues/1",
+                                             "updated_at": "2026-11-25T02:01:00Z"}])
+        if path.endswith("/timeline"):
+            return httpx.Response(200, json=[])
+        if path.endswith("/check-runs"):
+            return httpx.Response(200, json={"check_runs": mock["checks"]})
+        if path.endswith("/status"):
+            return httpx.Response(200, json={"statuses": []})
+        raise AssertionError(path)
+
+    def _unchanged(request):
+        mock["seen_etag"].append(request.headers["if-none-match"])
+        return httpx.Response(304)
+
+    def factory(token, log):
+        return ReadOnlyGitHub(token, log=log, transport=httpx.MockTransport(handler))
+
+    return mock, factory, pid, gid
+
+
+def test_feeds_own_their_rows_and_prose_reads_only_new_inputs(config, conn, monkeypatch):
+    mock, factory, _, gid = setup_linked(conn, monkeypatch)
+    baseline = controller.run(config, project_key="DEMO", source_key="demo", now=WED,
+                              github_factory=factory, model_call=model_answer)
+    assert baseline.result == "OK", baseline
+
+    def run_feed(name, minutes, expected_model=()):
+        calls = []
+        def invoke(prompt, schema, **kwargs):
+            from pmd.model import judge
+            calls.append("judge" if schema == judge.SCHEMA else "read")
+            return model_answer(prompt, schema, **kwargs)
+
+        outcome = controller.feed(config, name, trigger="hand", now=WED + timedelta(minutes=minutes),
+                                  github_factory=factory, model_call=invoke)
+        assert outcome.result == "OK", outcome
+        assert calls == list(expected_model)
+        assert views.run_record(conn, outcome.run_id)["feed"] == name.upper()
+        return outcome.snapshot_id
+
+    original = baseline.snapshot_id
+    assert {f["read_by"] for f in rows(conn, "fact", original)} == {"PROGRAM", "MODEL"}
+    mock["paths"].clear()
+    mock["git_calls"].clear()
+    mock["pulls"][0]["pr"].update(state="closed", merged_at="2026-11-25T02:01:00Z", updated_at="2026-11-25T02:01:00Z")
+    pulls = run_feed("pulls", 15)
+    assert not mock["git_calls"]
+    assert not any(path.endswith("/issues") for path in mock["paths"])
+    assert next(r for r in rows(conn, "pr_state", pulls) if r["number"] == 12)["state"] == "MERGED"
+    assert {r["number"] for r in rows(conn, "pr_state", pulls)} == {9, 12, 13}
+    assert all(r["subject_key"] != "12" for r in rows(conn, "blocker", pulls) if r["subject_type"] == "PR")
+    for table in ("issue_state", "task_state", "unit_state", "unit_stage_state", "model_source"):
+        assert stable(conn, table, pulls) == stable(conn, table, original)
+    assert views.health_proposals(conn, pulls)[gid]["produced_by"] == "MODEL"
+
+    mock["issue"] = "Changed issue"
+    mock["paths"].clear()
+    issues = run_feed("issues", 30)
+    assert mock["paths"] == ["/repos/example-fixtures/demo/issues"]
+    assert rows(conn, "issue_state", issues)[0]["title"] == "Changed issue"
+    for table in ("pr_state", "review_state", "unit_state", "task_state", "item_state", "blocker", "unmatched_name", "model_source"):
+        assert stable(conn, table, issues) == stable(conn, table, pulls)
+    assert all(views.fact(conn, fact)["snapshot_id"] == issues
+               for reason in json.loads(views.health_proposals(conn, issues)[gid]["reasons"]) for fact in reason["facts"])
+
+    mock["paths"].clear()
+    mock["commit"] = "second"
+    mock["wbs"] = mock["wbs"].replace("In progress", "Done")
+    mock["state"] += "\nA new release decision was recorded."
+    docs = run_feed("docs", 60)
+    assert not mock["paths"]
+    assert rows(conn, "task_state", docs)[0]["status"] == "DONE"
+    assert stable(conn, "pr_state", docs) == stable(conn, "pr_state", pulls)
+    assert stable(conn, "issue_state", docs) == stable(conn, "issue_state", issues)
+    git_calls = mock["git_calls"][:]
+    docs = run_feed("docs", 65)
+    assert mock["git_calls"] == [*git_calls, "fetch"]
+    prose = run_feed("prose", 120, ("read",))
+    assert stable(conn, "pr_state", prose) == stable(conn, "pr_state", docs)
+    assert stable(conn, "task_state", prose) == stable(conn, "task_state", docs)
+    again = run_feed("prose", 240)
+    assert stable(conn, "model_source", again) == stable(conn, "model_source", prose)
+    health = run_feed("health", 250, ("judge",))
+    for table in ("pr_state", "issue_state", "blocker", "item_state", "unmatched_name"):
+        assert stable(conn, table, health) == stable(conn, table, again)
+    daily = run_feed("digest", 300)
+    assert views.current_snapshot(conn)["daily"] == 1
+    assert views.digest(conn)["snapshot_id"] == daily
+    assert (config.data_dir / "digests" / f"{WED.date()}.txt").is_file()
+    for table in ("pr_state", "issue_state", "task_state", "blocker", "item_state"):
+        assert stable(conn, table, daily) == stable(conn, table, health)
+    run_feed("pulls", 310)
+    assert mock["seen_etag"]
+
+
+def test_interleaving_publishes_from_newest_snapshot(config, conn, monkeypatch):
+    mock, factory, _, _ = setup_linked(conn, monkeypatch)
+    first = controller.run(config, now=WED, github_factory=factory)
+    assert first.result == "OK"
+    mock["issue"] = "Concurrent change"
+    mock["pulls"][0]["pr"]["title"] = "Updated pull"
+    original = controller._fetch
+
+    def interleave(conn, config, run_id, name, *args):
+        fetched = original(conn, config, run_id, name, *args)
+        if name == "PULLS":
+            other = controller.feed(config, "issues", trigger="hand", github_factory=factory, now=WED + timedelta(minutes=16))
+            assert other.result == "OK"
+        return fetched
+
+    monkeypatch.setattr(controller, "_fetch", interleave)
+    last = controller.feed(config, "pulls", trigger="hand", github_factory=factory, now=WED + timedelta(minutes=15))
+    assert last.result == "OK"
+    assert views.current_snapshot(conn)["id"] == last.snapshot_id
+    assert rows(conn, "issue_state", last.snapshot_id)[0]["title"] == "Concurrent change"
+    assert next(r for r in rows(conn, "pr_state", last.snapshot_id) if r["number"] == 12)["title"] == "Updated pull"
+
+
+def test_tick_skips_busy_feed_and_records_feed_status(config, conn):
+    hand.create_project(conn, "MANUAL", "Invented")
+    hand.set_setting(conn, "feed.issues.enabled", "0")
+    with exclusive(config.data_dir / "locks" / "pulls.lock", "another tick"):
+        outputs = list(controller.tick(config, trigger="hand", now=SAT))
+    assert [(name, out.result) for name, out in outputs] == [("pulls", "SKIPPED"), ("issues", "OK")]
+    assert "in progress" in outputs[0][1].message
+    status = views.feed_status(conn)
+    assert status["issues"]["settings"]["enabled"] == "0"
+    assert status["issues"]["last_success"]["id"] == outputs[1][1].run_id
+    assert not status["issues"]["running"]
+    running = records.start_run(conn, "HAND", "", False, WED, feed="PULLS")
+    assert views.feed_status(conn)["pulls"]["running"]
+    assert [(r["id"], r["feed"]) for r in views.feed_history(conn, 1)] == [(running, "PULLS")]
+    outputs = list(controller.tick(config, trigger="schedule", now=WED.replace(hour=8)))
+    assert [name for name, _ in outputs] == ["pulls", "docs", "prose", "health", "digest"]
+
+
+def test_retention_prunes_old_intraday_snapshots(config, conn):
+    hand.create_project(conn, "MANUAL", "Invented")
+    old = WED - timedelta(days=7)
+    intraday = controller.feed(config, "issues", trigger="hand", now=old)
+    daily = controller.feed(config, "digest", trigger="hand", now=old)
+    recent = controller.feed(config, "issues", trigger="hand", now=WED - timedelta(days=1))
+    newest = controller.feed(config, "pulls", trigger="hand", now=WED)
+    assert views.kept_snapshot(conn, intraday.run_id) is None
+    assert views.kept_snapshot(conn, daily.run_id)["daily"] == 1
+    assert views.kept_snapshot(conn, recent.run_id)
+    assert views.current_snapshot(conn)["id"] == newest.snapshot_id
+
+
+def test_cli_parses_baseline_feeds_tick_and_compatibility_run(config, conn, tmp_path, capsys):
+    settings = tmp_path / "config.toml"
+    settings.write_text(f'data_dir = "{config.data_dir}"\n')
+    prefix = ["--config", str(settings)]
+    assert main([*prefix, "tick", "--trigger", "hand"]) == 0
+    assert "no project is active" in capsys.readouterr().out
+    hand.create_project(conn, "DEMO", "Invented")
+    assert main([*prefix, "baseline", "--project", "DEMO"]) == 0
+    assert main([*prefix, "baseline", "--project", "DEMO", "--source", "missing"]) == 1
+    assert main([*prefix, "feed", "docs", "--trigger", "hand", "--project", "DEMO"]) == 0
+    assert main([*prefix, "run"]) == 0
+    assert [r["feed"] for r in views.feed_history(conn)] == ["BASELINE", "DOCS", "BASELINE"]
+
+
+def test_web_actions_use_the_existing_guard(config, conn):
+    from fastapi.testclient import TestClient
+
+    from pmd.web.app import create_app
+
+    hand.create_project(conn, "DEMO", "Invented")
+    spawned = []
+    with TestClient(create_app(config, spawn=spawned.append), base_url="http://testserver") as client:
+        assert client.post("/feeds/docs/run").status_code == 403
+        assert post(client, "/feeds/unknown/run").status_code == 404
+        assert post(client, "/run").status_code == 200
+        assert post(client, "/feeds/docs/run").status_code == 200
+        assert post(client, "/p/DEMO/baseline").status_code == 200
+        records.start_run(conn, "HAND", "", False, WED, feed="HEALTH")
+        assert "A run or onboarding is in progress" in post(client, "/feeds/docs/run").text
+    assert spawned == [["tick", "--trigger", "hand"], ["feed", "docs", "--trigger", "hand"],
+                       ["baseline", "--project", "DEMO"]]
+
+
+def test_failed_feed_marks_only_its_source_rows_unread(config, conn, monkeypatch):
+    _, factory, _, gid = setup_linked(conn, monkeypatch)
+    baseline = controller.run(config, now=WED, github_factory=factory)
+    assert baseline.result == "OK"
+    monkeypatch.setattr(controller, "read_token", lambda path: None)
+    failure = controller.feed(config, "pulls", trigger="hand", now=WED + timedelta(minutes=15))
+    assert failure.result == "PARTIAL"
+    assert all(row["carried_over"] for row in rows(conn, "pr_state", failure.snapshot_id))
+    assert stable(conn, "issue_state", baseline.snapshot_id) == stable(conn, "issue_state", failure.snapshot_id)
+    assert stable(conn, "task_state", baseline.snapshot_id) == stable(conn, "task_state", failure.snapshot_id)
+    assert views.health_proposals(conn, failure.snapshot_id)[gid]["floor_rule"] == "R-J5"
+    assert not views.pull_sources(conn, failure.snapshot_id)[0]["refreshed"]
+
+    monkeypatch.setattr(controller, "read_token", lambda path: "invented-value")
+    recovered = controller.feed(config, "pulls", trigger="hand", now=WED + timedelta(minutes=30), github_factory=factory)
+    assert recovered.result == "OK"
+    assert not any(row["carried_over"] for row in rows(conn, "pr_state", recovered.snapshot_id))
+    assert views.pull_sources(conn, recovered.snapshot_id)[0]["refreshed"]
+
+
+def test_prose_keeps_separate_cursors_for_pulls_and_issues(config, conn, monkeypatch):
+    mock, factory, _, _ = setup_linked(conn, monkeypatch)
+    assert controller.run(config, now=WED, github_factory=factory).result == "OK"
+    mock["pulls"][0]["pr"].update(title="New text in a pull", updated_at="2026-11-25T02:01:00Z")
+    mock["issue"] = "New text in an issue"
+    models = []
+
+    def record_input(prompt, schema, **kw):
+        # Another feed can publish while the model is answering.
+        with exclusive(config.data_dir / "locks" / "snapshot.lock", "verify model lock"):
+            models.append(prompt)
+        return model_answer(prompt, schema, **kw)
+
+    def run_feed(name, minutes):
+        out = controller.feed(config, name, trigger="hand", now=WED + timedelta(minutes=minutes),
+                              github_factory=factory, model_call=record_input)
+        assert out.result == "OK"
+
+    run_feed("pulls", 15)
+    run_feed("prose", 20)
+    assert "New text in a pull" in models[-1]
+    assert "New text in an issue" not in models[-1]
+    run_feed("issues", 30)
+    run_feed("prose", 40)
+    assert "New text in an issue" in models[-1]
+    assert "New text in a pull" not in models[-1]
+    run_feed("prose", 50)
+    mock["pulls"][0]["pr"]["updated_at"] = "2026-11-25T02:45:00Z"
+    run_feed("pulls", 60)
+    run_feed("prose", 65)
+    assert len(models) == 2
+
+
+def test_migration_marks_existing_digest_snapshots_daily():
+    from contextlib import closing
+    from importlib.resources import files
+
+    from pmd.data import db
+
+    with closing(db.connect(":memory:")) as conn:
+        conn.execute("CREATE TABLE schema_version(version INTEGER PRIMARY KEY)")
+        migrations = sorted(files("pmd.data.migrations").iterdir(), key=lambda path: path.name)
+        for migration in migrations:
+            if migration.name.endswith(".sql") and migration.name < "0007":
+                conn.executescript(migration.read_text(encoding="utf-8"))
+                conn.execute("INSERT INTO schema_version VALUES (?)", (int(migration.name[:4]),))
+        conn.execute("INSERT INTO run(trigger, started_at) VALUES ('HAND', ?), ('SCHEDULE', ?)",
+                     (records.stamp(WED), records.stamp(WED)))
+        conn.execute("INSERT INTO snapshot(run_id, created_at) VALUES (1, ?), (2, ?)",
+                     (records.stamp(WED), records.stamp(WED)))
+        conn.execute("INSERT INTO digest(snapshot_id, day, text, cards) VALUES (2, ?, 'Invented', '[]')",
+                     (WED.date().isoformat(),))
+        assert db.migrate(conn) == [7]
+        assert [r[0] for r in conn.execute("SELECT feed FROM run ORDER BY id")] == ["BASELINE", "BASELINE"]
+        assert [r[0] for r in conn.execute("SELECT daily FROM snapshot ORDER BY id")] == [0, 1]
+
+
+def test_digest_uses_pull_readiness_from_the_snapshot_it_freezes(config, conn, client, monkeypatch):
+    mock, factory, _, _ = setup_linked(conn, monkeypatch)
+    assert controller.run(config, now=WED, github_factory=factory).result == "OK"
+    pull = mock["pulls"][0]
+    pull["pr"].update(title="Ready for the pilot", requested_reviewers=[])
+    pull["reviews"] = [{"user": {"login": "reviewer"}, "state": "APPROVED", "commit_id": pull["pr"]["head"]["sha"]}]
+    mock["checks"] = [{"status": "completed", "conclusion": "success"}]
+    assert controller.feed(config, "pulls", trigger="hand", now=WED + timedelta(minutes=15), github_factory=factory).result == "OK"
+    assert controller.feed(config, "issues", trigger="hand", now=WED + timedelta(minutes=30), github_factory=factory).result == "OK"
+
+    result = controller.feed(config, "digest", trigger="schedule", now=WED + timedelta(minutes=45))
+    assert result.result == "OK"
+    assert "Ready to merge · example-fixtures/demo#12 · Ready for the pilot" in client.get("/changes").text
+
+
+def test_hand_digest_refreshes_the_day_without_replacing_the_saved_digest(config, conn, monkeypatch):
+    mock, factory, _, _ = setup_linked(conn, monkeypatch)
+    yesterday = WED - timedelta(days=1)
+    assert controller.run(config, now=yesterday, github_factory=factory).result == "OK"
+    assert controller.feed(config, "digest", trigger="schedule", now=yesterday).result == "OK"
+
+    mock["issue"] = "Morning issue change"
+    assert controller.feed(config, "issues", trigger="hand", now=WED, github_factory=factory).result == "OK"
+    first = controller.feed(config, "digest", trigger="hand", now=WED)
+    assert first.result == "OK"
+    saved = dict(views.digest(conn))
+    assert saved["snapshot_id"] == first.snapshot_id
+    file = config.data_dir / "digests" / f"{WED.date()}.txt"
+    assert file.read_text() == saved["text"]
+    assert controller.feed(config, "digest", trigger="schedule", now=WED).result == "SKIPPED"
+
+    mock["pulls"][0]["pr"]["title"] = "Later pull change"
+    later = WED + timedelta(hours=1)
+    assert controller.feed(config, "pulls", trigger="hand", now=later, github_factory=factory).result == "OK"
+    refreshed = controller.feed(config, "digest", trigger="hand", now=later)
+    assert refreshed.result == "OK"
+    assert views.current_snapshot(conn)["id"] == refreshed.snapshot_id
+    assert views.current_snapshot(conn)["daily"] == 0
+    changes = {(row["grp"], json.loads(row["new"])["title"]) for row in views.changes(conn, refreshed.snapshot_id)
+               if row["grp"] in ("pr_state", "issue_state") and row["change"] == "CHANGED"}
+    assert changes == {("issue_state", "Morning issue change"), ("pr_state", "Later pull change")}
+    assert dict(views.digest(conn)) == saved
+    assert file.read_text() == saved["text"]
+
+
+def test_scoped_digest_leaves_the_all_project_tick_due(config, conn):
+    hand.create_project(conn, "FIRST", "Invented first project")
+    hand.create_project(conn, "SECOND", "Invented second project")
+    morning = WED.replace(hour=7)
+    scoped = controller.feed(config, "digest", trigger="hand", project_key="FIRST", now=morning)
+    assert scoped.result == "OK"
+    outcomes = dict(controller.tick(config, trigger="schedule", now=morning))
+    assert outcomes["digest"].result == "OK"
+    assert views.run_record(conn, outcomes["digest"].run_id)["scope"] == ""
+    assert views.digest(conn)["snapshot_id"] == scoped.snapshot_id

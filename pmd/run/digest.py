@@ -6,6 +6,7 @@ import json
 from datetime import date
 
 from ..data import run as R
+from ..data.views import pull_sources
 from ..rules.changes import highlights
 from ..rules.pulls import assess
 from ..rules.workdays import working_days_left
@@ -110,9 +111,9 @@ def _hand_changes(conn, snapshot, since, through, pids, include_global):
                "new": json.dumps(row["new"]) if row["new"] is not None else None}
 
 
-def previous_scheduled(conn):
-    return conn.execute("SELECT s.* FROM snapshot s JOIN run r ON r.id = s.run_id "
-                        "WHERE r.trigger = 'SCHEDULE' AND s.published_at IS NOT NULL ORDER BY s.id DESC LIMIT 1").fetchone()
+def previous_daily(conn, day_start):
+    return conn.execute("SELECT * FROM snapshot WHERE daily = 1 AND published_at IS NOT NULL "
+                        "AND created_at < ? ORDER BY id DESC LIMIT 1", (day_start,)).fetchone()
 
 
 def _confirmation(conn, gate_id):
@@ -135,7 +136,7 @@ def build(conn, run_id, snapshot, projects, day, changes_, at):
             summary[item["project_id"]].append(item)
     entries, waiting = [], []
     pull_sections = []
-    refreshed = {r[0] for r in conn.execute("SELECT DISTINCT source_id FROM run_source WHERE run_id = ? AND github_read = 1", (run_id,))}
+    refreshed = {source["id"] for source in pull_sources(conn, snapshot) if source["refreshed"]}
     owner = R.setting(conn, "owner_person_id", "")
     needs_call = 0
     for p in projects:

@@ -258,7 +258,7 @@ def blocker_view(b: sqlite3.Row, repos: dict[int, str]) -> dict:
 
 def pull_queue(conn, head):
     snap = head["snapshot"]
-    sources = views.pull_sources(conn, snap["run_id"] if snap else None)
+    sources = views.pull_sources(conn, snap["id"] if snap else None)
     refreshed = {s["id"] for s in sources if s["refreshed"]}
     groups = {label: [] for label in ("Needs attention", "Ready to merge", "Waiting", "Draft", "Unverified")}
     reviews = views.pull_reviews(conn, snap["id"] if snap else None)

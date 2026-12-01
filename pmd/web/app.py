@@ -27,7 +27,8 @@ from .. import __version__
 from ..config import Config
 from ..data import db, hand, retention, views
 from ..data.hand import InputError
-from ..run.lock import Busy, exclusive
+from ..rules.schedule import FEEDS
+from ..run.lock import Busy, exclusive_run_inputs
 from . import people, present, reports, selection
 from .guard import GuardMiddleware
 
@@ -58,7 +59,7 @@ templates.env.filters["fromjson"] = json.loads
 
 
 def default_spawner(config: Config, config_path: Path | None) -> Callable[[list[str]], None]:
-    """Start ``pm-dash run`` or ``pm-dash onboard`` as its own process and return at once (Part 1 §2-1)."""
+    """Start a PM Dash command as its own process and return at once (Part 1 §2-1)."""
 
     def spawn(args: list[str]) -> None:
         logs = config.data_dir / "logs"
@@ -353,11 +354,13 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
         project = project_or_404(conn, key)
 
         def do(f):
-            with exclusive(config.data_dir / "run.lock", "project removal"), db.transaction(conn):
+            with exclusive_run_inputs(config.data_dir, "project removal"), db.transaction(conn):
                 sources = hand.list_sources(conn, project["id"])
                 days = hand.delete_project(conn, project["id"], f.get("confirm_key"))
                 try:
-                    retention.remove_mirrors(config.data_dir / "mirrors", [source["id"] for source in sources])
+                    ids = [source["id"] for source in sources]
+                    retention.remove_mirrors(config.data_dir / "mirrors", ids)
+                    retention.remove_github_cache(config.data_dir / "github-cache", ids)
                     retention.remove_digest_files(config.data_dir / "digests", days)
                 except OSError as exc:
                     raise InputError(f"Could not clean up generated files: {exc}") from None
@@ -591,18 +594,26 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
         projects = hand.list_projects(conn)
         return projects[0] if projects else None
 
+    def start_run(conn, arguments):
+        if views.running(conn):
+            raise InputError("A run or onboarding is in progress. Wait for it to end.")
+        app.state.spawn(arguments)
+        return "Run started. This page refreshes until it ends.", "/runs"
+
     @app.post("/run")
     async def run_now(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
-        def do(f):
-            if views.running(conn):
-                raise InputError("A run or onboarding is in progress. Wait for it to end.")
-            key = str(f.get("project") or "").strip()
-            if key and hand.get_project(conn, key) is None:
-                raise InputError(f"There is no project {key}.")
-            app.state.spawn(["run", "--trigger", "hand", *(["--project", key] if key else [])])
-            return "Run started. This page refreshes until it ends.", "/runs"
+        return await act(request, "/runs", lambda _: start_run(conn, ["tick", "--trigger", "hand"]))
 
-        return await act(request, "/runs", do)
+    @app.post("/feeds/{name}/run")
+    async def feed_now(request: Request, name: str, conn: sqlite3.Connection = Depends(get_conn)):
+        if name not in FEEDS:
+            raise StarletteHTTPException(status_code=404)
+        return await act(request, "/runs", lambda _: start_run(conn, ["feed", name, "--trigger", "hand"]))
+
+    @app.post("/p/{key}/baseline")
+    async def baseline_now(request: Request, key: str, conn: sqlite3.Connection = Depends(get_conn)):
+        project_or_404(conn, key)
+        return await act(request, "/runs", lambda _: start_run(conn, ["baseline", "--project", key]))
 
     @app.get("/runs", response_class=HTMLResponse)
     @app.get("/runs/{run_id}", response_class=HTMLResponse)
@@ -688,11 +699,12 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
         project = project_or_404(conn, key)
 
         def do(f):
-            with exclusive(config.data_dir / "run.lock", "source removal"), db.transaction(conn):
+            with exclusive_run_inputs(config.data_dir, "source removal"), db.transaction(conn):
                 hand.get_source(conn, project["id"], sid)
                 hand.remove_source(conn, project["id"], sid)
                 try:
                     retention.remove_mirrors(config.data_dir / "mirrors", [sid])
+                    retention.remove_github_cache(config.data_dir / "github-cache", [sid])
                 except OSError as exc:
                     raise InputError(f"Could not remove the local mirror: {exc}") from None
             return "Source and local mirror removed."

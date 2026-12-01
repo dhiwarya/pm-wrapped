@@ -33,6 +33,20 @@ class ReadOnlyGitHub:
             headers["Authorization"] = f"Bearer {token}"
         self._client = httpx.Client(base_url=API, headers=headers, timeout=timeout, transport=transport, follow_redirects=False)
         self._log = log or (lambda *a: None)
+        self._cached = None
+        self._read = {}
+
+    def load_cache(self, path: Path) -> None:
+        try:
+            self._cached = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self._cached = {}
+
+    def save_cache(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        temp = path.with_suffix(".tmp")
+        temp.write_text(json.dumps(self._read), encoding="utf-8")
+        temp.replace(path)
 
     def close(self) -> None:
         self._client.close()
@@ -43,6 +57,10 @@ class ReadOnlyGitHub:
         request = self._client.build_request("GET", path, params=params)
         if request.method != "GET" or request.url.host != API_HOST:
             raise ValueError("Only GET requests to api.github.com are allowed")
+        key = str(request.url)
+        saved = self._cached.get(key) if self._cached is not None else None
+        if saved:
+            request.headers["If-None-Match"] = saved["etag"]
         try:
             response = self._client.send(request)
         except httpx.HTTPError as exc:
@@ -57,6 +75,12 @@ class ReadOnlyGitHub:
             raise GitHubPermissionError(f"GitHub denied read access to {path}")
         if response.status_code >= 400:
             raise GitHubError(f"GitHub answered {response.status_code} for {path}")
+        if response.status_code == 304 and saved:
+            self._read[key] = saved
+            return httpx.Response(200, json=saved["body"], headers=saved["headers"], request=request)
+        if self._cached is not None and response.status_code == 200 and "etag" in response.headers:
+            headers = {name: response.headers[name] for name in ("etag", "link") if name in response.headers}
+            self._read[key] = {"etag": headers["etag"], "body": response.json(), "headers": headers}
         return response
 
     def json(self, path: str, params: dict | None = None):
@@ -116,7 +140,8 @@ def checks_state(gh: ReadOnlyGitHub, repo: str, sha: str) -> str:
     return "NONE"
 
 
-def fetch_repo(gh: ReadOnlyGitHub, repo: str, dest: Path, *, since: datetime | None, closed_window_days: int = 30) -> dict:
+def fetch_pulls(gh: ReadOnlyGitHub, repo: str, dest: Path, *, since: datetime | None,
+                 closed_window_days: int = 30, now: datetime | None = None) -> dict:
     """Save what the run needs as JSON files under ``dest`` (Part 3 §10-2).
 
     Open PRs are listed every run. Closed PRs and issues are listed back to
@@ -124,11 +149,11 @@ def fetch_repo(gh: ReadOnlyGitHub, repo: str, dest: Path, *, since: datetime | N
     and checks are read for open PRs and for PRs that changed.
     """
     dest.mkdir(parents=True, exist_ok=True)
-    horizon = since or (datetime.now(UTC) - timedelta(days=closed_window_days))
+    horizon = since or ((now or datetime.now(UTC)) - timedelta(days=closed_window_days))
     horizon_iso = horizon.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     open_prs = gh.paged(f"/repos/{repo}/pulls", {"state": "open", "sort": "updated", "direction": "desc"}, max_pages=None)
     closed_prs = gh.paged(f"/repos/{repo}/pulls", {"state": "closed", "sort": "updated", "direction": "desc"},
-                          stop=lambda p: p.get("updated_at", "") < horizon_iso)
+                          stop=lambda p: p.get("updated_at", "") < horizon_iso, max_pages=None)
     pulls = []
     unread_checks = 0
     for pr in {p["number"]: p for p in open_prs + closed_prs}.values():
@@ -162,11 +187,27 @@ def fetch_repo(gh: ReadOnlyGitHub, repo: str, dest: Path, *, since: datetime | N
                              and latest["updated_at"] == pr["updated_at"])):
                         entry["pr"] = latest
         pulls.append(entry)
-    issues = [i for i in gh.paged(f"/repos/{repo}/issues", {"state": "all", "since": horizon_iso, "sort": "updated"})
-              if "pull_request" not in i]
     (dest / "pulls.json").write_text(json.dumps(pulls), encoding="utf-8")
-    (dest / "issues.json").write_text(json.dumps(issues), encoding="utf-8")
-    return {"pulls": len(pulls), "issues": len(issues), "unread_checks": unread_checks}
+    return {"pulls": len(pulls), "unread_checks": unread_checks}
+
+
+def fetch_issues(gh: ReadOnlyGitHub, repo: str, dest: Path, *, since: datetime | None,
+                 closed_window_days: int = 30, now: datetime | None = None) -> dict:
+    dest.mkdir(parents=True, exist_ok=True)
+    horizon = since or ((now or datetime.now(UTC)) - timedelta(days=closed_window_days))
+    horizon_iso = horizon.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    url = f"/repos/{repo}/issues"
+    updated = gh.paged(url, {"state": "all", "since": horizon_iso, "sort": "updated"}, max_pages=None)
+    open_issues = gh.paged(url, {"state": "open"}, max_pages=None) if since is None else []
+    issues = {i["number"]: i for i in [*open_issues, *updated] if "pull_request" not in i}
+    (dest / "issues.json").write_text(json.dumps(list(issues.values())), encoding="utf-8")
+    return {"issues": len(issues)}
+
+
+def fetch_repo(gh: ReadOnlyGitHub, repo: str, dest: Path, *, since: datetime | None,
+                 closed_window_days: int = 30, now: datetime | None = None) -> dict:
+    return {**fetch_pulls(gh, repo, dest, since=since, closed_window_days=closed_window_days, now=now),
+            **fetch_issues(gh, repo, dest, since=since, closed_window_days=closed_window_days, now=now)}
 
 
 def recent_prs(gh: ReadOnlyGitHub, repo: str, limit: int = 200) -> list[dict]:

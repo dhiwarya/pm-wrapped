@@ -94,7 +94,7 @@ def file_inputs(mirror: Path, root: Path, source_id: int, commit: str, previous:
             yield Passage(part, name, file_ref(source_id, commit, name), offset)
 
 
-def github_inputs(root: Path, source_id: int, previous: str):
+def github_inputs(root: Path, source_id: int, previous: str, *, part: str):
     def saved(name):
         path = root / f"{name}.json"
         return json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
@@ -106,13 +106,13 @@ def github_inputs(root: Path, source_id: int, previous: str):
             for _, part in excerpts(item.get(field) or ""):
                 yield Passage(part, f"{kind} #{number} {field}", object_ref(source_id, kind, number, item["html_url"]))
 
-    for entry in saved("pulls"):
+    for entry in saved("pulls") if part == "PULLS" else ():
         pr = entry["pr"]
         if previous or pr.get("state") == "open":
             yield from parts(pr, "PR", pr["number"], pr.get("updated_at", ""), ("title", "body"))
             for review in entry.get("reviews", []):
                 yield from parts(review, "REVIEW", pr["number"], review.get("submitted_at", ""), ("body",))
-    for issue in saved("issues"):
+    for issue in saved("issues") if part == "ISSUES" else ():
         yield from parts(issue, "ISSUE", issue["number"], issue.get("updated_at", ""), ("title", "body"))
 
 

@@ -33,16 +33,14 @@ def unit_of_branch(branch: str, patterns: list[re.Pattern]) -> str:
 def extract(folder: Path, *, source_id: int, project_id: int, snapshot_id: int, branch_pattern: str, task_key_pattern: str) -> Result:
     result = Result()
     pulls_file, issues_file = folder / "pulls.json", folder / "issues.json"
-    if not pulls_file.is_file():
-        return result
-    patterns = branch_pattern_regex(branch_pattern)
+    patterns = branch_pattern_regex(branch_pattern) if pulls_file.is_file() else []
     try:
-        task_rx = re.compile(task_key_pattern) if task_key_pattern else None
+        task_rx = re.compile(task_key_pattern) if task_key_pattern and pulls_file.is_file() else None
     except re.error:
         task_rx = None
         result.problem("github", "", "the task-key pattern is not a valid regular expression")
     base = {"snapshot_id": snapshot_id, "project_id": project_id, "source_id": source_id}
-    for entry in json.loads(pulls_file.read_text(encoding="utf-8")):
+    for entry in (json.loads(pulls_file.read_text(encoding="utf-8")) if pulls_file.is_file() else []):
         pr = entry["pr"]
         number = pr["number"]
         url = pr.get("html_url", "")

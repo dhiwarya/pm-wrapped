@@ -52,6 +52,8 @@ RUN_TABLES = (
     "digest",
     "model_read",
     "model_source",
+    "source_checkpoint",
+    "github_input",
 )
 
 

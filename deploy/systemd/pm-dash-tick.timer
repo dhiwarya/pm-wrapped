@@ -1,0 +1,9 @@
+[Unit]
+Description=PM Dash weekday feed scheduler timer
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 07..19:00/15:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

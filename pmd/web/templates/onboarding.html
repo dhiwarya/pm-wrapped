@@ -38,7 +38,7 @@
     <ul class="clist">{% for s in sources %}<li><span><b>{{ s.source_key }}</b> {{ s.branch }}</span><span class="d">{% if s.ok %}{{ s.commit_sha[:7] }}{% else %}{{ s.error }}{% endif %}</span></li>{% endfor %}</ul>
     {% if problems %}<details><summary class="d">{{ problems|length }} {{ plural(problems|length, "note") }} on what was not read</summary><ul class="clist">{% for x in problems %}<li><span class="d">{{ x.path }} {{ x.reason }}</span></li>{% endfor %}</ul></details>{% endif %}
     <div class="row-end"><a class="pill ghost" href="/p/{{ p.key }}">Back to the project</a>
-      <form method="post" action="/run"><input type="hidden" name="project" value="{{ p.key }}"><button class="pill" type="submit">Finish and run</button></form></div>
+      <form method="post" action="/p/{{ p.key }}/baseline"><button class="pill" type="submit">Finish and run</button></form></div>
   </div>
 </div>
 

@@ -9,7 +9,7 @@ from pmd.data import hand, views
 from pmd.model import judge, reader
 from pmd.model.cli import CliResult
 from pmd.model.provider import call as invoke_provider
-from pmd.run.controller import run
+from pmd.run.controller import feed, run
 
 from .conftest import post
 from .fixtures import STATE, commit, make_aidlc_repo
@@ -46,17 +46,18 @@ def model_answer(prompt, schema, **kwargs):
                                                  {"text": "Unverified claim", "facts": [900000]}]} for g in gates]}, provider="codex")
 
 
-def test_scheduled_run_story_and_confirmation(config, conn, client, tmp_path):
+def test_baseline_digest_story_and_confirmation(config, conn, client, tmp_path):
     _, pid, gid = make_project(conn, tmp_path)
-    outcome = run(config, now=WED, trigger="SCHEDULE", model_call=model_answer)
+    outcome = run(config, now=WED, model_call=model_answer)
     assert outcome.result == "OK"
-    proposal = views.health_proposals(conn, outcome.snapshot_id)[gid]
+    assert feed(config, "digest", now=WED, trigger="schedule").result == "OK"
+    proposal = views.health_proposals(conn, views.current_snapshot(conn)["id"])[gid]
     assert (proposal["value"], proposal["floor"], proposal["produced_by"]) == ("AT_RISK", "ON_TRACK", "MODEL")
     reasons = json.loads(proposal["reasons"])
     assert len(reasons) == 1
     fact = views.fact(conn, reasons[0]["facts"][0])
     assert fact["read_by"] == "MODEL" and fact["src_line_from"] == fact["src_line_to"]
-    assert views.snapshot_rows(conn, "blocker", outcome.snapshot_id, pid)[-1]["kind"] == "STATED"
+    assert any(row["kind"] == "STATED" for row in views.snapshot_rows(conn, "blocker", outcome.snapshot_id, pid))
     assert "alpha waits for the base image review." in client.get(f"/facts/{fact['id']}").text
     today = client.get("/")
     assert "Proposed by PM Dash" in today.text and "A review is pending" in today.text
@@ -79,7 +80,8 @@ def test_scheduled_run_story_and_confirmation(config, conn, client, tmp_path):
 def test_scoped_snapshot_and_daily_diff_keep_other_projects_and_early_changes(config, conn, tmp_path):
     repo, _, gid = make_project(conn, tmp_path, "ALPHA")
     _, other, other_gate = make_project(conn, tmp_path, "BETA")
-    first = run(config, now=WED, trigger="SCHEDULE", model_call=model_answer)
+    assert run(config, now=WED, model_call=model_answer).result == "OK"
+    first = feed(config, "digest", now=WED, trigger="schedule")
     assert first.result == "OK"
     assert len(views.snapshot_rows(conn, "unit_state", first.snapshot_id, other)) == 2
     note = "A new checkpoint was recorded."
@@ -88,12 +90,12 @@ def test_scoped_snapshot_and_daily_diff_keep_other_projects_and_early_changes(co
     assert hand_run.result == "OK"
     assert len(views.digest_days(conn)) == 1
     kept = views.snapshot_rows(conn, "unit_state", hand_run.snapshot_id, other)
-    assert len(kept) == 2 and all(row["carried_over"] for row in kept)
+    assert len(kept) == 2 and all(not row["carried_over"] for row in kept)
     for gate_id in (gid, other_gate):
         proposal = views.health_proposals(conn, hand_run.snapshot_id)[gate_id]
         assert all(views.fact(conn, fid)["snapshot_id"] == hand_run.snapshot_id
                    for reason in json.loads(proposal["reasons"]) for fid in reason["facts"])
-    scheduled = run(config, now=WED + timedelta(days=1), trigger="SCHEDULE", model_call=model_answer)
+    scheduled = feed(config, "digest", now=WED + timedelta(days=1), trigger="schedule")
     assert scheduled.result == "OK"
     assert note in views.digest(conn, "2026-11-26")["text"]
     assert note in views.digest(conn, "2026-11-26")["changes"]

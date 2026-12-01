@@ -11,6 +11,7 @@ Code of the Project Manager Dashboard (PMD): a one-user web dashboard that answe
 | 2b | Onboarding: add a project from a GitHub URL or a git repository on this machine; the agent proposes the setup, you accept each item | Done |
 | 3 | Verified prose facts, gate health proposals and confirmations, Changes, weekday digest and story, Codex fallback | Done |
 | 4 | People view, Markdown gate export, weekly snapshot retention, nightly SQLite backup and restore | Done |
+| 5a | Feeds: baseline at onboarding, one feed per feature, one scheduler tick | Done |
 
 Not deployed yet: `deploy/` holds the systemd units for the host.
 
@@ -28,7 +29,10 @@ Needs Python 3.14 and [uv](https://docs.astral.sh/uv/).
 uv sync
 uv run pm-dash doctor      # checks the installation
 uv run pm-dash web         # serves http://127.0.0.1:8787
-uv run pm-dash run         # read all active projects now and publish a snapshot
+uv run pm-dash baseline --project KEY  # full read after setup review
+uv run pm-dash feed docs --trigger hand # refresh repository and WBS data
+uv run pm-dash tick --trigger schedule  # run the feeds due now
+uv run pm-dash run                      # compatibility command for a full read of all active projects
 uv run pm-dash onboard --project KEY   # propose the setup of a project from its sources
 uv run pm-dash backup                  # write an online SQLite copy under the data directory
 uv run pytest              # tests
@@ -65,7 +69,7 @@ Claude Code is the primary model for onboarding, prose reading and gate health. 
 
 Projects with **Prose reading** on can send project excerpts to Anthropic and, when fallback runs, to OpenAI. Set `codex_fallback = false` in the installation config to use Claude alone. Turn off **Prose reading** on a project to keep its processing local. PM Dash records Claude's reported spend. Codex usage is managed by the account the CLI uses.
 
-**Run now** refreshes Today and Changes. To generate a digest and story locally on a weekday, use `uv run pm-dash run --trigger schedule`. Each scheduled day gets one digest, stored in Changes and in `<data_dir>/digests/`. The dashboard keeps a history of previous digests. The digest stays on the host by default.
+**Run now** refreshes pull requests and issues. The weekday scheduler checks every 15 minutes. Pulls and issues are due every 15 minutes, docs every hour, and prose every two hours from 08:00 to 20:00. Health and the digest are due at 07:00 in the configured time zone. To generate a digest and story locally, use `uv run pm-dash feed digest --trigger hand`. The daily digest is stored in Changes and in `<data_dir>/digests/`. The digest stays on the host by default.
 
 ## People, reports, and upkeep
 
@@ -73,7 +77,7 @@ Projects with **Prose reading** on can send project excerpts to Anthropic and, w
 - **Timeline** uses the mapped WBS.csv in any folder of a linked repository (filename matched case-insensitively). When it is missing, onboarding continues and the timeline is skipped.
 - **People** remembers your choice of grid or rows in this browser. Expand a person and then a PR to see its review and CI details. The page shows pending reviews, open PRs authored, and active tasks by person. Attach unmatched repository names to a person from the same page.
 - **Gates → Download Markdown report** exports confirmed health or the outcome, evidence, linked facts, open blockers, and the snapshot's commits. Add `?include_proposal=true` to the report URL to include the current pending judgment in its own section.
-- **Settings → Retention** defaults to 90 days of full snapshots and 14 days of run and onboarding work files. Older history keeps the last snapshot in each week. Digests and hand records, including confirmations and audit history, are retained. Removing a source deletes its PM Dash mirror. Deleting a project removes the daily digests that included it, including shared digests. Earlier backups preserve their original contents.
+- **Settings → Retention** keeps all snapshots for two days and daily snapshots for 90 days by default. Older history keeps the last daily snapshot in each week. Run and onboarding work files are kept for 14 days by default. Digests and hand records, including confirmations and audit history, are retained. Removing a source deletes its PM Dash mirror. Deleting a project removes the daily digests that included it, including shared digests. Earlier backups preserve their original contents.
 - **Backups** use SQLite's online backup and keep the last 14 copies in `<data_dir>/backup/`. The database contains dashboard data and digests. Mirrors, work files, and credentials live outside those copies.
 
 To verify or recover a backup, make a separate config file whose `data_dir` points to an empty directory outside Git. Then run `uv run pm-dash --config /path/to/restore.toml restore /path/to/backup.sqlite3`. Start the dashboard with the recovery config to inspect the restored copy. In-progress runs in the backup are marked failed so they can be retried.
@@ -82,7 +86,7 @@ To verify or recover a backup, make a separate config file whose `data_dir` poin
 
 ```
 pmd/
-├── cli.py          pm-dash web | run | onboard | doctor
+├── cli.py          pm-dash web | baseline | feed | tick | run | onboard | doctor
 ├── adapters/       aidlc, dashboard file, WBS, GitHub: files and saved answers to rows
 ├── sources/        git mirrors (fetch only) and the GitHub client (GET only)
 ├── run/            run controller, assessments, changes and digest

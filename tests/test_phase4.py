@@ -10,7 +10,7 @@ from datetime import timedelta
 from pmd.adapters import github
 from pmd.cli import main
 from pmd.data import backup, db, hand, run as records, views
-from pmd.run.controller import run
+from pmd.run.controller import feed, run
 from pmd.web.people import build as build_people
 
 from .conftest import post
@@ -86,9 +86,9 @@ def test_retention_keeps_weekly_snapshot_digests_and_hand_history(client, config
     hand.create_item(conn, gate, "Proof")
     hand.add_confirmation(conn, gate, "ON_TRACK")
     old = WED - timedelta(weeks=20)
-    first = run(config, now=old, trigger="SCHEDULE")
-    latest_same_week = run(config, now=old + timedelta(days=1), trigger="SCHEDULE")
-    recent = run(config, now=WED - timedelta(days=7), trigger="SCHEDULE")
+    first = feed(config, "digest", now=old, trigger="schedule")
+    latest_same_week = feed(config, "digest", now=old + timedelta(days=1), trigger="schedule")
+    recent = feed(config, "digest", now=WED - timedelta(days=7), trigger="schedule")
     for label in ("300", "onboard-7", "keep-me"):
         directory = config.data_dir / "runs" / label
         directory.mkdir(parents=True)
@@ -158,7 +158,8 @@ def test_confirmed_project_deletion_cleans_reports_but_keeps_audit(client, confi
     source = hand.add_source(conn, project, str(repo))
     gate = hand.create_gate(conn, project, "G1", "Pilot", "2026-12-04")
     hand.create_item(conn, gate, "Proof")
-    scheduled = run(config, now=WED, trigger="SCHEDULE")
+    assert run(config, now=WED).result == "OK"
+    scheduled = feed(config, "digest", now=WED, trigger="schedule")
     mirror = config.data_dir / "mirrors" / f"{source}.git"
     digest_file = config.data_dir / "digests" / f"{WED.date()}.txt"
     assert mirror.is_dir() and digest_file.is_file()
