@@ -299,7 +299,7 @@ def test_schedules_starts_scoped_reads_and_baseline(client, conn, monkeypatch):
     spawned = []
     monkeypatch.setattr(client.app.state, "spawn", spawned.append)
     page = client.get("/settings/schedules?p=BETA").text
-    assert "Last baseline" in page and "4 min 00 s" in page and "The last baseline cost $2.10" in page
+    assert "Last baseline" in page and "4 min 0 s" in page and "The last baseline cost $2.10" in page
     assert 'action="/feeds/docs/run"' in page and 'action="/settings/schedules/baseline"' in page
     read = post(client, "/feeds/docs/run?p=BETA")
     rebuild = post(client, "/settings/schedules/baseline?p=BETA", {"project": "BETA"})

@@ -1,0 +1,5 @@
+key,title,gate,owner,start,finish,status,reviewer,depends_on,remaining,deliverable,evidence
+T-12,Build sign-in,G1,alexchen-example,2026-12-02,2026-12-04,DONE,samrivera-example,,0,Sign-in page,Review notes
+T-13,Test sign-in,G1,samrivera-example,2026-12-07,2026-12-08,IN_PROGRESS,alexchen-example,T-12,1,Test report,Test results
+T-14,Write help text,G2,alexchen-example,2026-12-09,2026-12-10,NOT_STARTED,samrivera-example,,2,Help page,
+T-15,Review release checklist,G2,samrivera-example,2026-12-11,2026-12-11,NOT_STARTED,alexchen-example,,1,Release checklist,

@@ -3,15 +3,19 @@
 import json
 import sqlite3
 from datetime import timedelta
+from types import SimpleNamespace
 from xml.etree import ElementTree
 
 import pytest
 
 from pmd.adapters import links, object_ref
-from pmd.data import hand, work
+from pmd.data import hand, run as records, work
 from pmd.graph.layout import layout, render_svg
-from pmd.run import controller
+from pmd.run import controller, digest
+from pmd.work.actions import issue
+from pmd.work.loop import WorkTick
 from pmd.work.state import State, controls, issue_state, pr_state
+from pmd.work.writer import WriteRefused, write_item
 
 from .fixtures import saved_work
 from .test_feeds import setup_linked
@@ -22,12 +26,13 @@ ROOT = f"/repos/{REPO}"
 
 
 def test_owner_detection(conn):
-    assert "Choose the owner" in work.my_prs(conn)["reason"]
+    hand.create_project(conn, "OWNER", "Owner fixture")
+    assert work.my_prs(conn)["reason"] == "Choose who My work tracks in Settings → Project → Overview."
     person = hand.add_person(conn, "Robin")
     hand.set_setting(conn, "owner_person_id", str(person))
     hand.add_alias(conn, person, "DOC", "Robin")
     assert work.owner_logins(conn)[0] == set()
-    assert "GitHub alias" in work.my_issues(conn)["reason"]
+    assert work.my_issues(conn)["reason"] == "Add a GitHub username for Robin in Settings → Project → Team."
     hand.add_alias(conn, person, "GITHUB", "Mixed-Case")
     assert work.owner_logins(conn) == ({"mixed-case"}, "")
 
@@ -98,6 +103,72 @@ def test_baseline_and_feeds_publish_work_and_links(conn, source):
         logged = conn.execute("SELECT method, status FROM work_request WHERE tick_id = ?", (outcome.run_id,)).fetchall()
         assert logged and all(m == "GET" for m, _ in logged)
         assert len(logged) == conn.execute("SELECT count(*) FROM request_log WHERE run_id = ?", (outcome.run_id,)).fetchone()[0]
+
+
+def test_project_owners_apply_to_feeds_pages_and_agents(conn, client, source, monkeypatch):
+    mock, run, first, _ = source
+    global_person = work.owner_person_id(conn)
+    second = hand.create_project(conn, "SECOND", "Second fixture")
+    hand.set_project_team(conn, second, "Reviewer")
+    teammate = hand.project_team_details(conn, second)[0]["id"]
+    hand.set_project_owner(conn, second, str(teammate))
+    second_source = hand.add_source(conn, second, f"https://github.com/{REPO}", key="demo")
+    first_source = hand.list_sources(conn, first)[0]["id"]
+    assert work.owner_logins(conn, first) == ({"rani-p"}, "")
+    assert work.owner_logins(conn, second) == ({"bayu-dev"}, "")
+    assert work.owner_logins(conn) == ({"rani-p", "bayu-dev"}, "")
+
+    answers = mock["github_answers"]
+    for path in ("/issues/13/comments", "/pulls/13/comments"):
+        answers[ROOT + path] = ([], None)
+    other_pull = mock["pulls"][1]["pr"]
+    other_pull["assignees"] = [{"login": "rani-p"}]
+    run("pulls")
+    issues = run("issues", 15)
+    assert work.work_item_detail(conn, "demo", "PR", 12, project_key="DEMO")["item"]["turn_person_id"] == global_person
+    assert work.work_item_detail(conn, "demo", "ISSUE", 2, project_key="SECOND")["item"]["turn_person_id"] == teammate
+    # Work previously recorded under the default owner must disappear after an override.
+    previous = conn.execute("SELECT * FROM work_item WHERE source_id = ? AND kind = 'PR' AND number = 12",
+                            (first_source,)).fetchone()
+    work.upsert_item(conn, dict(previous, source_id=second_source))
+    assert {(item["source_id"], item["number"]) for item in work.my_prs(conn)["items"]} == {
+        (first_source, 12), (first_source, 13), (second_source, 13)}
+    for page, expected, unexpected in (
+        ("/work/pulls?p=DEMO", "/work/pulls/demo/12?p=DEMO", "/work/pulls/demo/13?p=SECOND"),
+        ("/work/pulls?p=SECOND", "/work/pulls/demo/13?p=SECOND", "/work/pulls/demo/12?p=SECOND"),
+        ("/work/issues?p=SECOND", "/work/issues/demo/2?p=SECOND", "/work/issues/demo/1?p=DEMO"),
+    ):
+        html = client.get(page).text
+        assert expected in html and unexpected not in html
+
+    conn.executemany("INSERT INTO source_agent(source_id, mode) VALUES (?, 'AUTO')", [(first_source,), (second_source,)])
+    tick = SimpleNamespace(conn=conn)
+    observed = {(sid, entry["pr"]["number"]): entry for sid in (first_source, second_source) for entry in mock["pulls"][:2]}
+    assert {(item["source_id"], item["number"]) for item, _ in WorkTick.observed_items(tick, observed)} == {
+        (first_source, 12), (second_source, 13)}
+    assigned_pr = work.work_item_detail(conn, "demo", "PR", 13, project_key="DEMO")["item"]
+    with pytest.raises(WriteRefused, match="outside the owner's work items"):
+        write_item(conn, assigned_pr["id"])
+    considered = []
+    monkeypatch.setattr(issue, "next_action", lambda tick, item: considered.append((item["source_id"], item["number"])))
+    raw_issues = answers[ROOT + "/issues"][0]
+    issue.run(tick, {(sid, raw["number"]): raw for sid in (first_source, second_source) for raw in raw_issues})
+    assert considered == []  # First issue has an open closing PR. Second project's issues are only authored.
+    raw_issues[1]["assignees"] = [{"login": "bayu-dev"}]
+    issue.run(tick, {(sid, 2): raw_issues[1] for sid in (first_source, second_source)})
+    assert considered == [(second_source, 2)]
+
+    for pid, person, message in ((first, global_person, "First waits"), (first, teammate, "First other"),
+                                 (second, teammate, "Second waits"), (second, global_person, "Second other")):
+        records.insert(conn, "blocker", {"snapshot_id": issues.snapshot_id, "project_id": pid, "kind": "TASK_LATE",
+                                        "subject_type": "HAND_TASK", "subject_key": message, "person_id": person,
+                                        "since": WED.date().isoformat(), "detail": message})
+    text, _ = digest.build(conn, issues.run_id, issues.snapshot_id,
+                           [hand.get_project(conn, "DEMO"), hand.get_project(conn, "SECOND")], WED.date(), [], WED)
+    assert "First waits" in text and "Second waits" in text
+    assert "First other" not in text and "Second other" not in text
+    hand.set_project_state(conn, second, "PAUSED")
+    assert work.owner_logins(conn) == ({"rani-p"}, "")
 
 
 def test_feeds_keep_fetched_comments_with_github_comment_counts(conn, source):

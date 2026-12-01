@@ -2,7 +2,7 @@
 
 {% macro work_reason(reason, scope, manual_scope) -%}
 {% if reason %}
-<p class="scope">{{ reason }} <a href="{{ with_query('/settings/general', p=scope.key if scope else '') }}">Settings → General</a></p>
+<p class="scope">{{ reason }} <a href="{{ with_query('/settings/project', p=scope.key if scope else '') }}">Project settings → Overview</a></p>
 {% elif manual_scope %}
 <p class="scope">{{ scope.name }} has no enabled GitHub repositories. <a href="{{ with_query('/settings/project', p=scope.key, tab='sources') }}">Project settings → Sources</a></p>
 {% endif %}

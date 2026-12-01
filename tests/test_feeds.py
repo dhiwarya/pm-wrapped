@@ -2,6 +2,7 @@
 
 import json
 from datetime import timedelta
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -83,6 +84,24 @@ def test_failed_retries_wait_and_stop_after_three_attempts(config, conn, monkeyp
         assert dict(controller.tick(config, trigger="schedule", now=moment))[name].result == "FAILED"
     assert list(controller.tick(config, trigger="schedule", now=third + timedelta(hours=1))) == []
     assert dict(controller.tick(config, trigger="schedule", now=opening + timedelta(days=1)))[name].result == "FAILED"
+
+
+@pytest.mark.parametrize("result", ["OK", "PARTIAL"])
+def test_completed_issues_run_resets_the_local_day_failure_count(conn, result):
+    tz = ZoneInfo("Asia/Jakarta")
+    opening = WED.astimezone(tz).replace(hour=8, minute=0)
+    for minutes in (0, 15, 30):
+        finished_run(conn, "ISSUES", "FAILED", opening + timedelta(minutes=minutes))
+    assert not controller._due(conn, "ISSUES", opening + timedelta(hours=1), tz)
+    completed = opening + timedelta(hours=1)
+    finished_run(conn, "ISSUES", result, completed)
+    assert not controller._due(conn, "ISSUES", completed + timedelta(minutes=14), tz)
+    assert controller._due(conn, "ISSUES", completed + timedelta(minutes=15), tz)
+    for minutes in (15, 30):
+        finished_run(conn, "ISSUES", "FAILED", completed + timedelta(minutes=minutes))
+    assert controller._due(conn, "ISSUES", completed + timedelta(minutes=45), tz)
+    finished_run(conn, "ISSUES", "FAILED", completed + timedelta(minutes=45))
+    assert not controller._due(conn, "ISSUES", completed + timedelta(hours=2), tz)
 
 
 def test_prose_daily_budget_uses_local_day_and_all_prose_runs(config, conn, client):
@@ -460,7 +479,7 @@ def test_migration_marks_existing_digest_snapshots_daily():
                      (records.stamp(WED), records.stamp(WED)))
         conn.execute("INSERT INTO digest(snapshot_id, day, text, cards) VALUES (2, ?, 'Invented', '[]')",
                      (WED.date().isoformat(),))
-        assert db.migrate(conn) == [7, 8, 9]
+        assert db.migrate(conn) == [7, 8, 9, 10]
         assert [r[0] for r in conn.execute("SELECT feed FROM run ORDER BY id")] == ["BASELINE", "BASELINE"]
         assert [r[0] for r in conn.execute("SELECT daily FROM snapshot ORDER BY id")] == [0, 1]
 

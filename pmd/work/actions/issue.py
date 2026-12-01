@@ -22,8 +22,10 @@ def run(tick, observed):
         row = tick.conn.execute("SELECT id FROM work_item WHERE source_id = ? AND kind = 'ISSUE' AND number = ?",
                                 (source_id, number)).fetchone()
         item = work.agent_item(tick.conn, row["id"]) if row else None
-        owners, _ = work.owner_logins(tick.conn)
-        if not item or raw.get("state") != "open" or not owner_issue(raw, owners):
+        if not item:
+            continue
+        owners, _ = work.owner_logins(tick.conn, item["project_id"])
+        if raw.get("state") != "open" or not owner_issue(raw, owners):
             continue
         details = json.loads(item["details"])
         control = work.agent_control(tick.conn, item)
@@ -91,7 +93,7 @@ def approved_plan(tick, item):
 
 
 def trusted_authors(tick, item):
-    owners, _ = work.owner_logins(tick.conn)
+    owners, _ = work.owner_logins(tick.conn, item["project_id"])
     team = {actor for actor, (_, trusted) in work._team(tick.conn, item["project_id"]).items() if trusted}
     return team | owners
 
@@ -296,7 +298,7 @@ def _closing_safe(text):
 
 def _fresh_issue(tick, item, gh):
     item = write_item(tick.conn, item["id"])
-    owners, _ = work.owner_logins(tick.conn)
+    owners, _ = work.owner_logins(tick.conn, item["project_id"])
     raw = gh.json(f"/repos/{item['repository']}/issues/{item['number']}")
     if (raw.get("number") != item["number"] or raw.get("state") != "open" or "pull_request" in raw
             or not owner_issue(raw, owners)):
@@ -377,7 +379,7 @@ def _deliver(tick, item, action, checked, tree, gh, approval):
 
 def _record_pull(tick, item, pr, branch, base, sha, url):
     # The pulls feed will hydrate reviews and CI on its next read.
-    owners, _ = work.owner_logins(tick.conn)
+    owners, _ = work.owner_logins(tick.conn, item["project_id"])
     if pr.get("state") != "open" or not owner_pull(pr, owners) or not decide.pull_repository(pr, item["repository"]):
         return
     source = tick.conn.execute("SELECT * FROM source WHERE id = ?", (item["source_id"],)).fetchone()

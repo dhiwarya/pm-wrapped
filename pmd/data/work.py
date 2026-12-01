@@ -63,13 +63,45 @@ def write_token_status(data_dir):
     return "Present"
 
 
-def owner_logins(conn):
-    owner = conn.execute("SELECT value FROM setting WHERE key = 'owner_person_id'").fetchone()
-    if not owner or not conn.execute("SELECT 1 FROM person WHERE id = ?", (owner[0],)).fetchone():
-        return set(), "Choose the owner in Settings to see My work."
-    aliases = conn.execute("SELECT value FROM person_alias WHERE person_id = ? AND kind = 'GITHUB'", (owner[0],))
-    names = {r[0].strip().lower() for r in aliases if r[0].strip()}
-    return names, "" if names else "Add a GitHub alias for the owner to see My work."
+def owner_person_id(conn, project_id=None):
+    row = conn.execute("""
+        SELECT id FROM person WHERE id = coalesce(
+            (SELECT owner_person_id FROM project WHERE id = ?),
+            (SELECT value FROM setting WHERE key = 'owner_person_id'))
+    """, (project_id,)).fetchone()
+    return row[0] if row else None
+
+
+def owner_logins(conn, project_id=None):
+    if project_id is None:
+        people = conn.execute("""
+            SELECT DISTINCT coalesce(owner_person_id, (SELECT id FROM person WHERE id =
+                (SELECT value FROM setting WHERE key = 'owner_person_id')))
+            FROM project WHERE state = 'ACTIVE'
+        """)
+        ids = [row[0] for row in people if row[0] is not None]
+    else:
+        person_id = owner_person_id(conn, project_id)
+        ids = [person_id] if person_id is not None else []
+    if not ids:
+        return set(), "Choose who My work tracks in Settings → Project → Overview."
+    aliases = conn.execute("""
+        SELECT value FROM person_alias WHERE kind = 'GITHUB' AND person_id IN (SELECT value FROM json_each(?))
+    """, (json.dumps(ids),))
+    names = {name for row in aliases if (name := row[0].strip().lower().removeprefix("@"))}
+    if names:
+        return names, ""
+    people = conn.execute("""
+        SELECT display_name FROM person WHERE id IN (SELECT value FROM json_each(?))
+        ORDER BY display_name COLLATE NOCASE
+    """, (json.dumps(ids),))
+    label = ", ".join(row[0] for row in people)
+    return names, f"Add a GitHub username for {label} in Settings → Project → Team."
+
+
+def _scope_reason(conn, project_key):
+    project = conn.execute("SELECT id FROM project WHERE key = ?", (project_key,)).fetchone()
+    return owner_logins(conn, project[0] if project else None)[1]
 
 
 def _event_ids(escalation):
@@ -180,7 +212,7 @@ def _agent_mode(conn, source_id):
 
 
 def _team(conn, project_id):
-    return {row["value"].strip().lower(): (row["person_id"], bool(row["team"])) for row in conn.execute(
+    return {row["value"].strip().lower().removeprefix("@"): (row["person_id"], bool(row["team"])) for row in conn.execute(
         "SELECT a.*, pp.person_id AS team FROM person_alias a LEFT JOIN project_person pp "
         "ON pp.person_id = a.person_id AND pp.project_id = ? WHERE a.kind = 'GITHUB'", (project_id,),
     )}
@@ -212,7 +244,7 @@ def agent_control(conn, item):
 def agent_events(conn, item):
     # Trust can change between polling and delivery. Use the current hand data.
     team = _team(conn, item["project_id"])
-    owners, _ = owner_logins(conn)
+    owners, _ = owner_logins(conn, item["project_id"])
     sent = {row[0] for row in conn.execute("""
         SELECT r.sent_url FROM work_reply r JOIN agent_action a ON a.id = r.action_id
         WHERE a.work_item_id = ? AND r.sent_url <> ''
@@ -232,7 +264,7 @@ def refresh_pr_turn(conn, item, *, at, mode):
     pr = dict(state=item["github_state"], draft=item["draft"], review_state=item["review_state"],
               checks_state=item["checks_state"], merge_status=details.get("merge_status", "unknown"),
               ci_unread=details.get("ci_unread", False), approved_head=details.get("approved_head", False))
-    owners, _ = owner_logins(conn)
+    owners, _ = owner_logins(conn, item["project_id"])
     events = [e for e in agent_events(conn, item) if e["actor_raw"].lower() not in owners
               and not e["agent_reply"] and e["github_id"] not in details.get("deleted_inputs", ())]
     actions = [dict(row) for row in conn.execute("SELECT * FROM agent_action WHERE work_item_id = ?", (item["id"],))]
@@ -240,7 +272,7 @@ def refresh_pr_turn(conn, item, *, at, mode):
                             reviews=details.get("reviewers", ()), control=agent_control(conn, item), mode=mode)
     turn_person = None
     if result.turn == "OWNER":
-        turn_person = setting(conn, "owner_person_id")
+        turn_person = owner_person_id(conn, item["project_id"])
     elif result.reviewer:
         turn_person = _team(conn, item["project_id"]).get(result.reviewer.lower(), (None, False))[0]
     details["turn_reviewer"] = result.reviewer
@@ -267,13 +299,14 @@ def _issue_turn(conn, item_id, row, escalations, closing, actions, control, mode
 
 
 def refresh_issue_turn(conn, item_id, *, at):
-    item = conn.execute("SELECT * FROM work_item WHERE id = ?", (item_id,)).fetchone()
+    item = conn.execute("SELECT w.*, s.project_id FROM work_item w JOIN source s ON s.id = w.source_id "
+                        "WHERE w.id = ?", (item_id,)).fetchone()
     details = json.loads(item["details"])
     closing = state.State("DRAFT", "OWNER") if details.get("closing_pr") else None
     actions = conn.execute("SELECT * FROM agent_action WHERE work_item_id = ? ORDER BY id DESC", (item_id,))
     result = _issue_turn(conn, item_id, {"state": item["github_state"]}, _open_escalations(conn, item_id), closing,
                          actions, agent_control(conn, item), _agent_mode(conn, item["source_id"]))
-    owner = setting(conn, "owner_person_id") if result.turn == "OWNER" else None
+    owner = owner_person_id(conn, item["project_id"]) if result.turn == "OWNER" else None
     conn.execute("""
         UPDATE work_item SET state = ?, turn = ?, turn_person_id = ?,
           changed_at = CASE WHEN state <> ? THEN max(changed_at, ?) ELSE changed_at END
@@ -320,9 +353,11 @@ def _observed_events(item, previous, payload, team, owners):
 
 def _belongs(item, owners):
     details = json.loads(item["details"])
-    if item["kind"] == "PR":
-        return login({"login": item["author_raw"]}) in owners
-    return bool(owners.intersection(details.get("owner_logins", ())))
+    author = item["author_raw"].lower()
+    if item["kind"] == "REVIEW_OWED":
+        return author not in owners and bool(owners.intersection(details.get("owner_logins", ())))
+    field = "assignees" if item["kind"] == "PR" else "owner_logins"
+    return author in owners or any(assignee.lower() in owners for assignee in details.get(field, ()))
 
 
 def _stale_escalations(conn, item, item_id, events, deleted, control, closing_pr, at):
@@ -365,16 +400,22 @@ def update_item(conn, source, row, payload, kind, owners, reviews, at, *, closin
                             (source["id"], kind, number)).fetchone()
     is_issue = kind == "ISSUE"
     raw = payload if is_issue else payload["pr"]
-    active = owner_issue(raw, owners) if is_issue else owner_pull(raw, owners) if kind == "PR" else review_owed(raw, owners)
+    author = login(raw.get("user"))
+    assignees = {login(person) for person in [*(raw.get("assignees") or []), raw.get("assignee")]} - {""}
+    participants = assignees if kind != "REVIEW_OWED" else {
+        login(person) for person in raw.get("requested_reviewers") or []} - {""}
+    active = (review_owed(raw, owners) if kind == "REVIEW_OWED"
+              else author in owners or bool(owners & assignees))
     github_state = row["state"].upper()
     if not previous and (github_state != "OPEN" or not active):
         return None
     if previous and not active and not _belongs(previous, owners):
         return None
     previous_details = json.loads(previous["details"]) if previous else {}
-    participants = (raw.get("assignees") or [raw.get("assignee")]) if is_issue else raw.get("requested_reviewers") or []
-    detail_logins = sorted({login(person) for person in participants if login(person) in owners})
-    details = {"active": active, "owner_logins": detail_logins or previous_details.get("owner_logins", []),
+    detail_logins = participants
+    if github_state != "OPEN":
+        detail_logins |= set(previous_details.get("owner_logins", ()))
+    details = {"active": active, "owner_logins": sorted(detail_logins),
                "assignees": row.get("assignees", "").split(";") if row.get("assignees") else [],
                "labels": row.get("labels", "").split(";") if row.get("labels") else [], "reviewers": reviews,
                "requested_teams": [team.get("name") or team.get("slug") for team in raw.get("requested_teams") or []],
@@ -382,7 +423,8 @@ def update_item(conn, source, row, payload, kind, owners, reviews, at, *, closin
                "additions": raw.get("additions"), "deletions": raw.get("deletions"), "changed_files": raw.get("changed_files")}
     if kind == "PR":
         details.update(merge_status=row.get("merge_status", "unknown"), ci_unread=row.get("ci_unread", False),
-                       approved_head=row.get("approved_head", False))
+                       approved_head=row.get("approved_head", False), fork=not owner_pull(raw, {author}),
+                       assignees=sorted(detail_logins))
     item = {"source_id": source["id"], "kind": kind, "number": number, "title": row["title"],
             "url": row["src_url"] or item_url(source["github_repo"], "ISSUE" if is_issue else "PR", number),
             "author_raw": (raw.get("user") or {}).get("login") or "", "github_state": github_state,
@@ -393,7 +435,7 @@ def update_item(conn, source, row, payload, kind, owners, reviews, at, *, closin
             "changed_at": max(at, previous["changed_at"]) if previous else at,
             "state": previous["state"] if previous else "IDLE", "turn": previous["turn"] if previous else "NOBODY",
             "turn_person_id": previous["turn_person_id"] if previous else None, "details": json.dumps(details),
-            "active": active or github_state != "OPEN" and bool(previous_details.get("active"))}
+            "active": (owner_issue(raw, owners) if is_issue else owner_pull(raw, owners) if kind == "PR" else active)}
     item_id = upsert_item(conn, item)
     team = _team(conn, source["project_id"])
     if observed:
@@ -430,8 +472,7 @@ def update_item(conn, source, row, payload, kind, owners, reviews, at, *, closin
     details["turn_reviewer"] = classification.reviewer
     turn_person = team.get(classification.reviewer.lower(), (None, False))[0]
     if classification.turn == "OWNER":
-        owner = conn.execute("SELECT id FROM person WHERE id = (SELECT value FROM setting WHERE key = 'owner_person_id')").fetchone()
-        turn_person = owner[0] if owner else None
+        turn_person = owner_person_id(conn, source["project_id"])
     upsert_item(conn, dict(item, state=classification.state, turn=classification.turn,
                           turn_person_id=turn_person, details=json.dumps(details)))
     return classification
@@ -445,13 +486,15 @@ _WORK_SCOPE = """SELECT w.*, s.key AS source_key, s.github_repo AS repository,
                 WHERE s.enabled AND p.state = 'ACTIVE' AND (? IS NULL OR p.key = ?)"""
 
 
-def _items(conn, project_key, owners):
-    if not owners:
-        return []
+def _items(conn, project_key):
     items = []
+    owners_by_project = {}
     for row in conn.execute(_WORK_SCOPE + " ORDER BY w.changed_at DESC, s.github_repo, w.number, w.kind",
                             (project_key, project_key)):
-        if not _belongs(row, owners):
+        pid = row["project_id"]
+        if pid not in owners_by_project:
+            owners_by_project[pid] = owner_logins(conn, pid)[0]
+        if not _belongs(row, owners_by_project[pid]):
             continue
         details = json.loads(row["details"])
         if not details.get("active") and (row["github_state"] == "OPEN" or row["kind"] == "REVIEW_OWED"):
@@ -461,13 +504,12 @@ def _items(conn, project_key, owners):
 
 
 def _item_list(conn, project_key, predicate):
-    owners, reason = owner_logins(conn)
-    return {"items": [item for item in _items(conn, project_key, owners) if predicate(item)], "reason": reason}
+    return {"items": [item for item in _items(conn, project_key) if predicate(item)],
+            "reason": _scope_reason(conn, project_key)}
 
 
 def visible_item(conn, item_id):
-    owners, _ = owner_logins(conn)
-    return next((item for item in _items(conn, None, owners)
+    return next((item for item in _items(conn, None)
                  if item["id"] == item_id and item["kind"] in ("PR", "ISSUE")), None)
 
 
@@ -488,8 +530,7 @@ def waiting_on_others(conn, project_key=None):
 
 
 def needs_you(conn, project_key=None, *, snapshot_id=None):
-    owners, reason = owner_logins(conn)
-    items = _items(conn, project_key, owners)
+    items = _items(conn, project_key)
     escalations = [{"kind": "ESCALATION", "item": item, "escalation": escalation}
                    for item in items if item["github_state"] == "OPEN"
                    for escalation in _open_escalations(conn, item["id"])]
@@ -507,14 +548,14 @@ def needs_you(conn, project_key=None, *, snapshot_id=None):
         ORDER BY g.date, p.key, g.key
     """, (snapshot_id, project_key, project_key))]
     rows = escalations + ready + owed + gates
-    return {"items": rows, "count": len(rows), "reason": reason}
+    return {"items": rows, "count": len(rows), "reason": _scope_reason(conn, project_key)}
 
 
 def work_item_detail(conn, source_key, kind, number, *, project_key=None):
-    owners, reason = owner_logins(conn)
-    candidates = [item for item in _items(conn, project_key, owners)
+    candidates = [item for item in _items(conn, project_key)
                   if (item["source_key"], item["kind"], item["number"]) == (source_key, kind.upper(), number)]
     if len(candidates) != 1:
+        reason = _scope_reason(conn, project_key)
         return {"item": None, "reason": reason or ("Choose a source unique to one project." if candidates else "Work item not found.")}
     item = candidates[0]
     item_id = item["id"]
@@ -524,7 +565,7 @@ def work_item_detail(conn, source_key, kind, number, *, project_key=None):
             "escalation": escalations[0] if escalations else None, "open_escalations": escalations,
             "escalation_history": [dict(e) for e in conn.execute("SELECT * FROM escalation WHERE work_item_id = ? ORDER BY id DESC", (item_id,))],
             "controls": _controls(conn, item), "details": item["details"], "reason": "",
-            "links": [link for link in _graph_links(conn, _current_snapshot(conn), _items(conn, None, owners))
+            "links": [link for link in _graph_links(conn, _current_snapshot(conn), _items(conn, None))
                       if (item["source_id"], "PR" if item["kind"] == "REVIEW_OWED" else item["kind"], number) in endpoints(link)]}
 
 
@@ -553,8 +594,7 @@ def _graph_links(conn, snapshot, items):
 
 def graph_data(conn, project_key=None, scope="mine", open_only=True, show_gates=False):
     """Return graph nodes and edges keyed by (source id, kind, number), with one hop from the selected scope."""
-    owners, reason = owner_logins(conn)
-    items = _items(conn, None, owners)
+    items = _items(conn, None)
     snapshot = _current_snapshot(conn)
     snapshot_id = snapshot["id"] if snapshot else None
     sources = {s["id"]: dict(s) for s in conn.execute("""
@@ -616,7 +656,7 @@ def graph_data(conn, project_key=None, scope="mine", open_only=True, show_gates=
             selected.add(start)
     return {"nodes": [node for key, node in nodes.items() if key in selected],
             "links": [edge for edge in edges if edge["source"] in selected and edge["target"] in selected],
-            "reason": reason if mine else ""}
+            "reason": _scope_reason(conn, project_key) if mine else ""}
 
 
 def work_href(item):

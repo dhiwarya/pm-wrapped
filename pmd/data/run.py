@@ -100,6 +100,11 @@ def people_index(conn: sqlite3.Connection) -> dict[str, int]:
         index[row["display_name"].strip().lower()] = row["id"]
     for row in conn.execute("SELECT person_id, value FROM person_alias"):
         index[row["value"].strip().lower()] = row["person_id"]
+    for row in conn.execute("SELECT person_id, value FROM person_alias WHERE kind = 'GITHUB'"):
+        value = row["value"].strip().lower().removeprefix("@")
+        if value:
+            index.setdefault(value, row["person_id"])
+            index["@" + value] = row["person_id"]
     return index
 
 

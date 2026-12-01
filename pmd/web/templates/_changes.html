@@ -5,7 +5,7 @@
   <span class="eyebrow">{{ short_date(digest.day) }} story</span>
   <h2 class="go"><span aria-hidden="true">▶</span> Play story</h2>
 </a>
-<section class="tile t-surface digest">
+<section class="tile t-surface">
   <h2>{{ short_date(digest.day) }} digest</h2>
   <pre class="digest-text">{{ digest.text|urlize(rel="noreferrer noopener") }}</pre>
   {% if days|length > 1 or historical %}<nav class="row" aria-label="Digest history"><a href="/changes">Latest run</a>

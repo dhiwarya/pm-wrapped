@@ -19,15 +19,16 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import Depends, FastAPI, Request
-from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .. import __version__
 from ..config import Config
 from ..data import db, hand, retention, views, work
-from ..data.hand import InputError
+from ..data.hand import InputError, TeamImportError
 from ..rules import schedule
 from ..run.lock import Busy, exclusive_run_inputs
 from . import people, present, reports, selection
@@ -92,6 +93,18 @@ def redirect(url: str, *, msg: str = "", err: str = "") -> RedirectResponse:
     return RedirectResponse(with_query(url, msg=msg, err=err), status_code=303)
 
 
+async def team_input(form):
+    upload = form.get("team_file")
+    if isinstance(upload, UploadFile) and upload.filename:
+        if Path(upload.filename).suffix.lower() not in (".md", ".csv"):
+            raise TeamImportError(["Choose a Markdown (.md) or CSV (.csv) file."])
+        try:
+            return (await upload.read()).decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise TeamImportError(["Save the team file as UTF-8 text and upload it again."]) from exc
+    return str(form.get("team", ""))
+
+
 templates.env.globals["with_query"] = with_query
 SETTINGS_TABS = ("project", "agent", "schedules", "general")
 CLOCK_TIME = r"(?:[01][0-9]|2[0-3]):[0-5][0-9]"
@@ -136,7 +149,7 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
             manual_scope = (scope is not None and "reason" in ctx and not ctx["reason"]
                             and not present.work_sources(conn, scope["key"]))
             feeds = ctx.get("feeds") or views.feed_status(conn)
-            freshness = present.freshness(feeds, present.zone(conn))
+            freshness = present.freshness(feeds, present.zone(conn), head["snapshot"])
         finally:
             if own:
                 conn.close()
@@ -164,20 +177,25 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
             raise StarletteHTTPException(status_code=404)
         return project
 
-    async def act(request: Request, default_back: str, fn: Callable[[dict], str | tuple[str, str]]):
-        form = dict(await request.form())
-        back = safe_back(form.get("back"), default_back)
+    async def act(request: Request, default_back: str, fn: Callable[[dict], str | tuple[str, str]], *, team=False):
         key = request.query_params.get("p")
 
         def scoped_target(target):
             return with_query(target, p=key) if key and "p" not in dict(parse_qsl(urlsplit(target).query)) else target
 
-        try:
-            result = fn(form)
-        except (InputError, Busy) as exc:
-            return redirect(scoped_target(back), err=str(exc))
-        except sqlite3.IntegrityError:
-            return redirect(scoped_target(back), err="That change conflicts with data already stored. Nothing was saved.")
+        async with request.form() as fields:
+            form = dict(fields)
+            back = safe_back(form.get("back"), default_back)
+            try:
+                if team:
+                    form["team"] = await team_input(form)
+                result = fn(form)
+            except TeamImportError as exc:
+                return JSONResponse({"team_errors": exc.errors}, status_code=422)
+            except (InputError, Busy) as exc:
+                return redirect(scoped_target(back), err=str(exc))
+            except sqlite3.IntegrityError:
+                return redirect(scoped_target(back), err="That change conflicts with data already stored. Nothing was saved.")
         msg, target = (result, back) if isinstance(result, str) else result
         return redirect(scoped_target(target), msg=msg)
 
@@ -376,6 +394,13 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
     def new_project_view(request: Request):
         return render(request, "project_new.html", {}, nav="new")
 
+    @app.get("/templates/{filename}")
+    def template_download(filename: str):
+        media = {"people.md": "text/markdown", "people.csv": "text/csv", "wbs.csv": "text/csv"}
+        if filename not in media:
+            raise StarletteHTTPException(status_code=404)
+        return FileResponse(HERE / "static" / "templates" / filename, filename=filename, media_type=media[filename])
+
     @app.get("/p/{key}", response_class=HTMLResponse)
     def project_view(request: Request, key: str, tab: str = "overview", conn: sqlite3.Connection = Depends(get_conn)):
         project = project_or_404(conn, key)
@@ -455,7 +480,7 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
             "time_zone": hand.get_setting(conn, "time_zone", ""),
             "host_zone": datetime.now().astimezone().tzname(),
             "holidays": hand.list_holidays(conn),
-            "people": hand.list_people(conn),
+            "people": hand.people_with_projects(conn),
             "archived": hand.list_projects(conn, ("ARCHIVED",)),
             "today": present.full_date(present.today(conn, app.state.now())),
             "run_time": hand.get_setting(conn, "run_time", "07:00"),
@@ -497,7 +522,26 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
             app.state.spawn(["onboard", "--project", key])
             return "Project added. The onboarding agent is reading its sources.", f"/p/{key}/onboarding?after=0"
 
-        return await act(request, "/projects/new", do)
+        return await act(request, "/projects/new", do, team=True)
+
+    @app.post("/p/{key}/my-work")
+    async def project_my_work(request: Request, key: str, conn: sqlite3.Connection = Depends(get_conn)):
+        project = project_or_404(conn, key)
+        pid = project["id"]
+
+        def do(f):
+            with db.transaction(conn):
+                selecting = "owner_person_id" in f
+                if selecting:
+                    hand.set_project_owner(conn, pid, str(f["owner_person_id"]))
+                if "github_login" in f:
+                    person_id = work.owner_person_id(conn, pid)
+                    if person_id is None or str(person_id) != f.get("person_id", str(person_id) if selecting else None):
+                        raise InputError("Reload the page to see who My work tracks now.")
+                    hand.set_github_login(conn, person_id, str(f["github_login"]))
+            return "My work settings saved."
+
+        return await act(request, f"/settings/project?p={key}#my-work", do)
 
     @app.post("/p/{key}/edit")
     async def edit_project(request: Request, key: str, conn: sqlite3.Connection = Depends(get_conn)):
@@ -756,16 +800,21 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
     @app.post("/settings/people")
     async def person_add(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
         def do(f):
-            hand.add_person(conn, f.get("name"))
+            with db.transaction(conn):
+                person_id = hand.add_person(conn, f.get("name"))
+                hand.set_github_login(conn, person_id, str(f.get("github_login", "")))
             return "Person added."
 
         return await act(request, "/settings/general", do)
 
     @app.post("/settings/people/{pid}")
-    async def person_rename(request: Request, pid: int, conn: sqlite3.Connection = Depends(get_conn)):
+    async def person_save(request: Request, pid: int, conn: sqlite3.Connection = Depends(get_conn)):
         def do(f):
-            hand.rename_person(conn, pid, f.get("name"))
-            return "Name saved."
+            with db.transaction(conn):
+                hand.rename_person(conn, pid, f.get("name"))
+                if "github_login" in f:
+                    hand.set_github_login(conn, pid, str(f["github_login"]))
+            return "Person saved."
 
         return await act(request, "/settings/general", do)
 
@@ -1072,6 +1121,9 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
         project = project_or_404(conn, key)
 
         def do(f):
+            if f.get("action") == "save-team":
+                hand.set_project_team(conn, project["id"], str(f["team"]))
+                return "Project team saved."
             if not [s for s in hand.list_sources(conn, project["id"]) if s["enabled"]]:
                 raise InputError("Add a source first: a GitHub URL or a git repository on this machine.")
             if views.running(conn):
@@ -1081,14 +1133,14 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
             app.state.spawn(["onboard", "--project", key])
             return "The onboarding agent is reading the sources.", f"/p/{key}/onboarding?after={latest['id'] if latest else 0}"
 
-        return await act(request, f"/p/{key}?tab=sources", do)
+        return await act(request, f"/p/{key}?tab=sources", do, team=True)
 
     @app.get("/p/{key}/onboarding", response_class=HTMLResponse)
     @app.get("/p/{key}/onboarding/{oid}", response_class=HTMLResponse)
     def onboarding_view(request: Request, key: str, oid: int | None = None, after: int | None = None,
                         conn: sqlite3.Connection = Depends(get_conn)):
         project = project_or_404(conn, key)
-        team = hand.project_team(conn, project["id"])
+        team = hand.project_team_details(conn, project["id"])
         ob = views.onboarding(conn, project["id"], oid)
         if after is not None and oid is None and (ob is None or ob["id"] <= after):
             # The new onboarding process has not written its row yet (Part 1 §2-1).

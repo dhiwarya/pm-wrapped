@@ -1,10 +1,10 @@
 {% from "_selection.html" import names %}
 <div class="bento">
-  <form class="tile t-violet s5 form" method="post" action="/settings/time-zone">
+  <form class="tile t-violet s5" method="post" action="/settings/time-zone">
     <div class="eyebrow">Time zone</div>
     <p class="scope">Today is {{ today }}.</p>
     <div class="field"><label for="tz">Time zone name</label><input id="tz" name="time_zone" value="{{ time_zone }}" placeholder="e.g. Asia/Jakarta" maxlength="64"></div>
-    <p class="hint dark">Empty means the host's time zone ({{ host_zone }}). It decides what "today" is for days left and late tasks.</p>
+    <p class="hint">Empty means the host's time zone ({{ host_zone }}). It decides what "today" is for days left and late tasks.</p>
     <div class="row-end"><button class="pill" type="submit">Save time zone</button></div>
   </form>
 
@@ -25,19 +25,22 @@
   <div class="tile t-surface s7">
     <div class="eyebrow">People</div>
     {% if people %}
-    <ul class="clist">{% for person in people %}<li id="person-{{ person.id }}">
-      <form class="inline grow" method="post" action="/settings/people/{{ person.id }}">
-        <label class="sr" for="pp{{ person.id }}">Name</label><input id="pp{{ person.id }}" name="name" value="{{ person.display_name }}" required maxlength="80">
-        <button class="btn sm" type="submit">Rename</button>
+    <ul class="grouped people-settings">{% for person in people %}<li id="person-{{ person.id }}">
+      <form method="post" action="/settings/people/{{ person.id }}">
+        <div class="field"><label for="pp{{ person.id }}">Name</label><input id="pp{{ person.id }}" name="name" value="{{ person.display_name }}" required maxlength="80"></div>
+        <div class="field"><label for="pg{{ person.id }}">GitHub username</label><input id="pg{{ person.id }}" name="github_login" value="{{ person.github_login }}" maxlength="40"></div>
+        <span class="d">{{ person.projects|join(" · ") or "No projects" }}</span>
+        <button class="btn sm" type="submit">Save</button>
       </form></li>{% endfor %}</ul>
     {% else %}<p class="muted">Nobody yet. People are added when you name a task owner, or here.</p>{% endif %}
     <form class="inline" method="post" action="/settings/people">
       <label class="sr" for="np">New person</label><input id="np" name="name" required maxlength="80" placeholder="Name">
+      <label class="sr" for="ng">GitHub username</label><input id="ng" name="github_login" placeholder="GitHub username" maxlength="40">
       <button class="btn" type="submit">Add person</button>
     </form>
   </div>
 
-  <form class="tile t-surface s5 form" method="post" action="/settings/run">
+  <form class="tile t-surface s5" method="post" action="/settings/run">
     <div class="eyebrow">The weekday run</div>
     <div class="grid3">
       <div class="field"><label for="rt">Run time</label><input id="rt" name="run_time" value="{{ run_time }}" pattern="[0-2][0-9]:[0-5][0-9]" maxlength="5"></div>
@@ -45,7 +48,7 @@
       <div class="field"><label for="si">Stale input after</label><input id="si" name="stale_input_days" value="{{ stale_input_days }}" inputmode="numeric" maxlength="2"></div>
       <div class="field"><label for="er">Evidence risk within</label><input id="er" name="evidence_risk_days" value="{{ evidence_risk_days }}" inputmode="numeric" maxlength="2"></div>
       <div class="field"><label for="br">Blocker risk after</label><input id="br" name="blocker_risk_days" value="{{ blocker_risk_days }}" inputmode="numeric" maxlength="2"></div>
-      <div class="field"><label for="who">Show what waits on</label><select id="who" name="owner_person_id"><option value="">No person selected</option>{% for person in people %}<option value="{{ person.id }}"{% if owner_person_id == person.id|string %} selected{% endif %}>{{ person.display_name }}</option>{% endfor %}</select></div>
+      <div class="field"><label for="who">Default My work person (used when a project has none)</label><select id="who" name="owner_person_id"><option value="">No person selected</option>{% for person in people %}<option value="{{ person.id }}"{% if owner_person_id == person.id|string %} selected{% endif %}>{{ person.display_name }}</option>{% endfor %}</select></div>
       <div class="field"><label for="mt">Model time limit (seconds)</label><input id="mt" name="model_timeout_s" type="number" value="{{ model_timeout_s }}" min="1" max="1800"></div>
       <div class="field"><label for="mb">Claude budget (USD)</label><input id="mb" name="model_budget_usd" type="number" value="{{ model_budget_usd }}" min="0.01" max="100" step="0.01"></div>
       <div class="field"><label for="bb">Baseline Claude budget (USD)</label><input id="bb" name="baseline_model_budget_usd" type="number" value="{{ baseline_model_budget_usd }}" min="0.01" max="100" step="0.01"></div>
@@ -54,7 +57,7 @@
     <div class="row-end"><button class="btn primary" type="submit">Save</button></div>
   </form>
 
-  <form class="tile t-surface s5 form" method="post" action="/settings/retention">
+  <form class="tile t-surface s5" method="post" action="/settings/retention">
     <div class="eyebrow">Retention</div>
     <div class="field"><label for="snapshot-days">Days to keep every snapshot</label><input id="snapshot-days" name="snapshot_days" value="{{ snapshot_days }}" type="number" min="1" max="3650" required></div>
     <p class="hint">Older history keeps the last snapshot of each week. Digests and confirmations stay available.</p>

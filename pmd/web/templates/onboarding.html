@@ -13,14 +13,14 @@
   <p>This page refreshes by itself. If nothing changes within a minute, the process could not start: see <code>logs/onboard.log</code> in the data directory.</p></section>
 {% elif not onboarding %}
 <section class="tile {{ tile }} empty"><div class="eyebrow">No onboarding yet</div><h2>Let the agent read the sources.</h2>
-  <form method="post" action="/p/{{ p.key }}/onboard">{{ team_field(team) }}<button class="pill" type="submit">Look for new setup</button></form></section>
+  <form method="post" action="/p/{{ p.key }}/onboard" enctype="multipart/form-data">{{ team_field(team) }}<button class="pill" type="submit">Look for new setup</button></form></section>
 {% elif onboarding.result == "RUNNING" %}
 <section class="tile {{ tile }} empty"><div class="eyebrow">Reading · started {{ started }}</div>
   <h2>{{ onboarding.progress or "Working" }}…</h2><p>This page refreshes by itself. The agent writes proposals only; nothing is stored until you accept it.</p></section>
 {% elif onboarding.result == "FAILED" %}
 <section class="tile t-red empty"><div class="eyebrow">Onboarding failed</div><h2>Nothing was proposed.</h2><p>{{ onboarding.error }}</p>
   {% for x in problems %}<p class="d">{{ x.stage }}: {{ x.reason }}</p>{% endfor %}
-  <form method="post" action="/p/{{ p.key }}/onboard">{{ team_field(team) }}<button class="pill" type="submit">Try again</button></form></section>
+  <form method="post" action="/p/{{ p.key }}/onboard" enctype="multipart/form-data">{{ team_field(team) }}<button class="pill" type="submit">Try again</button></form></section>
 {% else %}
 {% if not team %}<p class="note-line">Enter the project team before the next onboarding. <a href="/p/{{ p.key }}?tab=sources#project-onboarding">Set up the team</a></p>{% endif %}
 <div class="bento">
@@ -77,9 +77,9 @@
             <div class="field"><label for="ps{{ x.id }}">Scope</label><textarea id="ps{{ x.id }}" name="edit_scope_note" rows="3" maxlength="1000">{{ pl.scope_note }}</textarea></div>
           {% elif kind == "WBS" %}
             <p><b>{{ pl.path }}</b> · {{ pl.rows }} rows read · {{ pl.problems|length }} {{ plural(pl.problems|length, "problem") }}</p>
-            <table class="tbl mini"><tbody>{% for field, col in pl.mapping.columns.items() %}<tr><td>{{ field }}</td><td>← “{{ col }}”</td></tr>{% endfor %}
+            <div class="scroll"><table class="tbl mini"><tbody>{% for field, col in pl.mapping.columns.items() %}<tr><td>{{ field }}</td><td>← “{{ col }}”</td></tr>{% endfor %}
               <tr><td>dates</td><td>{{ pl.mapping.date_format }}</td></tr>
-              <tr><td>status words</td><td>{% for w, s in pl.mapping.status.items() %}“{{ w }}” → {{ s|lower }}{% if not loop.last %}, {% endif %}{% endfor %}</td></tr></tbody></table>
+              <tr><td>status words</td><td>{% for w, s in pl.mapping.status.items() %}“{{ w }}” → {{ s|lower }}{% if not loop.last %}, {% endif %}{% endfor %}</td></tr></tbody></table></div>
             {% if pl.problems %}<details><summary class="d">Problems in the preview</summary><ul class="clist">{% for pr in pl.problems %}<li><span class="d">{{ pr }}</span></li>{% endfor %}</ul></details>{% endif %}
           {% elif kind == "DASHBOARD_FILE" %}
             <p><b>{{ pl.path }}</b> in {{ pl.source_key }}</p>

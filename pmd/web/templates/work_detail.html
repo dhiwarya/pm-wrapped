@@ -38,13 +38,13 @@
         <label>{{ "Prepared plan" if escalation.kind == "PLAN" else "Drafted reply" }}<textarea name="draft" rows="{{ 10 if escalation.kind == 'PLAN' else 4 }}" maxlength="16000">{{ escalation.prepared }}</textarea></label>
         {% else %}<pre class="esc-ctx">{{ escalation.prepared }}</pre>{% endif %}
       {% endif %}
+      <label>Context<textarea name="text" rows="2" maxlength="16000"></textarea></label>
       <div class="tagrow">
       {% for option in escalation.options %}
         <button class="pill{% if loop.index0 != escalation.recommended %} ghost{% endif %}" type="submit" name="choice" value="{{ option }}">{{ option }}{% if loop.index0 == escalation.recommended %} · Recommended{% endif %}</button>
       {% endfor %}
+        <button class="pill ghost" type="submit" name="choice" value="TEXT">Do it this way</button>
       </div>
-      <label>Your instruction <textarea name="text" rows="2" maxlength="16000"></textarea></label>
-      <div><button class="pill ghost" type="submit" name="choice" value="TEXT">Do it this way</button></div>
     </form>
     {% endif %}
   </section>
@@ -119,13 +119,15 @@
     <section class="tile">
       <div class="row"><h2 class="eyebrow">Links</h2><span class="spacer"></span><a class="src" href="{{ with_query('/graph', p=item.project_key, open='0' if item.github_state != 'OPEN' else '') }}">Open in graph ›</a></div>
       {% if links %}
-      <ul class="clist">
+      <ul class="clist work-links">
         {% for link in links %}
         <li>
-          <span>{{ link.kind }} {% if link.url %}<a href="{{ link.url }}">{{ link.label }}</a>{% else %}{{ link.label }}{% endif %}</span>
-          <span class="own">{{ link.source.read_by }}</span>
-          {% if link.source.url %}<a class="src" href="{{ link.source.url }}">{{ link.source.label }}</a>
-          {% elif link.source.label %}<span class="d">{{ link.source.label }}</span>{% endif %}
+          <span>{{ link.kind|replace("_", " ")|capitalize }} {% if link.url %}<a href="{{ link.url }}">{{ link.label }}</a>{% else %}{{ link.label }}{% endif %}</span>
+          <span class="tagrow">
+            <span class="own">{{ link.source.read_by }}</span>
+            {% if link.source.url %}<a class="src{% if link.source.label == 'source' %} source-word{% endif %}" href="{{ link.source.url }}">{{ link.source.label }}</a>
+            {% elif link.source.label %}<span class="d">{{ link.source.label }}</span>{% endif %}
+          </span>
         </li>
         {% endfor %}
       </ul>

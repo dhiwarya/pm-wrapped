@@ -48,8 +48,8 @@
       {% if p.state == "PAUSED" %}<span class="tag">paused</span>{% endif %}
     </div>
     <span class="spacer"></span>
-    {% if b.open_proposals %}<a class="more hot" href="/p/{{ p.key }}/onboarding">{{ b.open_proposals }} setup {{ plural(b.open_proposals, "proposal") }} to review →</a>{% endif %}
-    <a class="more" href="/p/{{ p.key }}">Project page →</a>
+    {% if b.open_proposals %}<a class="btn primary" href="/p/{{ p.key }}/onboarding">{{ b.open_proposals }} setup {{ plural(b.open_proposals, "proposal") }} to review →</a>{% endif %}
+    <a class="btn" href="/p/{{ p.key }}">Project page →</a>
   </div>
   {% if b.next %}
   {% set g = b.next %}
@@ -97,7 +97,7 @@
     </div>
 
     {% if b.blockers %}
-    <div class="tile t-pink s12 blockers-tile">
+    <div class="tile t-pink s12">
       <div class="eyebrow">Holding things back</div>
       <h3 class="count-line">{{ b.blocker_count }} {{ plural(b.blocker_count, "thing") }}</h3>
       <ol class="blockers">
@@ -129,7 +129,7 @@
 </article>
 {% endfor %}
 {% if blocks|selectattr("next")|map(attribute="next")|selectattr("needs_call")|rejectattr("proposal.value", "equalto", "UNKNOWN")|list %}{{ toolbar("health", "/health/confirm-selected", "/today", "Confirm selected gates", "health", sticky=true) }}{% endif %}
-<section class="since-yesterday" aria-labelledby="since-yesterday">
+<section aria-labelledby="since-yesterday">
   <h2 class="subh" id="since-yesterday">Since yesterday</h2>
   {% include "_changes.html" %}
 </section>

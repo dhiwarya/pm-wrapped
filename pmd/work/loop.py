@@ -15,7 +15,7 @@ from ..data.db import transaction
 from ..model import editor
 from ..run.lock import Busy, exclusive
 from ..sources.git import GitError, SECRET_NAME
-from ..sources.github import GitHubError, GitHubNotFound, login, read_token
+from ..sources.github import GitHubError, GitHubNotFound, login, owner_pull, read_token
 from . import decide, state
 from .actions import checks, conflict, review
 from .tree import BranchRefused, HeadMoved, WorkTree
@@ -185,7 +185,7 @@ class WorkTick:
         """, (item["source_id"], item["number"])).fetchone() is not None
 
     def _inputs(self, item, control):
-        owners, _ = work.owner_logins(self.conn)
+        owners, _ = work.owner_logins(self.conn, item["project_id"])
         return decide.pending_inputs(work.agent_events(self.conn, item), owners=owners, dismissed=control["dismissed"],
                                      deleted=json.loads(item["details"]).get("deleted_inputs", ()))
 
@@ -211,8 +211,8 @@ class WorkTick:
                                     (source_id, number)).fetchone()
             if not raw or not (item := work.agent_item(self.conn, raw["id"])):
                 continue
-            owners, _ = work.owner_logins(self.conn)
-            if login(payload["pr"].get("user")) not in owners:
+            owners, _ = work.owner_logins(self.conn, item["project_id"])
+            if not owner_pull(payload["pr"], owners):
                 continue
             yield item, payload
 
@@ -516,7 +516,7 @@ class WorkTick:
         pr = gh.json(f"/repos/{item['repository']}/pulls/{item['number']}")
         if (pr.get("head") or {}).get("sha") != expected_head:
             raise HeadMoved("GitHub reports a different head; replies are pending a fresh poll.")
-        owners, _ = work.owner_logins(self.conn)
+        owners, _ = work.owner_logins(self.conn, item["project_id"])
         if (pr.get("state") != "open" or login(pr.get("user")) not in owners
                 or not decide.pull_repository(pr, item["repository"])
                 or (pr.get("head") or {}).get("ref") != item["head"]):

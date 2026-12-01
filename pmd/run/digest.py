@@ -196,10 +196,10 @@ def build(conn, run_id, snapshot, projects, day, changes_, at):
     entries = []
     pull_sections = []
     refreshed = {source["id"] for source in pull_sources(conn, snapshot) if source["refreshed"]}
-    owner = R.setting(conn, "owner_person_id", "")
     needs_call = 0
     for p in projects:
         pid = p["id"]
+        owner = work.owner_person_id(conn, pid)
         gates = [g for g in R.gates(conn, pid) if not g["outcome"]]
         others = summary[pid]
         groups = highlights(others)
@@ -226,7 +226,7 @@ def build(conn, run_id, snapshot, projects, day, changes_, at):
             count = sum(r["grp"] == "blocker" and r["change"] == "ADDED" for r in others)
             change_lines.append(f"{len(blockers)} project blockers · {count} new")
         if owner:
-            waiting.extend(f"{p['name']} · {b['detail']}" for b in blockers if str(b["person_id"]) == owner)
+            waiting.extend(f"{p['name']} · {b['detail']}" for b in blockers if b["person_id"] == owner)
             aliases = {r[0] for r in conn.execute("SELECT value FROM person_alias WHERE person_id = ? UNION SELECT display_name FROM person WHERE id = ?", (owner, owner))}
             waiting.extend(f"{p['name']} · {v['text']}" for row in R.rows(conn, "fact", snapshot, pid)
                            if row["kind"] == "question_waiting" and aliases.intersection((v := json.loads(row["value"])).get("people", [])))

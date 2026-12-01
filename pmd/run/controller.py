@@ -94,13 +94,19 @@ def _due(conn, name, now, tz):
     completed = conn.execute("SELECT started_at, id FROM run WHERE feed = ? AND scope = '' "
                              "AND result IN ('OK', 'PARTIAL') ORDER BY started_at DESC, id DESC LIMIT 1",
                              (name,)).fetchone()
-    failed = conn.execute("SELECT started_at, id, ended_at FROM run WHERE feed = ? AND result = 'FAILED' "
-                          "ORDER BY started_at DESC, id DESC LIMIT 1", (name,)).fetchone()
-    failed_today = conn.execute("SELECT count(*) FROM run WHERE feed = ? AND result = 'FAILED' "
-                                "AND started_at >= ? AND started_at < ?", (name, *bounds)).fetchone()[0]
-    last_failed = None
-    if failed and (not completed or (failed["started_at"], failed["id"]) > (completed["started_at"], completed["id"])):
-        last_failed = datetime.fromisoformat(failed["ended_at"] or failed["started_at"])
+    failed = conn.execute("""
+        WITH latest AS (
+            SELECT started_at, id FROM run WHERE feed = ? AND result IN ('OK', 'PARTIAL')
+            ORDER BY started_at DESC, id DESC LIMIT 1
+        )
+        SELECT coalesce(ended_at, started_at) AS failed_at,
+               sum(started_at >= ? AND started_at < ?) OVER () AS failed_today
+        FROM run WHERE feed = ? AND result = 'FAILED'
+          AND NOT EXISTS (SELECT 1 FROM latest WHERE (latest.started_at, latest.id) >= (run.started_at, run.id))
+        ORDER BY started_at DESC, id DESC LIMIT 1
+    """, (name, *bounds, name)).fetchone()
+    last_failed = datetime.fromisoformat(failed["failed_at"]) if failed else None
+    failed_today = failed["failed_today"] if failed else 0
     at_limit = name == "PROSE" and prose_limit_reached(
         conn, *bounds, R.setting(conn, "prose_daily_budget_usd", schedule.PROSE_DAILY_BUDGET),
     )
@@ -273,14 +279,13 @@ def _fetch(conn, config, run_id, name, projects, sources, source_key, checkpoint
     credentials = config.data_dir / "secrets" / "github-token"
     token = read_token(credentials) if {"PULLS", "ISSUES"} & set(parts) else None
     fetched = {}
-    owners, _ = W.owner_logins(conn)
-
     def log_request(method, host, path, status):
         R.log_request(conn, run_id=run_id, onboarding_id=None, method=method, host=host, path=path, status=status)
         if owners:
             W.log_request(conn, tick_id=run_id, method=method, host=host, path=path, status=status, at=R.stamp())
 
     for p in projects:
+        owners, _ = W.owner_logins(conn, p["id"])
         for s in sources[p["id"]].values():
             if source_key and s["key"] != source_key:
                 continue
@@ -767,8 +772,8 @@ def _rebuild_links(conn, previous, snap, today):
 
 
 def _update_work(conn, snap, stamp, fetched, items, sources, links):
-    owners, _ = W.owner_logins(conn)
-    if not owners:
+    owners = {pid: W.owner_logins(conn, pid)[0] for pid in {source["project_id"] for source in sources.values()}}
+    if not any(owners.values()):
         return
     reviews = {}
     for row in conn.execute("SELECT * FROM review_state WHERE snapshot_id = ? ORDER BY reviewer_raw", (snap,)):
@@ -787,7 +792,9 @@ def _update_work(conn, snap, stamp, fetched, items, sources, links):
         if kind != "PR" or not read or not read.read or number not in read.objects:
             continue
         for role in ("PR", "REVIEW_OWED"):
-            outcome = W.update_item(conn, sources[sid], item["row"], item["payload"], role, owners, reviews.get(key, []), stamp)
+            source = sources[sid]
+            outcome = W.update_item(conn, source, item["row"], item["payload"], role,
+                                    owners[source["project_id"]], reviews.get(key, []), stamp)
             if role == "PR" and outcome:
                 seen_pulls[key] = outcome
 
@@ -837,7 +844,8 @@ def _update_work(conn, snap, stamp, fetched, items, sources, links):
                         """, (sid, linked["number"])).fetchone()
                         if pr:
                             chosen = {"item": linked, "classification": work_state.State(pr["state"], pr["turn"])}
-            W.update_item(conn, sources[sid], item["row"], item["payload"], kind, owners, [], stamp,
+            source = sources[sid]
+            W.update_item(conn, source, item["row"], item["payload"], kind, owners[source["project_id"]], [], stamp,
                           closing_pr=chosen, observed=observed)
     keys = {identity(item) for item in owner_items()}
     link_stamp = conn.execute("SELECT created_at FROM snapshot WHERE id = ?", (snap,)).fetchone()[0]

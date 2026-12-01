@@ -139,7 +139,7 @@ def test_work_details_and_escalation_controls(client, saved_work):
     text = response.text
     for word in ("feature/refresh → main", "Changes requested", "Passing", "Clean", "2 files", "+19", "−3",
                  "Agent mode", "Open escalation", "Which behaviour?", "Reviewer context", "Prepared &lt;change&gt;",
-                 "Keep the old behaviour", "Use the new behaviour · Recommended", "CLOSES", "REFERENCES", SOURCE):
+                 "Keep the old behaviour", "Use the new behaviour · Recommended", "Closes", "References", SOURCE):
         assert word in text
     assert text.index("Updated the fixture") < text.index("Earlier comment")
     assert '<span class="own ag">agent</span>' in text and '<span class="own">hand</span>' in text
@@ -147,7 +147,7 @@ def test_work_details_and_escalation_controls(client, saved_work):
 
     response = client.get(ISSUE + "?p=WIDGET")
     assert response.status_code == 200
-    for word in ("mock-opener", "mock-owner", "fixture-bug", "Path to close", "CLOSES", SOURCE):
+    for word in ("mock-opener", "mock-owner", "fixture-bug", "Path to close", "Closes", SOURCE):
         assert word in response.text
     assert f'href="{PR}?p=WIDGET">widget-api#11</a>' in response.text
     assert client.get(PR + "?p=LAB").status_code == 200  # source keys are local to a project
@@ -324,9 +324,10 @@ def test_legacy_pulls_and_check_now(client, saved_work, monkeypatch):
 
 
 def test_no_owner_and_no_login_reasons(client, conn):
-    text = client.get("/").text
-    assert "Choose the owner" in text and 'href="/settings/general">Settings → General' in text
+    hand.create_project(conn, "OWNER", "Owner fixture")
+    text = client.get("/?p=OWNER").text
+    assert "Choose who My work tracks" in text and 'href="/settings/project?p=OWNER">Project settings → Overview' in text
     owner = hand.add_person(conn, "Owner without alias")
     hand.set_setting(conn, "owner_person_id", str(owner))
     for path in ("/", "/work/pulls", "/work/issues", "/work/reviews", "/graph"):
-        assert "Add a GitHub alias" in client.get(path).text
+        assert "Add a GitHub username for Owner without alias" in client.get(path).text

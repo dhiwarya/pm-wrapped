@@ -33,12 +33,12 @@ def write_token_available(data_dir: Path):
 
 def write_item(conn, item_id):
     item = work.agent_item(conn, item_id)
-    owners, _ = work.owner_logins(conn)
     if not item or item["number"] < 1 or not repository_ok(item["repository"]):
         raise WriteRefused("The repository is outside the agent's enabled sources.")
+    owners, _ = work.owner_logins(conn, item["project_id"])
     details = json.loads(item["details"])
     if not details.get("active") or item["kind"] not in ("PR", "ISSUE") or not (
-        item["author_raw"].lower() in owners if item["kind"] == "PR"
+        item["author_raw"].lower() in owners and not details.get("fork") if item["kind"] == "PR"
         else owners.intersection(details.get("owner_logins", ()))
     ):
         raise WriteRefused("The target is outside the owner's work items.")

@@ -15,6 +15,7 @@ from ..adapters.wbs import is_wbs_path
 
 from . import work
 from .db import transaction
+from .people_import import GITHUB_LOGIN, normalize_github, parse_people
 from .retention import forget_project
 
 COLOURS = ("VIOLET", "BLUE", "TANGERINE", "PINK", "LIME")
@@ -31,6 +32,12 @@ TASK_KEY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,23}")
 
 class InputError(ValueError):
     """A value the user typed cannot be stored. The message is shown to the user."""
+
+
+class TeamImportError(InputError):
+    def __init__(self, errors: list[str]):
+        self.errors = errors
+        super().__init__("\n".join(errors))
 
 
 # ---------------------------------------------------------------- input checks
@@ -487,17 +494,70 @@ def project_team(conn: sqlite3.Connection, project_id: int) -> list[str]:
     )]
 
 
+_PERSON_WITH_GITHUB = """SELECT p.id, p.display_name,
+    coalesce((SELECT value FROM person_alias a WHERE a.person_id = p.id AND a.kind = 'GITHUB' ORDER BY a.id LIMIT 1), '')
+    AS github_login"""
+
+
+def person_with_github(conn: sqlite3.Connection, person_id: int | None) -> sqlite3.Row | None:
+    return conn.execute(_PERSON_WITH_GITHUB + " FROM person p WHERE p.id = ?", (person_id,)).fetchone()
+
+
+def project_team_details(conn: sqlite3.Connection, project_id: int) -> list[sqlite3.Row]:
+    return conn.execute(_PERSON_WITH_GITHUB + """, pp.role FROM person p
+        JOIN project_person pp ON pp.person_id = p.id
+        WHERE pp.project_id = ? ORDER BY p.display_name COLLATE NOCASE""", (project_id,)).fetchall()
+
+
+def people_with_projects(conn: sqlite3.Connection) -> list[dict]:
+    projects = {}
+    for row in conn.execute("""SELECT pp.person_id, p.name FROM project_person pp JOIN project p ON p.id = pp.project_id
+                               ORDER BY p.name COLLATE NOCASE"""):
+        projects.setdefault(row["person_id"], []).append(row["name"])
+    return [dict(row, projects=projects.get(row["id"], [])) for row in conn.execute(
+        _PERSON_WITH_GITHUB + " FROM person p ORDER BY p.display_name COLLATE NOCASE")]
+
+
 def set_project_team(conn: sqlite3.Connection, project_id: int, raw_names: str) -> None:
-    names = [name.strip() for name in raw_names.splitlines() if name.strip()]
-    if not names:
-        raise InputError("Enter at least one team member before starting onboarding.")
+    rows, errors = parse_people(raw_names)
+    if errors:
+        raise TeamImportError(errors)
+    if not rows:
+        raise TeamImportError(["Enter at least one team member before starting onboarding."])
     with transaction(conn):
-        members = {_person_id(conn, name) for name in names}
         current = {r[0] for r in conn.execute("SELECT person_id FROM project_person WHERE project_id = ?", (project_id,))}
+        members = set()
+        for row in rows:
+            try:
+                with transaction(conn):
+                    member = _person_id(conn, row.name)
+                    if row.github is not None:
+                        set_github_login(conn, member, row.github)
+                    for alias in row.other_names:
+                        add_alias(conn, member, "WBS", alias)
+                    conn.execute("""
+                        INSERT INTO project_person(project_id, person_id, role) VALUES (:project, :member, coalesce(:role, ''))
+                        ON CONFLICT(project_id, person_id) DO UPDATE SET role = excluded.role
+                        WHERE :role IS NOT NULL AND role IS NOT excluded.role
+                    """, {"project": project_id, "member": member, "role": row.role})
+                    members.add(member)
+            except InputError as exc:
+                errors.append(f"Line {row.line}: {exc}")
+        if errors:
+            raise TeamImportError(errors)
+        conn.executemany("UPDATE project SET owner_person_id = NULL WHERE id = ? AND owner_person_id = ?",
+                         [(project_id, member) for member in current - members])
         conn.executemany("DELETE FROM project_person WHERE project_id = ? AND person_id = ?",
                          [(project_id, member) for member in current - members])
-        conn.executemany("INSERT INTO project_person(project_id, person_id) VALUES (?, ?)",
-                         [(project_id, member) for member in members - current])
+
+
+def set_project_owner(conn: sqlite3.Connection, project_id: int, value: str) -> None:
+    with transaction(conn):
+        members = {str(row[0]): row[0] for row in conn.execute(
+            "SELECT person_id FROM project_person WHERE project_id = ?", (project_id,))}
+        if value and value not in members:
+            raise InputError("Choose a person on this project's team.")
+        conn.execute("UPDATE project SET owner_person_id = ? WHERE id = ?", (members.get(value), project_id))
 
 
 def list_people(conn: sqlite3.Connection) -> list[sqlite3.Row]:
@@ -531,6 +591,24 @@ def rename_person(conn: sqlite3.Connection, person_id: int, name: object) -> Non
         if clash:
             raise InputError(f"Another person is called {text} already.")
         conn.execute("UPDATE person SET display_name = ? WHERE id = ?", (text, person_id))
+
+
+def set_github_login(conn: sqlite3.Connection, person_id: int, login: str) -> None:
+    value = normalize_github(login)
+    if login.strip() and not GITHUB_LOGIN.fullmatch(value):
+        raise InputError("Enter a valid GitHub username.")
+    with transaction(conn):
+        if value:
+            clash = conn.execute("""SELECT p.display_name FROM person_alias a JOIN person p ON p.id = a.person_id
+                WHERE a.kind = 'GITHUB' AND lower(ltrim(trim(a.value), '@')) = ? AND a.person_id <> ?""",
+                (value.lower(), person_id)).fetchone()
+            if clash:
+                raise InputError(f"GitHub username {value} already belongs to {clash['display_name']}.")
+        conn.execute("DELETE FROM person_alias WHERE person_id = ? AND kind = 'GITHUB' AND value COLLATE BINARY <> ?",
+                     (person_id, value))
+        if value:
+            conn.execute("INSERT INTO person_alias(person_id, kind, value) VALUES (?, 'GITHUB', ?) "
+                         "ON CONFLICT(kind, value) DO NOTHING", (person_id, value))
 
 
 # ---------------------------------------------------------------- hand tasks

@@ -31,7 +31,7 @@
     <tbody>
     {% for r in rows %}
       <tr>
-        <td><b class="unitname">{{ r.unit }}</b>{% if r.status %}<br><span class="d">{{ r.status }}</span>{% endif %}</td>
+        <td><b>{{ r.unit }}</b>{% if r.status %}<br><span class="d">{{ r.status }}</span>{% endif %}</td>
         <td>{{ r.lead }}</td>
         {% for c in r.cells %}
         <td class="c">

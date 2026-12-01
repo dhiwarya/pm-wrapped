@@ -360,7 +360,7 @@ class WorkTree:
         metadata = gh.json(f"/repos/{repo}")
         branch = gh.json(f"/repos/{repo}/branches/{quote(item['head'], safe='')}")
         pr = gh.json(f"/repos/{repo}/pulls/{item['number']}")
-        owners, _ = work.owner_logins(conn)
+        owners, _ = work.owner_logins(conn, item["project_id"])
         if (not metadata.get("default_branch") or item["head"] == metadata["default_branch"]
                 or branch.get("name") != item["head"] or branch.get("protected") is not False
                 or pr.get("number") != item["number"] or pr.get("state") != "open"

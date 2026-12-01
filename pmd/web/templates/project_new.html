@@ -4,7 +4,7 @@
 {% block main %}
 <div class="vhead"><h1>Add project</h1><p>Point PM Dash at its repositories, or keep it by hand.</p></div>
 <div class="bento">
-  <form class="tile t-lime s7 form" method="post" action="/projects">
+  <form class="tile t-lime s7" method="post" action="/projects" enctype="multipart/form-data">
     <div class="eyebrow">With sources · recommended</div>
     <h3 class="big-line">Start with your team.</h3>
     <input type="hidden" name="back" value="/projects/new">
@@ -19,7 +19,7 @@
     <p class="hint">The agent reads the repositories and proposes the scope, gates and dates, evidence, the WBS.csv mapping and patterns. You accept each one. Its model call has a money limit set in Settings.</p>
     <div class="row-end"><button class="pill" type="submit">Save team and read sources</button></div>
   </form>
-  <form class="tile t-surface s5 form" method="post" action="/projects">
+  <form class="tile t-surface s5" method="post" action="/projects">
     <div class="eyebrow">By hand</div>
     <input type="hidden" name="back" value="/projects/new">
     <div class="field"><label for="name">Name</label><input id="name" name="name" required maxlength="120" placeholder="e.g. Office move"></div>

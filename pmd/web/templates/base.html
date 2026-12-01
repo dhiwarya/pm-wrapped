@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>{% block title %}pm·dash{% endblock %}</title>
 <script src="/static/theme.js?v={{ asset_versions['theme.js'] }}"></script>
 <link rel="stylesheet" href="/static/pmd.css?v={{ asset_versions['pmd.css'] }}">
@@ -18,6 +18,7 @@
 </a>
 {%- endmacro %}
 {% set in_work = nav in ("work", "pulls", "issues", "reviews") %}
+{% set in_pm = nav in ("units", "people") %}
 <div class="app">
   <aside class="side" id="page-sidebar">
     <a class="brand" href="{{ with_query('/', p=scope_key) }}"><svg viewBox="0 0 32 32" aria-hidden="true"><rect x="3" y="3" width="26" height="26" rx="7" fill="var(--blue)"/><path d="M10 21V11h6a4 4 0 0 1 0 8h-6" stroke="#fff" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>PM Dash</a>
@@ -25,7 +26,7 @@
       {{ page_link("today", "/today", "☀︎", "Today") }}
       <div class="sec">My work</div>
       <a class="work-top" href="{{ with_query('/', p=scope_key) }}"{% if in_work %} aria-current="true"{% endif %}>My work</a>
-      <div class="nav-work">
+      <div>
         {{ page_link("work", "/", "▦", "Overview") }}
         {{ page_link("pulls", "/work/pulls", "⇄", "Pull requests", work_counts.pulls, "open pull request") }}
         {{ page_link("issues", "/work/issues", "◎", "Issues", work_counts.issues, "open issue") }}
@@ -44,40 +45,50 @@
       <div class="wrap">
         {% set path = {"today": "Today", "work": "My work / Overview", "pulls": "My work / Pull requests", "issues": "My work / Issues", "reviews": "My work / Reviews", "timeline": "Timeline", "graph": "Graph", "units": "PM work / Units", "people": "PM work / People", "changes": "Today / Changes", "runs": "Settings / Schedules / Run", "project": "Settings / Project / Onboarding", "new": "Add project"} %}
         <span class="crumb">{{ "Settings / " ~ settings_tab|capitalize if settings_tab else path.get(nav, "PM Dash") }}{% if nav == "runs" %} {{ selected.id }}{% endif %}</span>
-        <span class="spacer"></span>
         <div class="pwrap">
-          <button type="button" class="btn pbtn" id="project-picker" aria-expanded="false" aria-controls="project-menu"><i class="project-dot {{ COLOUR_TILE[scope.colour] if scope else 'all' }}" aria-hidden="true"></i><span>{{ scope.name if scope else "All projects" }}</span><span aria-hidden="true">⌄</span></button>
+          <button type="button" class="btn pbtn" id="project-picker" aria-expanded="false" aria-controls="project-menu"><i class="project-dot {{ COLOUR_TILE[scope.colour] if scope else 'all' }}" aria-hidden="true"></i><span class="project-name">{{ scope.name if scope else "All projects" }}</span><span class="pchev" aria-hidden="true">⌄</span></button>
           <nav class="pmenu" id="project-menu" aria-label="Project menu" hidden>
-            <a href="{{ scope_url }}" data-project-choice=""{% if not scope %} aria-current="true"{% endif %}><i class="project-dot all" aria-hidden="true"></i>All projects</a>
+            <a href="{{ scope_url }}" data-project-choice=""{% if not scope %} aria-current="true"{% endif %}><i class="project-dot all" aria-hidden="true"></i><span>All projects</span></a>
             {% for option in project_options %}
             {% set item = option.row %}
             <a href="{{ with_query(scope_url, p=item.key) }}" data-project-choice="{{ item.key }}"{% if item.key == scope_key %} aria-current="true"{% endif %}>
-              <i class="project-dot {{ COLOUR_TILE[item.colour] }}" aria-hidden="true"></i>{{ item.name }}<small>{{ option.note }}</small>
+              <i class="project-dot {{ COLOUR_TILE[item.colour] }}" aria-hidden="true"></i><span>{{ item.name }}</span><small>{{ option.note }}</small>
             </a>
             {% endfor %}
             <hr>
-            <a href="{{ with_query('/projects/new', p=scope_key) }}">Add project…</a>
             <a href="{{ with_query('/settings/project', p=scope_key) }}">Settings of this project…</a>
+            <button type="button" data-theme-toggle><span aria-hidden="true">◐</span> Switch light and dark</button>
+            <a href="{{ with_query('/projects/new', p=scope_key) }}">Add project…</a>
           </nav>
         </div>
         <a class="freshness" href="{{ with_query('/settings/schedules', p=scope_key) }}">{{ sticker(freshness) }}</a>
-        <a class="btn" href="{{ with_query('/projects/new', p=scope_key) }}">Add project</a>
-        <button class="btn icon" type="button" data-theme-toggle title="Switch light and dark" aria-label="Switch light and dark">◐</button>
+        <a class="btn settings-button" href="{{ with_query('/settings/project', p=scope_key) }}" aria-label="Settings">⚙︎</a>
       </div>
     </header>
-    <div class="stale" id="stale-banner" role="alert"{% if not head.stale %} hidden{% endif %}>
-      {% if head.stale %}<div class="wrap">✕ <b>Showing an old snapshot{% if head.stale.age %} from {{ head.stale.age }}{% endif %}.</b> {{ head.stale.reason }} <a href="{{ with_query('/settings/schedules', p=scope_key) }}">See the schedules</a></div>{% endif %}
-    </div>
     {% if msg %}<div class="flash ok" role="status"><div class="wrap">✓ {{ msg }}</div></div>{% endif %}
     {% if err %}<div class="flash err" role="alert"><div class="wrap">✕ {{ err }}</div></div>{% endif %}
     <div class="flash err" role="alert" id="net-error" hidden><div class="wrap"></div></div>
     <div id="save-status" class="save-status" role="status" aria-live="polite"></div>
     <main class="wrap">
+      <div id="stale-banner" class="stale{% if head.stale.failed %} crit{% endif %}" role="status"{% if not head.stale %} hidden{% endif %}>
+        {% if head.stale %}
+        <span class="stale-icon" aria-hidden="true">{{ "✕" if head.stale.failed else "▲" }}</span>
+        <span class="stale-summary"><b>{% if head.stale.failed %}Run failed{% if head.stale.age %} · snapshot from {{ head.stale.age }}{% endif %}.{% else %}Showing an old snapshot from {{ head.stale.age }}.{% endif %}</b>
+          <span class="stale-reason">{{ head.stale.reason }}</span></span>
+        <a href="{{ with_query('/settings/schedules', p=scope_key) }}">See the schedules</a>
+        {% endif %}
+      </div>
       {% if in_work %}
       <nav class="seg work-subnav" aria-label="My work">
         {% for key, url, label in (("work", "/", "Overview"), ("pulls", "/work/pulls", "Pull requests"), ("issues", "/work/issues", "Issues"), ("reviews", "/work/reviews", "Reviews")) %}
         {{ page_link(key, url, "", label, work_counts.get(key), {"pulls": "open pull request", "issues": "open issue", "reviews": "review"}.get(key, "")) }}
         {% endfor %}
+      </nav>
+      {% endif %}
+      {% if in_pm %}
+      <nav class="seg" aria-label="PM work">
+        {{ page_link("units", "/units", "", "Units") }}
+        {{ page_link("people", "/people", "", "People") }}
       </nav>
       {% endif %}
       <div class="view">
@@ -86,6 +97,11 @@
     </main>
     <footer class="foot"><div class="wrap">pm·dash {{ version }}</div></footer>
   </div>
+  <nav class="phone-tabs" id="phone-tabs" aria-label="Pages">
+    {% for active, url, icon, label in ((nav == "today" or nav == "changes", "/today", "☀︎", "Today"), (in_work, "/", "▦", "My work"), (nav == "timeline", "/timeline", "▤", "Timeline"), (nav == "graph", "/graph", "⤧", "Graph"), (in_pm, "/units", "◫", "PM work")) %}
+    <a href="{{ with_query(url, p=scope_key) }}"{% if active %} aria-current="true"{% endif %}><span class="ic" aria-hidden="true">{{ icon }}</span>{{ label }}</a>
+    {% endfor %}
+  </nav>
 </div>
 </body>
 </html>

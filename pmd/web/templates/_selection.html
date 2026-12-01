@@ -1,5 +1,5 @@
-{% macro toolbar(set, action, back, verb, mode, sticky=false) -%}
-<form id="batch-{{ set }}" class="batch-bar{% if sticky %} batch-sticky{% endif %}" method="post" action="{{ action }}" data-inline data-batch="{{ set }}" data-mode="{{ mode }}">
+{% macro toolbar(set, action, back, verb, mode, sticky=false, grouped=false) -%}
+<form id="batch-{{ set }}" class="batch-actions{% if not grouped %} batch-bar{% endif %}{% if sticky %} batch-sticky{% endif %}" method="post" action="{{ action }}" data-inline data-batch="{{ set }}" data-mode="{{ mode }}" hidden>
   <input type="hidden" name="back" value="{{ back }}">
   <label class="pick"><input type="checkbox" data-all="{{ set }}"> Select all<span class="sr"> {{ set }}</span></label>
   <span class="batch-count" data-selected-count aria-live="polite">0 selected</span>
@@ -12,7 +12,7 @@
 {% macro names(unmatched, people, back) -%}
 {% if unmatched %}
   {{ toolbar("names", "/settings/names/attach-selected", back, "Attach selected", "names") }}
-  <ul class="clist name-rows">{% for row in unmatched %}{% set key = row.kind ~ '-' ~ (row.value|urlencode) %}
+  <ul class="clist">{% for row in unmatched %}{% set key = row.kind ~ '-' ~ (row.value|urlencode) %}
     <li id="name-{{ key }}">
       <form class="name-row" method="post" action="/settings/names" data-inline>
         <input type="hidden" name="back" value="{{ back }}"><input type="hidden" name="value" value="{{ row.value }}"><input type="hidden" name="kind" value="{{ row.kind }}">

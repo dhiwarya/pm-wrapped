@@ -1,42 +1,40 @@
+{% from "_ui.html" import sticker %}
 <div class="bento">
+  <h2 class="subh s12">Agent mode per source</h2>
+  {% for source in agent_sources %}
   <section class="tile s12">
-    <h2>Agent mode per source</h2>
-    {% if agent_sources %}
-    <div class="scroll">
-      <table class="tbl">
-        <thead><tr><th>Repository</th><th>Mode</th><th>Check command</th><th>Extra protected paths</th><th>Branch prefix</th><th>Changed lines</th><th>Changed files</th><th>Check network</th><th></th></tr></thead>
-        <tbody>
-        {% for source in agent_sources %}
-        {% set form_id = 'agent-source-' ~ source.id %}
-        <tr>
-          <th scope="row">{{ source.github_repo }}<br><small>{{ source.project }}</small></th>
-          <td><select name="mode" form="{{ form_id }}" aria-label="Mode for {{ source.github_repo }}">{% for mode in ('OFF', 'ASK', 'AUTO') %}<option{% if source.mode == mode %} selected{% endif %}>{{ mode }}</option>{% endfor %}</select></td>
-          <td><input name="check_command" form="{{ form_id }}" value="{{ source.check_command }}" aria-label="Check command for {{ source.github_repo }}"></td>
-          <td><textarea name="protected_paths" form="{{ form_id }}" rows="2" aria-label="Extra protected paths for {{ source.github_repo }}">{{ source.protected_paths }}</textarea></td>
-          <td><input name="branch_prefix" form="{{ form_id }}" value="{{ source.branch_prefix }}" required aria-label="Branch prefix for {{ source.github_repo }}"></td>
-          <td><input type="number" name="max_lines" form="{{ form_id }}" min="1" max="100000" value="{{ source.max_lines }}" required aria-label="Changed lines for {{ source.github_repo }}"></td>
-          <td><input type="number" name="max_files" form="{{ form_id }}" min="1" max="10000" value="{{ source.max_files }}" required aria-label="Changed files for {{ source.github_repo }}"></td>
-          <td><input type="checkbox" form="{{ form_id }}" name="check_network" value="1"{% if source.check_network %} checked{% endif %} aria-label="Allow check network for {{ source.github_repo }}"></td>
-          <td><form id="{{ form_id }}" method="post" action="/settings/agent/sources/{{ source.id }}" data-agent-source><button type="submit" class="btn">Save</button></form></td>
-        </tr>
-        {% endfor %}
-        </tbody>
-      </table>
-    </div>
-    {% else %}<p>No GitHub sources.</p>{% endif %}
+    <h2>{{ source.github_repo }}</h2>
+    <p class="hint">{{ source.project }}</p>
+    <form method="post" action="/settings/agent/sources/{{ source.id }}" data-agent-source>
+      <div class="grouped">
+        <label class="grouped-row"><span>Mode</span><select name="mode">{% for mode in ('OFF', 'ASK', 'AUTO') %}<option{% if source.mode == mode %} selected{% endif %}>{{ mode }}</option>{% endfor %}</select></label>
+        <label class="grouped-row"><span>Check command</span><input name="check_command" value="{{ source.check_command }}"></label>
+        <label class="grouped-row"><span>Extra protected paths</span><textarea name="protected_paths" rows="2">{{ source.protected_paths }}</textarea></label>
+        <label class="grouped-row"><span>Branch prefix</span><input name="branch_prefix" value="{{ source.branch_prefix }}" required></label>
+        <label class="grouped-row"><span>Changed lines</span><input type="number" name="max_lines" min="1" max="100000" value="{{ source.max_lines }}" required></label>
+        <label class="grouped-row"><span>Changed files</span><input type="number" name="max_files" min="1" max="10000" value="{{ source.max_files }}" required></label>
+        <label class="grouped-row"><span>Check network</span><input type="checkbox" name="check_network" value="1"{% if source.check_network %} checked{% endif %}></label>
+      </div>
+      <div class="row-end"><button type="submit" class="btn primary">Save</button></div>
+    </form>
   </section>
+  {% else %}<p class="tile s12">No GitHub sources.</p>{% endfor %}
   <section class="tile s6">
     <h2>Limits</h2>
-    <form method="post" action="/settings/agent/limits" class="stack">
-      <label>Daily budget (USD)<input type="number" name="agent_daily_budget_usd" min="0.01" step="0.01" value="{{ agent_limits.agent_daily_budget_usd }}" required></label>
-      <label>Per-action budget (USD)<input type="number" name="agent_action_budget_usd" min="0.01" step="0.01" value="{{ agent_limits.agent_action_budget_usd }}" required></label>
-      <label>Actions per tick<input type="number" name="agent_actions_per_tick" min="1" max="100" value="{{ agent_limits.agent_actions_per_tick }}" required></label>
-      <label>Daily attempts per item and action kind<input type="number" name="agent_attempts_per_day" min="1" max="2" value="{{ agent_limits.agent_attempts_per_day }}" required></label>
-      <button type="submit" class="btn">Save limits</button>
+    <form method="post" action="/settings/agent/limits">
+      <div class="grid2">
+        <div class="field"><label for="daily-budget">Daily budget (USD)</label><input id="daily-budget" type="number" name="agent_daily_budget_usd" min="0.01" step="0.01" value="{{ agent_limits.agent_daily_budget_usd }}" required></div>
+        <div class="field"><label for="action-budget">Per-action budget (USD)</label><input id="action-budget" type="number" name="agent_action_budget_usd" min="0.01" step="0.01" value="{{ agent_limits.agent_action_budget_usd }}" required></div>
+        <div class="field"><label for="actions-per-tick">Actions per tick</label><input id="actions-per-tick" type="number" name="agent_actions_per_tick" min="1" max="100" value="{{ agent_limits.agent_actions_per_tick }}" required></div>
+        <div class="field"><label for="attempts-per-day">Daily attempts per item and action kind</label><input id="attempts-per-day" type="number" name="agent_attempts_per_day" min="1" max="2" value="{{ agent_limits.agent_attempts_per_day }}" required></div>
+      </div>
+      <div class="row-end"><button type="submit" class="btn primary">Save limits</button></div>
     </form>
   </section>
   <section class="tile s6">
     <h2>Write token</h2>
-    <p>{{ write_token_status }}</p>
+    {% set missing = write_token_status == "Missing" %}
+    <p>{{ sticker(dict(cls="warn" if missing else "good", icon="!" if missing else "✓", word=write_token_status)) }}</p>
+    {% if missing %}<p class="hint">Add <code>secrets/github-write-token</code> in the data directory with file mode <code>600</code>.</p>{% endif %}
   </section>
 </div>

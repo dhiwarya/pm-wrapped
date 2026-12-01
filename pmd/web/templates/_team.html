@@ -1,6 +1,21 @@
 {% macro field(members=[]) -%}
-<div class="field"><label for="project-team">Project team, one name per line</label>
-  <textarea name="team" id="project-team" rows="3" required placeholder="Alex Chen&#10;Sam Rivera">{{ members|join('\n') }}</textarea>
-  <p class="hint">Enter everyone working on this project. You can attach GitHub usernames to these people later.</p>
+<div class="team-field field"><span class="lbl">Project team</span>
+  {% if members %}
+  <div class="scroll"><table class="tbl"><thead><tr><th scope="col">Name</th><th scope="col">GitHub username</th><th scope="col">Role</th></tr></thead><tbody>
+  {% for member in members %}
+    <tr><td>{{ member.display_name }}</td><td>{{ member.github_login or "—" }}</td><td>{{ member.role or "—" }}</td></tr>
+  {% endfor %}
+  </tbody></table></div>
+  {% endif %}
+  <label for="project-team">Paste team members</label>
+  <textarea name="team" id="project-team" rows="3" placeholder="Paste a Markdown table, CSV or one name per line">{{ members|map(attribute='display_name')|join('\n') }}</textarea>
+  <label for="project-team-file">Or upload the team file</label>
+  <input name="team_file" id="project-team-file" type="file" accept=".md,.csv">
+  <ul class="flash err" role="alert" data-team-errors hidden></ul>
+  <div class="row">
+    {% for template in ("people.md", "people.csv", "wbs.csv") %}
+    <a class="btn sm" href="/templates/{{ template }}" download><span aria-hidden="true">↓</span> Download {{ template }} template</a>
+    {% endfor %}
+  </div>
 </div>
 {%- endmacro %}

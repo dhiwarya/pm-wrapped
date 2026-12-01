@@ -139,7 +139,13 @@ def run_duration(run) -> str:
     start = datetime.fromisoformat(run["started_at"])
     end = datetime.fromisoformat(run["ended_at"])
     secs = int((end - start).total_seconds())
-    return f"{secs // 60} min {secs % 60:02d} s" if secs >= 60 else f"{secs} s"
+    if secs < 60:
+        return f"{secs} s"
+    if secs < 3600:
+        return f"{secs // 60} min {secs % 60} s"
+    if secs < 86400:
+        return f"{secs // 3600} h {secs // 60 % 60} min"
+    return f"{secs // 86400} d {secs // 3600 % 24} h"
 
 
 # ---------------------------------------------------------------- sources (P-3)
@@ -212,14 +218,16 @@ def header(conn: sqlite3.Connection, now: datetime) -> dict:
         local_now = now.astimezone(tz) if tz else now.astimezone()
         snap_time = local_stamp(snap["created_at"], tz) if snap else None
         if last and last["result"] == "FAILED" and (not snap or last["id"] > snap["run_id"]):
-            stale = {"age": when_text(snap["created_at"], tz, now) if snap else "", "reason": f"The last run failed: {last['error'] or 'see Runs'}"}
+            stale = {"age": short_date(snap_time.isoformat()) if snap_time else "",
+                     "reason": last["error"] or "", "failed": True}
         elif snap_time is not None and local_now >= grace and snap_time < expected:
-            stale = {"age": when_text(snap["created_at"], tz, now), "reason": "No run has published a snapshot since the scheduled run time."}
+            stale = {"age": short_date(snap_time.isoformat()), "failed": bool(last and last["result"] == "FAILED"),
+                     "reason": "No run has published a snapshot since the scheduled run time."}
     return {"run": last, "result": result, "snapshot": snap, "snap_when": when_text(snap["created_at"], tz, now) if snap else "",
             "stale": stale, "running": views.running(conn), "linked": bool(linked)}
 
 
-def freshness(feeds, tz) -> dict:
+def freshness(feeds, tz, snapshot=None) -> dict:
     failed = sum(feed["settings"]["enabled"] == "1" and feed["last_run"] is not None
                  and feed["last_run"]["result"] == "FAILED" for feed in feeds.values())
     if failed:
@@ -228,6 +236,9 @@ def freshness(feeds, tz) -> dict:
     if stamps:
         latest = local_stamp(max(stamps, key=datetime.fromisoformat), tz)
         return {"cls": "good", "icon": "●", "word": f"Up to date · {latest:%H:%M}"}
+    if snapshot and not any(feed["last_run"] for feed in feeds.values()):
+        read = local_stamp(snapshot["created_at"], tz)
+        return {"cls": "unk", "icon": "●", "word": f"Read {short_date(read.isoformat())}"}
     return RUN_RESULT["NONE"]
 
 
@@ -774,7 +785,9 @@ def build_project(conn: sqlite3.Connection, project: sqlite3.Row, now: datetime)
         "global_holidays": hand.list_holidays(conn), "people": hand.list_people(conn), "link_kinds": LINK_WORD,
         "sources": [{"row": s, "read": reads.get(s["id"]), "read_when": when_text(reads[s["id"]]["commit_date"], tz, now) if s["id"] in reads and reads[s["id"]]["commit_date"] else ""} for s in sources],
         "setting": hand.project_setting(conn, project["id"]),
-        "team": hand.project_team(conn, project["id"]), "onboardings": views.onboardings(conn, project["id"])[:5],
+        "team": hand.project_team_details(conn, project["id"]), "onboardings": views.onboardings(conn, project["id"])[:5],
+        "default_owner": hand.person_with_github(conn, work.owner_person_id(conn)),
+        "work_owner": hand.person_with_github(conn, work.owner_person_id(conn, project["id"])),
         "open_proposals": views.open_proposal_count(conn, project["id"]),
     }
 
@@ -943,13 +956,11 @@ def build_review(conn: sqlite3.Connection, project: sqlite3.Row, onboarding: sql
         p["origin"] = proposal_origin(p, repos)
         p["gate_ready"] = p["kind"] != "EVIDENCE" or p["payload"].get("gate_key") in gate_keys
         groups[p["kind"]].append(p)
-    started = local_stamp(onboarding["started_at"], tz)
-    ended = local_stamp(onboarding["ended_at"], tz) if onboarding["ended_at"] else None
     return {
         "project": project, "onboarding": onboarding, "groups": groups, "kind_word": KIND_WORD,
         "open": sum(1 for p in proposals if p["open"]), "total": len(proposals),
         "sources": views.onboarding_sources(conn, onboarding["id"]), "problems": views.onboarding_problems(conn, onboarding["id"]),
-        "took": f"{int((ended - started).total_seconds())} s" if ended else "", "started": when_text(onboarding["started_at"], tz, now),
+        "took": run_duration(onboarding), "started": when_text(onboarding["started_at"], tz, now),
         "tile": COLOUR_TILE[project["colour"]],
     }
 

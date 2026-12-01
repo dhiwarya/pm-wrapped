@@ -8,6 +8,9 @@
   <h1>Your work.<br><em>{% if needs_count %}{{ needs_count }} {{ "thing needs" if needs_count == 1 else "things need" }} you.{% else %}Nothing needs you.{% endif %}</em></h1>
   <p>Pull requests {{ reads.pulls }} · Issues {{ reads.issues }}{% if modes %} · {{ modes|join(" · ") }}{% endif %}</p>
   {{ work_reason(reason, scope, manual_scope) }}
+  {% if not reason and not pull_rows and not issue_rows and not owed_rows %}
+  <p class="scope"><a href="{{ with_query('/settings/project', p=scope_key) }}">Project settings → Overview</a></p>
+  {% endif %}
   <div class="tagrow">
     {{ check_now("/work/check", scope_key) }}
     <form method="post" action="{{ with_query('/work/agent/pause', p=scope_key) }}">
@@ -63,7 +66,7 @@
         <a class="t" href="{{ item.href }}">{{ item.title }}</a><span class="r">{{ work_badges(item) }}</span>
         <div class="d">{{ path_to_close(item) }}{% if item.closing_ref %}<span>Closing PR {{ item.closing_ref }}</span>{% endif %}</div>
       </li>
-      {% else %}<li class="work-empty">No open issues assigned to you.</li>{% endfor %}
+      {% else %}<li class="work-empty">No open issues in My work.</li>{% endfor %}
     </ul>
   </section>
   <section class="tile t-surface s5">

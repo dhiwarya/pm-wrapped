@@ -53,6 +53,16 @@
   }
   applyScope();
 
+  function revealCurrentTab() {
+    for (const tab of $$('.seg a[aria-current="page"]')) {
+      const bar = tab.parentElement;
+      const right = tab.getBoundingClientRect().right;
+      const edge = bar.getBoundingClientRect().left + bar.clientWidth;
+      if (right > edge) bar.scrollLeft += right - edge + 2;
+    }
+  }
+  revealCurrentTab();
+
   function toggleProjectMenu(open, focusButton = false) {
     const picker = document.getElementById("project-picker");
     const menu = document.getElementById("project-menu");
@@ -106,8 +116,12 @@
     }
     for (const form of $$("[data-batch]")) {
       const count = picks(form.dataset.batch).filter(box => box.checked).length;
+      form.hidden = count === 0;
       form.querySelector("[data-selected-count]").textContent = count + " selected";
       for (const button of $$("button", form)) button.disabled = saving || !count;
+    }
+    for (const group of $$("[data-batch-group]")) {
+      group.hidden = !group.querySelector("[data-batch]:not([hidden])");
     }
   }
 
@@ -117,6 +131,13 @@
       picks(field.dataset.all, document.getElementById(field.dataset.group)).forEach(box => { box.checked = field.checked; });
     }
     if (field.matches("[data-pick],[data-all]")) updateSelections();
+    if (field.matches('[name="owner_person_id"]') && field.form?.hasAttribute("data-my-work-settings")) {
+      const {person, login} = field.selectedOptions[0].dataset;
+      const username = field.form.elements.github_login;
+      field.form.elements.person_id.value = person;
+      username.value = login;
+      username.disabled = !person;
+    }
   });
 
   document.addEventListener("input", event => {
@@ -201,11 +222,14 @@
         if (story && from === story) to.hidden = from.hidden;
       }
     });
-    for (const id of ["page-sidebar", "page-toolbar", "stale-banner"]) {
+    const regions = ["page-sidebar", "page-toolbar", "phone-tabs"];
+    if (story) regions.push("stale-banner");
+    for (const id of regions) {
       window.morphdom(document.getElementById(id), fresh.getElementById(id));
     }
     document.body.dataset.projectScope = fresh.body.dataset.projectScope;
     applyScope();
+    revealCurrentTab();
     for (const [id, prop, value] of drafts) {
       const field = document.getElementById(id);
       if (field) field[prop] = value;
@@ -227,6 +251,10 @@
     const confirmation = event.submitter?.dataset.confirm || form.dataset.confirm;
     if (confirmation && !window.confirm(confirmation)) return;
     const data = new FormData(form, event.submitter || undefined);
+    if (form.hasAttribute("data-my-work-settings")) {
+      const initialLogin = form.elements.owner_person_id.selectedOptions[0]?.dataset.login;
+      if (data.get("github_login") === initialLogin) data.delete("github_login");
+    }
     if (form.hasAttribute("data-agent-source") && ["ASK", "AUTO"].includes(data.get("mode"))) {
       const mode = data.get("mode");
       if (!window.confirm(`Save ${mode}? The agent may then push commits to your PR branches, post marked replies, and open draft PRs. It never merges.`)) return;
@@ -239,6 +267,8 @@
     } catch (error) { notice(error.message, true); return; }
 
     const originalFocus = document.activeElement;
+    const teamErrors = form.querySelector("[data-team-errors]");
+    if (teamErrors) teamErrors.hidden = true;
     const buttons = inline ? $$("form[data-inline] button[type=submit]:enabled") : $$("button:enabled", form);
     if (inline) saving = true;
     form.setAttribute("aria-busy", "true");
@@ -249,6 +279,18 @@
       const response = await fetch(form.getAttribute("action") || location.href, {
         method: "POST", body: data, headers: {"X-PMD-Request": "1"}, credentials: "same-origin"
       });
+      if (response.status === 422 && teamErrors) {
+        const { team_errors: errors } = await response.json();
+        if (Array.isArray(errors)) {
+          teamErrors.replaceChildren(...errors.map(message => {
+            const item = document.createElement("li");
+            item.textContent = message;
+            return item;
+          }));
+          teamErrors.hidden = false;
+          return;
+        }
+      }
       if (!response.ok || !response.redirected) throw new Error("Save request failed (" + response.status + "). Check the current state before retrying.");
       if (!inline) { window.location.assign(response.url); return; }
       const params = new URL(response.url).searchParams;

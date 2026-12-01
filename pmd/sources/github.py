@@ -253,9 +253,9 @@ def fetch_issues(gh: ReadOnlyGitHub, repo: str, dest: Path, *, since: datetime |
     url = f"/repos/{repo}/issues"
     updated = gh.paged(url, {"state": "all", "since": horizon_iso, "sort": "updated"}, max_pages=None)
     open_issues = gh.paged(url, {"state": "open"}, max_pages=None) if since is None else []
-    assigned = [i for owner in sorted(owners) for i in gh.paged(
-        url, {"state": "open", "assignee": owner}, max_pages=None)] if since is not None else []
-    issues = {i["number"]: i for i in [*open_issues, *updated, *assigned] if "pull_request" not in i}
+    mine = [i for owner in sorted(owners) for field in ("creator", "assignee") for i in gh.paged(
+        url, {"state": "open", field: owner}, max_pages=None)] if since is not None else []
+    issues = {i["number"]: i for i in [*open_issues, *updated, *mine] if "pull_request" not in i}
     known_work = known_work or {}
     for number in sorted(known_work.keys() - issues.keys()):
         issues[number] = gh.json(f"{url}/{number}")

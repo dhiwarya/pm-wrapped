@@ -17,7 +17,7 @@
 {% endmacro %}
 {% block main %}
 <div class="vhead"><h1>People</h1>{% if scope %}<p>{{ scope.name }}</p>{% endif %}
-  {% if cards %}<div class="seg layout-switch" role="group" aria-label="People layout">
+  {% if cards %}<div class="seg" role="group" aria-label="People layout">
     <button type="button" class="btn" data-people-layout="grid" aria-pressed="true">Grid</button>
     <button type="button" class="btn" data-people-layout="rows" aria-pressed="false">Rows</button>
   </div>{% endif %}</div>

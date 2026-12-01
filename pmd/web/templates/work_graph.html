@@ -23,7 +23,7 @@
   <a class="btn" href="{{ with_query('/graph', p=scope_key, scope='mine' if mine else 'all', open='1' if open_only else '0', gates='1' if show_gates else '0', view='' if table else 'table') }}">{{ "Graph view" if table else "Table view" }}</a>
 </div>
 <div class="tile t-night">
-  <div class="chartlg graph-legend">
+  <div class="chartlg">
     <span><b class="graph-legend-owner"></b>Your item, project colour</span>
     <span><b class="graph-legend-other"></b>Someone else's</span>
     <span><b class="graph-legend-outside"></b>Outside the tracked repositories</span>
