@@ -4,6 +4,7 @@ import json
 from datetime import timedelta
 
 import httpx
+import pytest
 
 from pmd.cli import main
 from pmd.data import hand, run as records, views
@@ -12,7 +13,7 @@ from pmd.run import controller
 from pmd.run.lock import exclusive
 from pmd.sources.github import ReadOnlyGitHub
 
-from .conftest import post
+from .conftest import NOW, post
 from .fixtures import STATE, WBS, aidlc_files, saved_pulls, write
 from .test_phase3 import model_answer
 from .test_run import SAT, WED, rows
@@ -34,6 +35,116 @@ def test_due_intervals_and_times():
     assert schedule.due(morning, morning - timedelta(days=1), health)
     assert not schedule.due(morning, morning, health)
     assert not schedule.due(SAT.replace(hour=9), None, health)
+
+
+def enable_feeds(conn, *enabled):
+    for name in schedule.FEEDS:
+        hand.set_setting(conn, f"feed.{name}.enabled", "1" if name in enabled else "0")
+
+
+def finished_run(conn, name, result, start, *, end=None, cost=0, scope=""):
+    run_id = records.start_run(conn, "HAND", scope, False, start, feed=name)
+    conn.execute("UPDATE run SET result = ?, ended_at = ?, model_cost = ? WHERE id = ?",
+                 (result, records.stamp(end or start), cost, run_id))
+    return run_id
+
+
+def test_partial_runs_follow_interval_and_daily_schedules(config, conn):
+    hand.create_project(conn, "MANUAL", "Invented")
+    enable_feeds(conn, "docs", "health")
+    opening = WED.replace(hour=8)
+    finished_run(conn, "DOCS", "OK", opening - timedelta(days=1))
+    partial = finished_run(conn, "DOCS", "PARTIAL", opening)
+    finished_run(conn, "HEALTH", "PARTIAL", opening.replace(hour=7))
+    assert views.feed_status(conn)["docs"]["last_success"]["id"] == partial
+    assert list(controller.tick(config, trigger="schedule", now=opening + timedelta(minutes=59))) == []
+    assert [name for name, _ in controller.tick(config, trigger="schedule", now=opening + timedelta(hours=1))] == ["docs"]
+    tomorrow = opening.replace(hour=7) + timedelta(days=1)
+    assert [name for name, _ in controller.tick(config, trigger="schedule", now=tomorrow)] == ["health"]
+
+
+@pytest.mark.parametrize(("name", "delay"), [("pulls", 15), ("docs", 30), ("health", 30)])
+def test_failed_retries_wait_and_stop_after_three_attempts(config, conn, monkeypatch, name, delay):
+    hand.create_project(conn, "MANUAL", "Invented")
+    enable_feeds(conn, name)
+    opening = WED.replace(hour=8)
+    first_end = opening + timedelta(minutes=4)
+    finished_run(conn, name.upper(), "FAILED", opening, end=first_end)
+
+    def fail(conn, config, name, trigger, project_key, source_key, now, *args, **kwargs):
+        run_id = finished_run(conn, name, "FAILED", now)
+        return controller.Outcome(run_id, "FAILED")
+
+    monkeypatch.setattr(controller, "_run", fail)
+    second = first_end + timedelta(minutes=delay)
+    third = second + timedelta(minutes=delay)
+    for moment in (second, third):
+        assert list(controller.tick(config, trigger="schedule", now=moment - timedelta(seconds=1))) == []
+        assert dict(controller.tick(config, trigger="schedule", now=moment))[name].result == "FAILED"
+    assert list(controller.tick(config, trigger="schedule", now=third + timedelta(hours=1))) == []
+    assert dict(controller.tick(config, trigger="schedule", now=opening + timedelta(days=1)))[name].result == "FAILED"
+
+
+def test_prose_daily_budget_uses_local_day_and_all_prose_runs(config, conn, client):
+    hand.create_project(conn, "MANUAL", "Invented")
+    enable_feeds(conn, "prose")
+    hand.set_setting(conn, "time_zone", "Asia/Jakarta")
+    opening = WED - timedelta(hours=1)  # 08:00 local
+    client.app.state.now = lambda: opening
+    finished_run(conn, "PROSE", "PARTIAL", opening - timedelta(hours=7), cost=2.50)
+    finished_run(conn, "PROSE", "FAILED", opening - timedelta(hours=6), cost=2.50, scope="MANUAL")
+    assert list(controller.tick(config, trigger="schedule", now=opening)) == []
+    page = client.get("/settings/schedules").text
+    assert 'name="prose_daily_budget_usd"' in page and 'value="5.00"' in page
+    assert "daily limit reached" in page
+    assert "Run started" in post(client, "/feeds/prose/run").text
+    assert controller.feed(config, "prose", trigger="hand", now=opening).result == "OK"
+    tomorrow = opening + timedelta(days=1)
+    client.app.state.now = lambda: tomorrow
+    assert "daily limit reached" not in client.get("/settings/schedules").text
+    assert dict(controller.tick(config, trigger="schedule", now=tomorrow))["prose"].result == "OK"
+
+
+def test_prose_daily_budget_can_be_edited_and_validated(client, conn):
+    form = {f"feed.{name}.{key}": value for name, defaults in schedule.DEFAULTS.items() for key, value in defaults.items()}
+    form["work_hours"] = schedule.WORK_HOURS
+    for invalid in ("0", "5.001", "NaN", "100.01"):
+        assert "Enter a daily prose budget" in post(client, "/settings/schedules", dict(form, prose_daily_budget_usd=invalid)).text
+        assert hand.get_setting(conn, "prose_daily_budget_usd") is None
+    assert "Schedules saved." in post(client, "/settings/schedules", dict(form, prose_daily_budget_usd="6.50")).text
+    assert hand.get_setting(conn, "prose_daily_budget_usd") == "6.50"
+
+
+@pytest.mark.parametrize("entry_point", ["tick", "feed"])
+def test_start_recovers_all_interrupted_runs_except_held_locks(config, conn, entry_point):
+    moment = SAT.replace(hour=9)
+    stale = [records.start_run(conn, "HAND", "", name == "BASELINE", WED, feed=name) for name in ("PROSE", "BASELINE")]
+    live = records.start_run(conn, "HAND", "", False, WED, feed="ISSUES")
+    with exclusive(config.data_dir / "locks" / "issues.lock", "live reader"):
+        if entry_point == "tick":
+            assert list(controller.tick(config, trigger="schedule", now=moment))[0][1].result == "SKIPPED"
+        else:
+            assert controller.feed(config, "docs", trigger="hand", now=moment).result == "SKIPPED"
+        assert views.run_record(conn, live)["result"] == "RUNNING"
+    for run_id in stale:
+        row = views.run_record(conn, run_id)
+        assert row["result"] == "FAILED"
+        assert row["error"] == "The previous process ended before publication"
+        assert row["ended_at"] == records.stamp(moment)
+
+
+def test_partial_feed_has_warning_and_problems_without_counting_as_failed(client, conn):
+    finished_run(conn, "DOCS", "OK", NOW - timedelta(minutes=10))
+    partial = finished_run(conn, "DOCS", "PARTIAL", NOW)
+    problem = "A source could not be read"
+    records.add_problem(conn, run_id=partial, stage="ST-1", reason=problem)
+    assert "Up to date · 09:00" in client.get("/").text
+    finished_run(conn, "PULLS", "FAILED", NOW - timedelta(minutes=5))
+    page = client.get("/settings/schedules").text
+    assert "1 feed failed" in page
+    feed_row = page.split(f'href="/runs/{partial}"', 1)[1].split("</tr>", 1)[0]
+    assert 'class="sticker warn ' in feed_row and "▲</i>partial" in feed_row
+    assert problem in feed_row
 
 
 def stable(conn, table, snap):
@@ -228,7 +339,7 @@ def test_tick_skips_busy_feed_and_records_feed_status(config, conn):
     assert views.feed_status(conn)["pulls"]["running"]
     assert [(r["id"], r["feed"]) for r in views.feed_history(conn, 1)] == [(running, "PULLS")]
     outputs = list(controller.tick(config, trigger="schedule", now=WED.replace(hour=8)))
-    assert [name for name, _ in outputs] == ["pulls", "docs", "prose", "health", "digest"]
+    assert [name for name, _ in outputs] == ["docs", "prose", "health", "digest"]
 
 
 def test_retention_prunes_old_intraday_snapshots(config, conn):

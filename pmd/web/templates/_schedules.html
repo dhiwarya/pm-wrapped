@@ -45,11 +45,23 @@
             {% else %}
             <input form="feed-schedules" name="feed.{{ name }}.at" aria-label="{{ label }} time" type="time" required value="{{ feed.settings.at }}">
             {% endif %}
+            {% if name == "prose" %}
+            <div class="field">
+              <label for="prose-daily-budget">Daily budget (USD)</label>
+              <input id="prose-daily-budget" form="feed-schedules" name="prose_daily_budget_usd" type="number" min="0.01" max="100" step="0.01" required value="{{ prose_daily_budget_usd }}">
+              {% if prose_limit_reached %}{{ sticker(dict(cls="warn", icon="▲", word="daily limit reached")) }}{% endif %}
+            </div>
+            {% endif %}
           </td>
           <td><input form="feed-schedules" type="checkbox" name="feed.{{ name }}.enabled" aria-label="Enable {{ label }}" value="1"{% if feed.settings.enabled == "1" %} checked{% endif %}></td>
           <td>
             {% if feed.last_run %}<a class="src" href="/runs/{{ feed.last_run.id }}">{{ feed_times[name] }}</a>{% endif %}
+            {% if feed.last_run and feed.last_run.result == "PARTIAL" %}
+            {{ sticker(dict(RUN_RESULT.PARTIAL, word="partial")) }}
+            <ul class="clist">{% for problem in feed_problems[feed.last_run.id] %}<li>{{ problem.reason }}</li>{% endfor %}</ul>
+            {% else %}
             {{ sticker(RUN_RESULT[feed.last_run.result if feed.last_run else "NONE"]) }}
+            {% endif %}
           </td>
           <td><form method="post" action="/feeds/{{ name }}/run"><button class="btn" type="submit"{% if head.running %} disabled{% endif %}>Read now</button></form></td>
         </tr>

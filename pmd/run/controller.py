@@ -7,12 +7,13 @@ import sqlite3
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ..adapters import Result, aidlc, github as gh_adapter, links as link_adapter, object_list, wbs
 from ..config import Config
 from ..data import db, retention, run as R, work as W
+from ..data.views import local_day_bounds, prose_limit_reached
 from ..model import provider
 from ..rules import compare, schedule
 from ..rules.workdays import working_days_between
@@ -63,12 +64,7 @@ def tz_of(conn: sqlite3.Connection):
             return ZoneInfo(name)
         except (ZoneInfoNotFoundError, ValueError):
             pass
-    return datetime.now().astimezone().tzinfo
-
-
-def local_day_bounds(day: date, tz) -> tuple[str, str]:
-    start = datetime.combine(day, time(0), tzinfo=tz)
-    return R.stamp(start), R.stamp(start + timedelta(days=1))
+    return None  # host local time
 
 
 def default_github(token: str | None, log: Callable) -> ReadOnlyGitHub:
@@ -86,14 +82,45 @@ def feed(config: Config, name: str, *, trigger: str, project_key: str | None = N
          now: datetime | None = None, github_factory: GitHubFactory = default_github, model_call=None) -> Outcome:
     if name not in schedule.FEEDS:
         return Outcome(None, "REFUSED", f"unknown feed {name}")
+    with closing(db.open_store(config.db_path)) as conn:
+        _recover_interrupted_runs(conn, config, now)
     return _execute(config, name.upper(), trigger, project_key, None, now, github_factory, model_call)
 
 
-def _due(conn, name, local_now):
+def _due(conn, name, now, tz):
+    local_now = now.astimezone(tz)
+    bounds = local_day_bounds(local_now.date(), tz)
     options = schedule.settings(name.lower(), lambda key, default: R.setting(conn, key, default))
-    last = conn.execute("SELECT started_at FROM run WHERE feed = ? AND scope = '' AND result = 'OK' "
-                        "ORDER BY started_at DESC, id DESC LIMIT 1", (name,)).fetchone()
-    return schedule.due(local_now, datetime.fromisoformat(last[0]) if last else None, options)
+    completed = conn.execute("SELECT started_at, id FROM run WHERE feed = ? AND scope = '' "
+                             "AND result IN ('OK', 'PARTIAL') ORDER BY started_at DESC, id DESC LIMIT 1",
+                             (name,)).fetchone()
+    failed = conn.execute("SELECT started_at, id, ended_at FROM run WHERE feed = ? AND result = 'FAILED' "
+                          "ORDER BY started_at DESC, id DESC LIMIT 1", (name,)).fetchone()
+    failed_today = conn.execute("SELECT count(*) FROM run WHERE feed = ? AND result = 'FAILED' "
+                                "AND started_at >= ? AND started_at < ?", (name, *bounds)).fetchone()[0]
+    last_failed = None
+    if failed and (not completed or (failed["started_at"], failed["id"]) > (completed["started_at"], completed["id"])):
+        last_failed = datetime.fromisoformat(failed["ended_at"] or failed["started_at"])
+    at_limit = name == "PROSE" and prose_limit_reached(
+        conn, *bounds, R.setting(conn, "prose_daily_budget_usd", schedule.PROSE_DAILY_BUDGET),
+    )
+    return schedule.due(local_now, datetime.fromisoformat(completed["started_at"]) if completed else None,
+                        options, last_failed=last_failed, failed_today=failed_today, daily_limit_reached=at_limit)
+
+
+def _fail_interrupted_runs(conn, name, now):
+    conn.execute("UPDATE run SET result = 'FAILED', error = 'The previous process ended before publication', "
+                 "ended_at = ? WHERE feed = ? AND result = 'RUNNING'", (R.stamp(now), name))
+
+
+def _recover_interrupted_runs(conn, config, now):
+    names = conn.execute("SELECT DISTINCT feed FROM run WHERE result = 'RUNNING'").fetchall()
+    for (name,) in names:
+        try:
+            with exclusive(config.data_dir / "locks" / f"{name.lower()}.lock", name.lower()):
+                _fail_interrupted_runs(conn, name, now)
+        except Busy:
+            continue
 
 
 def tick(config: Config, *, trigger: str, now: datetime | None = None,
@@ -104,13 +131,14 @@ def tick(config: Config, *, trigger: str, now: datetime | None = None,
     work_cycle = WorkCycle()
     scheduled = trigger.upper() == "SCHEDULE"
     with closing(db.open_store(config.db_path)) as conn:
+        _recover_interrupted_runs(conn, config, now)
         if not R.projects(conn):
             yield "", Outcome(None, "SKIPPED", "no project is active")
             return
         tz = tz_of(conn)
         for name in schedule.FEEDS:
             moment = now or datetime.now(UTC)
-            if scheduled and not _due(conn, name.upper(), moment.astimezone(tz)):
+            if scheduled and not _due(conn, name.upper(), moment, tz):
                 continue
             if not scheduled and name not in ("pulls", "issues"):
                 continue
@@ -130,10 +158,9 @@ def _execute(config, name, trigger, project_key, source_key, now, github_factory
     try:
         with exclusive(config.data_dir / "locks" / f"{name.lower()}.lock", name.lower()):
             with closing(db.open_store(config.db_path)) as conn:
-                if check_due and not _due(conn, name, now.astimezone(tz_of(conn))):
+                _fail_interrupted_runs(conn, name, now)
+                if check_due and not _due(conn, name, now, tz_of(conn)):
                     return Outcome(None, "SKIPPED", "the feed is no longer due")
-                conn.execute("UPDATE run SET result = 'FAILED', error = 'The previous process ended before publication', "
-                             "ended_at = ? WHERE feed = ? AND result = 'RUNNING'", (R.stamp(), name))
                 return _run(conn, config, name, trigger.upper(), project_key, source_key, now,
                             github_factory, model_call or provider.call, work_cycle=work_cycle)
     except Busy as exc:

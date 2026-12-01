@@ -846,6 +846,11 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
                 values[key] = value
                 enabled = f"feed.{name}.enabled"
                 values[enabled] = "1" if form.get(enabled) == "1" else "0"
+            budget_key = "prose_daily_budget_usd"
+            budget = str(form.get(budget_key, hand.get_setting(conn, budget_key, schedule.PROSE_DAILY_BUDGET))).strip()
+            if not re.fullmatch(r"[0-9]{1,3}(\.[0-9]{1,2})?", budget) or not 0.01 <= float(budget) <= 100:
+                raise InputError("Enter a daily prose budget from $0.01 to $100.00.")
+            values[budget_key] = budget
             with db.transaction(conn):
                 for key, value in values.items():
                     hand.set_setting(conn, key, value)
@@ -870,12 +875,18 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
         baseline = views.project_baseline(conn, project) if project else None
         tz, now_ = present.zone(conn), app.state.now()
         feeds = views.feed_status(conn)
+        partial_ids = [run["id"] for feed in feeds.values() if (run := feed["last_run"]) and run["result"] == "PARTIAL"]
+        budget = hand.get_setting(conn, "prose_daily_budget_usd", schedule.PROSE_DAILY_BUDGET)
+        bounds = views.local_day_bounds(now_.astimezone(tz).date(), tz)
         return {"baseline_project": project, "baseline": baseline,
                 "baseline_when": present.when_text(baseline["started_at"], tz, now_) if baseline else "",
                 "baseline_took": present.run_duration(baseline) if baseline else "",
                 "feeds": feeds, "feed_info": present.FEED_INFO,
                 "feed_times": {name: present.when_text(feed["last_run"]["started_at"], tz, now_)
                                for name, feed in feeds.items() if feed["last_run"]},
+                "feed_problems": views.run_problems(conn, partial_ids),
+                "prose_daily_budget_usd": budget,
+                "prose_limit_reached": views.prose_limit_reached(conn, *bounds, budget),
                 "work_hours": hand.get_setting(conn, "work_hours", schedule.WORK_HOURS),
                 "rows": run_rows(conn, views.feed_history(conn))}
 

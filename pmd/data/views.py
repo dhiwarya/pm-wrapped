@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import UTC, date, datetime, time, timedelta
+from decimal import Decimal
 
 from ..adapters.wbs import is_wbs_path
 from ..rules import schedule
@@ -42,11 +44,23 @@ def feed_status(conn: sqlite3.Connection) -> dict[str, dict]:
     status = {}
     for name in schedule.FEEDS:
         last = conn.execute("SELECT * FROM run WHERE feed = ? ORDER BY id DESC LIMIT 1", (name.upper(),)).fetchone()
-        successful = conn.execute("SELECT * FROM run WHERE feed = ? AND result = 'OK' ORDER BY id DESC LIMIT 1",
+        successful = conn.execute("SELECT * FROM run WHERE feed = ? AND result IN ('OK', 'PARTIAL') ORDER BY id DESC LIMIT 1",
                                   (name.upper(),)).fetchone()
         status[name] = {"settings": schedule.settings(name, values.get), "last_run": last,
                         "last_success": successful, "running": bool(last and last["result"] == "RUNNING")}
     return status
+
+
+def local_day_bounds(day: date, tz) -> tuple[str, str]:
+    start = datetime.combine(day, time(0), tzinfo=tz)
+    end = start + timedelta(days=1)
+    return start.astimezone(UTC).isoformat().replace("+00:00", "Z"), end.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def prose_limit_reached(conn: sqlite3.Connection, day_start: str, day_end: str, budget: str) -> bool:
+    costs = conn.execute("SELECT model_cost FROM run WHERE feed = 'PROSE' AND started_at >= ? AND started_at < ?",
+                         (day_start, day_end))
+    return sum(Decimal(str(cost)) for (cost,) in costs) >= Decimal(budget)
 
 
 def feed_history(conn: sqlite3.Connection, limit: int = 60) -> list[sqlite3.Row]:
