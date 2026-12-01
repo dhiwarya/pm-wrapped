@@ -7,6 +7,7 @@
   const count = dialog.querySelector("[data-story-count]");
   const pauseButton = dialog.querySelector("[data-story-pause]");
   const previous = dialog.querySelector("[data-story-prev]");
+  const close = dialog.querySelector("[data-story-close]");
   const reduce = window.matchMedia("(prefers-reduced-motion: reduce)");
   const duration = 6000;
   let index = Number(dialog.dataset.slide);
@@ -18,7 +19,7 @@
   let frame;
 
   function show(next) {
-    if (next >= cards.length) { window.location.assign("/"); return; }
+    if (next >= cards.length) { window.location.assign(close.href); return; }
     index = Math.max(0, next);
     elapsed = 0;
     cards.forEach((card, i) => { card.hidden = i !== index; });
@@ -68,7 +69,7 @@
     last = 0;
     if (event.detail.success) show(index + 1);
   });
-  dialog.addEventListener("cancel", event => { event.preventDefault(); window.location.assign("/"); });
+  dialog.addEventListener("cancel", event => { event.preventDefault(); window.location.assign(close.href); });
   pauseButton.addEventListener("click", pause);
   previous.addEventListener("click", () => show(index - 1));
   dialog.querySelectorAll("[data-story-next]").forEach(button => button.addEventListener("click", () => show(index + 1)));

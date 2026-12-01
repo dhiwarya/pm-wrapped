@@ -1,18 +1,15 @@
-{% extends "base.html" %}
-{% from "_ui.html" import sticker, badge, blob, segbar, health_dialog, proposal_health, srclink %}
+{% from "_ui.html" import sticker, badge, segbar, health_dialog, proposal_badge, proposal_health, srclink %}
 {% set p = project %}
 {% from "_selection.html" import toolbar %}
 {% from "_team.html" import field as team_field %}
-{% block title %}{{ p.name }} · pm·dash{% endblock %}
-{% block main %}
 <div class="vhead">
   <h1>{{ p.name }}</h1>
   <div class="tagrow"><span class="tag">{{ p.key }}</span><span class="tag">{{ "linked" if sources else "manual" }}</span>{% if p.state != "ACTIVE" %}<span class="tag">{{ p.state|lower }}</span>{% endif %}</div>
   {% if open_proposals %}<a class="more hot" href="/p/{{ p.key }}/onboarding">{{ open_proposals }} setup {{ plural(open_proposals, "proposal") }} to review →</a>{% endif %}
 </div>
-<nav class="tabs" aria-label="Project">
+<nav class="seg" aria-label="Project">
   {% for t, label in (("overview", "Overview"), ("gates", "Gates and evidence"), ("tasks", "Tasks"), ("sources", "Sources"), ("reading", "Reading"), ("holidays", "Holidays")) %}
-  <a href="/p/{{ p.key }}?tab={{ t }}" {% if tab == t %}aria-current="page"{% endif %}>{{ label }}{% if t == "tasks" and late_count %} <span class="count">{{ late_count }} late</span>{% endif %}</a>
+  <a href="{{ with_query(request.url.path, tab=t, p=scope_key) }}" {% if tab == t %}aria-current="page"{% endif %}>{{ label }}{% if t == "tasks" and late_count %} <span class="count">{{ late_count }} late</span>{% endif %}</a>
   {% endfor %}
 </nav>
 
@@ -20,7 +17,6 @@
 {% if tab == "overview" %}
 <div class="bento">
   <div class="tile {{ tile }} s5">
-    {{ blob(p.colour) }}
     <div class="eyebrow">Scope {{ badge("hand") }}</div>
     <p class="scope">{{ p.scope_note or "No scope written yet." }}</p>
     {% if p.description %}<p class="soft">{{ p.description }}</p>{% endif %}
@@ -93,7 +89,7 @@
     </div>
     <div class="gate-status">
       <a class="btn sm" href="/p/{{ p.key }}/gates/{{ g.key }}/report.md">Download Markdown report</a>
-      {% if g.outcome %}{{ sticker(g.outcome) }}{% else %}{{ sticker(g.status) }}{% if g.needs_call %}<span class="muted small">Proposed</span>{% elif g.confirmation %}<span class="muted small">Confirmed {{ g.confirmed_on }}</span>{% endif %}{% endif %}
+      {% if g.outcome %}{{ sticker(g.outcome) }}{% else %}{{ sticker(g.status) }}{% if g.needs_call %}{{ proposal_badge(g.proposal) }}{% elif g.confirmation %}<span class="muted small">Confirmed {{ g.confirmed_on }}</span>{% endif %}{% endif %}
       {% if not g.outcome and not g.proposal %}<button class="btn" type="button" data-open="health-{{ g.id }}">{{ "Change health" if g.confirmation else "Set health" }}</button>{% endif %}
     </div>
   </div>
@@ -252,7 +248,7 @@
       <span>{{ r.gate_key or "–" }}</span>
       <span>{{ r.owner or "–" }}</span>
       <span>{{ short_date(r.finish) if r.finish else "–" }}</span>
-      <span>{{ t.status_word }}{% if t.late %} <span class="late">{{ t.late }}d late</span>{% endif %}</span>
+      <span>{{ sticker(TASK_STATUS[t.row.status]) }}{% if t.late %} <span class="late">{{ t.late }}d late</span>{% endif %}</span>
     </summary>
     <form class="form grid4" method="post" action="/p/{{ p.key }}/tasks/{{ r.id }}">
       <div class="field span4"><label for="et{{ r.id }}">Title</label><input id="et{{ r.id }}" name="title" value="{{ r.title }}" required maxlength="200"></div>
@@ -308,11 +304,10 @@
     </form>
   </div>
   <div class="tile t-lime s5">
-    {{ blob("LIME") }}
     <div class="eyebrow" id="project-onboarding">Onboarding</div>
     <h3 class="big-line">Let the agent look for new setup.</h3>
     <p>It reads the sources and proposes gates, evidence, the WBS.csv mapping and patterns that are not here yet. Nothing is stored until you accept it.</p>
-    <form method="post" action="/p/{{ p.key }}/onboard">{{ team_field(team) }}<button class="pill" type="submit" {% if head and head.running %}disabled{% endif %}>Save team and look for new setup</button></form>
+    <form method="post" action="/p/{{ p.key }}/onboard">{{ team_field(team) }}<button class="pill" type="submit" {% if head and head.running %}disabled{% endif %}>Look for new setup</button></form>
     {% if onboardings %}<ul class="clist">{% for o in onboardings %}<li><a href="/p/{{ p.key }}/onboarding/{{ o.id }}">Onboarding {{ o.id }}</a><span class="d">{{ o.result|lower }} · {{ o.started_at[:10] }}</span></li>{% endfor %}</ul>{% endif %}
   </div>
 </div>
@@ -359,9 +354,8 @@
     {% if global_holidays %}
     <ul class="clist">{% for h in global_holidays %}<li><span><b>{{ short_date(h.date) }}</b> {{ h.date[:4] }} {{ h.label }}</span></li>{% endfor %}</ul>
     {% else %}<p class="soft">None.</p>{% endif %}
-    <a class="src" href="/settings">Edit in Settings →</a>
+    <a class="src" href="/settings/general">Edit in Settings →</a>
   </div>
 </div>
 <p class="hint">Holidays change the count of working days left. The weekday run still starts on a holiday.</p>
 {% endif %}
-{% endblock %}

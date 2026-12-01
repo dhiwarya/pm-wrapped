@@ -105,10 +105,10 @@ pmd/
     ├── guard.py    host, Tailscale identity, own-origin check, security headers
     ├── present.py  rows → what the templates show
     ├── templates/
-    └── static/     pmd.css, pmd.js, theme.js, fonts/ (Bricolage Grotesque, SIL OFL 1.1)
+    └── static/     pmd.css, pmd.js, theme.js, story.js
 tests/              invented projects only
 ```
 
 ## Licenses
 
-All runtime dependencies are permissive: FastAPI (MIT), Starlette (BSD-3), Uvicorn (BSD-3), Jinja2 (BSD-3), python-multipart (Apache-2.0), Pydantic (MIT), httpx (BSD-3). The display font Bricolage Grotesque is under the SIL Open Font License 1.1; its license text is in `pmd/web/static/fonts/OFL.txt`.
+All runtime dependencies are permissive: FastAPI (MIT), Starlette (BSD-3), Uvicorn (BSD-3), Jinja2 (BSD-3), python-multipart (Apache-2.0), Pydantic (MIT), httpx (BSD-3). PM Dash uses the operating system’s font stack.

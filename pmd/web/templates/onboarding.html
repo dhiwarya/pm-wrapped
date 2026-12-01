@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_ui.html" import srclink, blob %}
+{% from "_ui.html" import srclink %}
 {% from "_selection.html" import toolbar %}
 {% set p = project %}
 {% from "_team.html" import field as team_field %}
@@ -9,13 +9,13 @@
 <div class="vhead"><h1>Setup review</h1><p><a href="/p/{{ p.key }}">{{ p.name }}</a> · the agent proposes, you decide</p></div>
 
 {% if starting is defined %}
-<section class="tile {{ tile }} empty">{{ blob(p.colour) }}<div class="eyebrow">Starting</div><h2>The onboarding agent is starting…</h2>
+<section class="tile {{ tile }} empty"><div class="eyebrow">Starting</div><h2>The onboarding agent is starting…</h2>
   <p>This page refreshes by itself. If nothing changes within a minute, the process could not start: see <code>logs/onboard.log</code> in the data directory.</p></section>
 {% elif not onboarding %}
-<section class="tile {{ tile }} empty">{{ blob(p.colour) }}<div class="eyebrow">No onboarding yet</div><h2>Let the agent read the sources.</h2>
+<section class="tile {{ tile }} empty"><div class="eyebrow">No onboarding yet</div><h2>Let the agent read the sources.</h2>
   <form method="post" action="/p/{{ p.key }}/onboard">{{ team_field(team) }}<button class="pill" type="submit">Look for new setup</button></form></section>
 {% elif onboarding.result == "RUNNING" %}
-<section class="tile {{ tile }} empty">{{ blob(p.colour) }}<div class="eyebrow">Reading · started {{ started }}</div>
+<section class="tile {{ tile }} empty"><div class="eyebrow">Reading · started {{ started }}</div>
   <h2>{{ onboarding.progress or "Working" }}…</h2><p>This page refreshes by itself. The agent writes proposals only; nothing is stored until you accept it.</p></section>
 {% elif onboarding.result == "FAILED" %}
 <section class="tile t-red empty"><div class="eyebrow">Onboarding failed</div><h2>Nothing was proposed.</h2><p>{{ onboarding.error }}</p>
@@ -25,7 +25,7 @@
 {% if not team %}<p class="note-line">Enter the project team before the next onboarding. <a href="/p/{{ p.key }}?tab=sources#project-onboarding">Set up the team</a></p>{% endif %}
 <div class="bento">
   <div class="tile {{ tile }} s7">
-    {{ blob(p.colour) }}
+
     <div class="eyebrow">Onboarding {{ onboarding.id }} · {{ started }}</div>
     <div class="n review-n" data-count="{{ open }}">{{ open }}</div>
     <div class="what">{{ plural(open, "proposal") }} left to decide, of {{ total }}</div>

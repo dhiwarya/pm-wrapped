@@ -50,13 +50,32 @@ ITEM_STATE = {
     "WAIVED": {"icon": "⊘", "word": "WAIVED", "o": ""},
 }
 TASK_STATUS_WORD = {"NOT_STARTED": "Not started", "IN_PROGRESS": "In progress", "DONE": "Done", "BLOCKED": "Blocked", "DEFERRED": "Deferred", "": "Unknown"}
+TASK_STATUS = {key: {"word": TASK_STATUS_WORD[key], "icon": icon, "cls": cls} for key, icon, cls in (
+    ("NOT_STARTED", "○", "unk"), ("IN_PROGRESS", "⟳", "work"), ("DONE", "✓", "good"),
+    ("BLOCKED", "✕", "crit"), ("DEFERRED", "◌", "unk"), ("", "?", "unk"),
+)}
 BLOCKER_WORD = {"REVIEW_WAITING": "Review waiting", "CHANGES_REQUESTED": "Changes requested", "CHECK_FAILING": "Checks failing",
                 "TASK_LATE": "Task late", "DEPENDENCY_LATE": "Waits on a late task", "UNIT_BLOCKED": "Unit blocked", "STATED": "Stated"}
 KIND_WORD = {"PROJECT": "Project", "GATE": "Gates", "EVIDENCE": "Evidence", "WBS": "WBS file", "DASHBOARD_FILE": "Dashboard file",
              "PATTERN": "Patterns", "PERSON": "People", "HOLIDAY": "Holidays"}
 LINK_WORD = {"TASK": "task", "TASK_PREFIX": "tasks starting with", "UNIT": "unit", "PR": "PR", "PR_SEARCH": "PR title contains"}
-COLOUR_TILE = {c: f"t-{c.lower()}" for c in hand.COLOURS}
-COLOUR_WORD = {c: c.capitalize() for c in hand.COLOURS}
+COLOUR_TILE = {"VIOLET": "t-violet", "BLUE": "t-blue", "TANGERINE": "t-tangerine", "PINK": "t-pink", "LIME": "t-teal"}
+COLOUR_WORD = {"VIOLET": "Indigo", "BLUE": "Blue", "TANGERINE": "Orange", "PINK": "Pink", "LIME": "Teal"}
+FEED_INFO = {
+    "pulls": ("Pull requests", "Open PRs, reviews, comments, checks and merge state"),
+    "issues": ("Issues", "Assigned and changed issues, comments and sub-issues"),
+    "docs": ("Repository and docs", "Repository files, dated notes and WBS"),
+    "prose": ("Prose reading", "New notes, changed documents and GitHub text"),
+    "health": ("Gate health", "The newest rows of every feed for gate health judgments"),
+    "digest": ("Digest", "Changes since the last digest and the daily snapshot"),
+}
+PULL_STATUS = {
+    "Needs attention": {"cls": "need", "icon": "⚑", "word": "Needs you"},
+    "Ready to merge": {"cls": "good", "icon": "✓", "word": "Ready to merge"},
+    "Waiting": {"cls": "unk", "icon": "⧗", "word": "Waiting"},
+    "Draft": {"cls": "unk", "icon": "◌", "word": "Draft"},
+    "Unverified": {"cls": "unk", "icon": "?", "word": "Unverified"},
+}
 
 
 # ---------------------------------------------------------------- time
@@ -108,6 +127,15 @@ def when_text(stamp: str | None, tz, now: datetime) -> str:
     if moment.date() == local_now.date():
         return f"today {moment:%H:%M}"
     return f"{moment:%a} {moment.day} {moment:%b}, {moment:%H:%M}"
+
+
+def run_duration(run) -> str:
+    if not run["ended_at"]:
+        return ""
+    start = datetime.fromisoformat(run["started_at"])
+    end = datetime.fromisoformat(run["ended_at"])
+    secs = int((end - start).total_seconds())
+    return f"{secs // 60} min {secs % 60:02d} s" if secs >= 60 else f"{secs} s"
 
 
 # ---------------------------------------------------------------- sources (P-3)
@@ -187,6 +215,31 @@ def header(conn: sqlite3.Connection, now: datetime) -> dict:
             "stale": stale, "running": views.running(conn), "linked": bool(linked)}
 
 
+def freshness(feeds, tz) -> dict:
+    failed = sum(feed["settings"]["enabled"] == "1" and feed["last_run"] is not None
+                 and feed["last_run"]["result"] == "FAILED" for feed in feeds.values())
+    if failed:
+        return {"cls": "crit", "icon": "✕", "word": f"{failed} {plural(failed, 'feed')} failed"}
+    stamps = [run["ended_at"] or run["started_at"] for feed in feeds.values() if (run := feed["last_success"])]
+    if stamps:
+        latest = local_stamp(max(stamps, key=datetime.fromisoformat), tz)
+        return {"cls": "good", "icon": "●", "word": f"Up to date · {latest:%H:%M}"}
+    return RUN_RESULT["NONE"]
+
+
+def project_menu(conn, now):
+    day = today(conn, now)
+    options = []
+    for project in hand.list_projects(conn, ("ACTIVE",)):
+        gate, _ = split_next_gate(hand.list_gates(conn, project["id"]))
+        note = "manual" if not any(source["enabled"] for source in hand.list_sources(conn, project["id"])) else "No next gate"
+        if gate:
+            view = gate_view(gate, day, hand.holiday_dates(conn, project["id"]), None)
+            note = f"{view['key']} · {view['past']}d late" if view["is_past"] else f"{view['key']} in {view['left']}d"
+        options.append({"row": project, "note": note})
+    return options
+
+
 # ---------------------------------------------------------------- evidence
 
 def item_state(row: sqlite3.Row, run_state: sqlite3.Row | None = None) -> str:
@@ -256,21 +309,32 @@ def blocker_view(b: sqlite3.Row, repos: dict[int, str]) -> dict:
 
 # ---------------------------------------------------------------- V-1 Today
 
-def pull_queue(conn, head):
+def pull_queue(conn, head, project=None):
     snap = head["snapshot"]
     sources = views.pull_sources(conn, snap["id"] if snap else None)
+    if project:
+        source_ids = {source["id"] for source in hand.list_sources(conn, project["id"])}
+        sources = [source for source in sources if source["id"] in source_ids]
     refreshed = {s["id"] for s in sources if s["refreshed"]}
     groups = {label: [] for label in ("Needs attention", "Ready to merge", "Waiting", "Draft", "Unverified")}
     reviews = views.pull_reviews(conn, snap["id"] if snap else None)
     for pr in views.open_pulls(conn, snap["id"] if snap else None):
+        if project and pr["project_id"] != project["id"]:
+            continue
         stale = head["stale"] or pr["carried_over"] or pr["source_id"] not in refreshed
         result = assess(pr, stale=stale)
-        groups[result.label].append({"pr": pr, "reason": result.reason, "url": src_link(pr, {})["url"],
+        look = PULL_STATUS[result.label]
+        if result.label == "Needs attention":
+            if pr["merge_status"] == "dirty":
+                look = {"cls": "crit", "icon": "⚡", "word": "Conflict"}
+            elif pr["checks_state"] == "FAILING" and not pr["ci_unread"]:
+                look = {"cls": "crit", "icon": "✕", "word": "Checks failing"}
+        groups[result.label].append({"pr": pr, "reason": result.reason, "look": look, "url": src_link(pr, {})["url"],
                                      "reviews": reviews.get((pr["project_id"], pr["source_id"], pr["number"]), [])})
     return {"groups": groups, "unread": [s for s in sources if not s["refreshed"]], "sources": sources}
 
 
-def build_today(conn: sqlite3.Connection, now: datetime, head: dict) -> dict:
+def build_today(conn: sqlite3.Connection, now: datetime, head: dict, project: sqlite3.Row | None = None) -> dict:
     day = today(conn, now)
     tz = zone(conn)
     snap = head["snapshot"]
@@ -284,7 +348,7 @@ def build_today(conn: sqlite3.Connection, now: datetime, head: dict) -> dict:
         changes.setdefault(row["project_id"], []).append(row)
     blocks = []
     open_ids: list[int] = []
-    for p in hand.list_projects(conn):
+    for p in [project] if project else hand.list_projects(conn):
         holidays = hand.holiday_dates(conn, p["id"])
         gates = hand.list_gates(conn, p["id"])
         nxt, later = split_next_gate(gates)
@@ -312,9 +376,9 @@ def build_today(conn: sqlite3.Connection, now: datetime, head: dict) -> dict:
     problems = conn.execute("SELECT count(*) FROM run_problem WHERE run_id = ?", (snap["run_id"],)).fetchone()[0] if snap else 0
     read = conn.execute("SELECT count(DISTINCT source_id) FROM run_source WHERE run_id = ? AND ok = 1", (snap["run_id"],)).fetchone()[0] if snap else 0
     return {"day": day, "day_text": full_date(day), "blocks": blocks, "need": need, "count": len(blocks), "snapshot": snap,
-            "pulls": pull_queue(conn, head), "head": head,
+            "pulls": pull_queue(conn, head, project), "head": head,
             "snap_when": when_text(snap["created_at"], tz, now) if snap else "", "sources_read": read, "problems": problems,
-            "digest": views.digest(conn), "prose_failed": bool(snap and any(r["stage"] == "ST-4" and r["error"] for r in views.model_reads(conn, snap["run_id"])))}
+            "prose_failed": bool(snap and any(r["stage"] == "ST-4" and r["error"] for r in views.model_reads(conn, snap["run_id"])))}
 
 
 # ---------------------------------------------------------------- V-5 Project
@@ -344,7 +408,7 @@ def build_project(conn: sqlite3.Connection, project: sqlite3.Row, now: datetime)
         view["history"] = [{"row": c, "when": f"{local_stamp(c['created_at'], tz):%a %d %b %Y, %H:%M}"}
                            for c in hand.confirmation_history(conn, g["id"])]
         gate_views.append(view)
-    tasks = [{"row": t, "late": task_days_late(t, day, holidays), "status_word": TASK_STATUS_WORD[t["status"]]} for t in hand.list_tasks(conn, project["id"])]
+    tasks = [{"row": t, "late": task_days_late(t, day, holidays)} for t in hand.list_tasks(conn, project["id"])]
     sources = hand.list_sources(conn, project["id"])
     reads = views.last_source_reads(conn, project["id"])
     return {
@@ -403,7 +467,8 @@ def build_units(conn: sqlite3.Connection, project: sqlite3.Row) -> dict:
 
 # ---------------------------------------------------------------- V-2 Timeline
 
-TIMELINE_COLOURS = {"IN_PROGRESS": "#5b8cff", "DONE": "#8b8894", "NOT_STARTED": "#46424f", "BLOCKED": "#f0414f", "DEFERRED": "#2f2c36", "": "#46424f"}
+TIMELINE_COLOURS = {"IN_PROGRESS": "bar-progress", "DONE": "bar-done", "NOT_STARTED": "bar-idle",
+                    "BLOCKED": "bar-late", "DEFERRED": "bar-deferred"}
 
 
 def project_tasks(conn: sqlite3.Connection, project: sqlite3.Row, day: date, *, include_hand: bool = False) -> list[dict]:
@@ -451,13 +516,13 @@ def timeline_svg(tasks: list[dict], day: date) -> str:
     d = first
     while d <= last:
         if d.weekday() == 5:
-            out.append(f'<rect x="{x(d):.1f}" y="{top}" width="{2 * dw:.1f}" height="{height - top - 6}" fill="rgba(255,255,255,.035)"/>')
+            out.append(f'<rect class="weekend" x="{x(d):.1f}" y="{top}" width="{2 * dw:.1f}" height="{height - top - 6}"/>')
         if d.weekday() == 0:
-            out.append(f'<line x1="{x(d):.1f}" x2="{x(d):.1f}" y1="{top - 6}" y2="{height - 6}" stroke="rgba(255,255,255,.08)"/>')
+            out.append(f'<line class="week" x1="{x(d):.1f}" x2="{x(d):.1f}" y1="{top - 6}" y2="{height - 6}"/>')
             out.append(f'<text x="{x(d) + 4:.1f}" y="{top - 12}">{d.day} {d:%b}</text>')
         d += timedelta(days=1)
     tx = x(day) + dw / 2
-    out.append(f'<line x1="{tx:.1f}" x2="{tx:.1f}" y1="{top - 6}" y2="{height - 6}" stroke="#c9f23f" stroke-width="2.5"/>')
+    out.append(f'<line class="today-line" x1="{tx:.1f}" x2="{tx:.1f}" y1="{top - 6}" y2="{height - 6}"/>')
     out.append(f'<text x="{left - 12}" y="{top - 12}" text-anchor="end" class="today">Today · {day:%a} {day.day} {day:%b}</text>')
     y = top
     for key in order:
@@ -470,14 +535,13 @@ def timeline_svg(tasks: list[dict], day: date) -> str:
             bx, bw = x(start), max((finish - start).days + 1, 1) * dw
             name = t["title"] if len(t["title"]) <= 29 else t["title"][:28] + "…"
             out.append(f'<text class="key" x="8" y="{y + 19}">{escape(t["key"][:10])}</text><text class="lab" x="62" y="{y + 19}">{escape(name)}</text>')
-            colour = TIMELINE_COLOURS.get(t["status"], "#46424f")
-            stroke = ' stroke="#5a5663"' if t["status"] == "DEFERRED" else ""
-            out.append(f'<rect x="{bx:.1f}" y="{y + 8}" width="{max(bw, 6):.1f}" height="14" rx="7" fill="{colour}"{stroke}><title>{escape(t["key"])} {escape(t["title"])}: {TASK_STATUS_WORD.get(t["status"], "")}</title></rect>')
+            colour = "bar-late" if t["late"] else TIMELINE_COLOURS.get(t["status"], "bar-idle")
+            out.append(f'<rect class="{colour}" x="{bx:.1f}" y="{y + 8}" width="{max(bw, 6):.1f}" height="14" rx="7"><title>{escape(t["key"])} {escape(t["title"])}: {escape(TASK_STATUS_WORD.get(t["status"], "Unknown"))}</title></rect>')
             end = bx + max(bw, 6)
             label = ""
             if t["late"]:
                 lw = max(x(day + timedelta(days=1)) - end - 2, 6)
-                out.append(f'<rect x="{end + 2:.1f}" y="{y + 8}" width="{lw:.1f}" height="14" rx="7" fill="#f0414f"/>')
+                out.append(f'<rect class="bar-late" x="{end + 2:.1f}" y="{y + 8}" width="{lw:.1f}" height="14" rx="7"/>')
                 end += 2 + lw
                 label = f"{t['late']}d late"
             if t["status"] == "BLOCKED":

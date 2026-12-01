@@ -6,7 +6,76 @@
 (function () {
   "use strict";
   var $$ = function (sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); };
-  var REDUCED = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const scopeStorage = "pmd-project";
+  const scope = document.body.dataset.projectScope;
+  const page = new URL(location.href);
+  const projectChoices = () => $$("[data-project-choice]");
+
+  function rememberScope(key) {
+    try {
+      if (key) localStorage.setItem(scopeStorage, key);
+      else localStorage.removeItem(scopeStorage);
+    } catch {}
+  }
+
+  if (page.searchParams.has("p")) {
+    rememberScope(scope);
+  } else {
+    let remembered;
+    try { remembered = localStorage.getItem(scopeStorage); } catch {}
+    if (remembered && projectChoices().some(link => link.dataset.projectChoice === remembered)) {
+      page.searchParams.set("p", remembered);
+      location.replace(page.href);
+      return;
+    }
+    if (remembered) rememberScope("");
+  }
+
+  function applyScope() {
+    const key = document.body.dataset.projectScope;
+    if (!key) return;
+    for (const el of $$('a[href]:not([data-project-choice]), form')) {
+      const attr = el instanceof HTMLFormElement ? "action" : "href";
+      const target = el.getAttribute(attr);
+      if (target?.startsWith("#")) continue;
+      const url = new URL(target || location.href, location.href);
+      if (url.origin !== location.origin || !["http:", "https:"].includes(url.protocol)) continue;
+      if (!url.searchParams.has("p")) url.searchParams.set("p", key);
+      el.setAttribute(attr, url.pathname + url.search + url.hash);
+      if (el instanceof HTMLFormElement && el.method === "get" && !el.elements.namedItem("p")) {
+        const field = document.createElement("input");
+        field.type = "hidden";
+        field.name = "p";
+        field.value = url.searchParams.get("p");
+        el.append(field);
+      }
+    }
+  }
+  applyScope();
+
+  function toggleProjectMenu(open, focusButton = false) {
+    const picker = document.getElementById("project-picker");
+    const menu = document.getElementById("project-menu");
+    menu.hidden = !open;
+    picker.setAttribute("aria-expanded", String(open));
+    if (focusButton) picker.focus();
+  }
+
+  document.addEventListener("click", event => {
+    const choice = event.target.closest("[data-project-choice]");
+    if (choice) rememberScope(choice.dataset.projectChoice);
+    if (event.target.closest("#project-picker")) {
+      toggleProjectMenu(document.getElementById("project-menu").hidden);
+    } else if (!event.target.closest("#project-menu")) {
+      toggleProjectMenu(false);
+    }
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape" && !event.defaultPrevented && !document.getElementById("project-menu").hidden) {
+      event.preventDefault();
+      toggleProjectMenu(false, true);
+    }
+  });
 
   function showError(text) {
     var box = document.getElementById("net-error");
@@ -132,6 +201,11 @@
         if (story && from === story) to.hidden = from.hidden;
       }
     });
+    for (const id of ["page-sidebar", "page-toolbar", "stale-banner"]) {
+      window.morphdom(document.getElementById(id), fresh.getElementById(id));
+    }
+    document.body.dataset.projectScope = fresh.body.dataset.projectScope;
+    applyScope();
     for (const [id, prop, value] of drafts) {
       const field = document.getElementById(id);
       if (field) field[prop] = value;
@@ -150,7 +224,8 @@
     event.preventDefault();
     const inline = form.hasAttribute("data-inline");
     if (inline && saving) return;
-    if (form.dataset.confirm && !window.confirm(form.dataset.confirm)) return;
+    const confirmation = event.submitter?.dataset.confirm || form.dataset.confirm;
+    if (confirmation && !window.confirm(confirmation)) return;
     const data = new FormData(form, event.submitter || undefined);
     try {
       if (form.dataset.batch) data.set("items", JSON.stringify(batchRows(form)));
@@ -239,24 +314,6 @@
     if (!(el instanceof HTMLDetailsElement) || !el.classList.contains("pop") || !el.open) return;
     $$("details.pop[open]").forEach(function (d) { if (d !== el) d.open = false; });
   }, true);
-
-  /* hero numbers count up (R-V8) */
-  if (!REDUCED) {
-    $$("[data-count]").forEach(function (el) {
-      var to = parseInt(el.getAttribute("data-count"), 10);
-      if (!(to > 0)) return;
-      var t0 = null;
-      function step(t) {
-        if (Number(el.dataset.count) !== to) return;
-        if (t0 === null) t0 = t;
-        var p = Math.min((t - t0) / 700, 1);
-        el.textContent = String(Math.round(to * (1 - Math.pow(1 - p, 3))));
-        if (p < 1) window.requestAnimationFrame(step);
-      }
-      el.textContent = "0";
-      window.requestAnimationFrame(step);
-    });
-  }
 
   /* drop ?msg= / ?err= from the address bar once shown */
   if (window.history.replaceState && /[?&](msg|err)=/.test(window.location.search)) {

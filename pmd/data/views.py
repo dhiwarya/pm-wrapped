@@ -53,6 +53,21 @@ def feed_history(conn: sqlite3.Connection, limit: int = 60) -> list[sqlite3.Row]
     return runs(conn, limit)
 
 
+def project_baseline(conn: sqlite3.Connection, project: sqlite3.Row) -> sqlite3.Row | None:
+    """Find a project baseline, including an all-project run with records for this project."""
+    return conn.execute(
+        "SELECT r.id, r.started_at, r.ended_at, r.result, CASE WHEN r.scope <> '' THEN r.model_cost "
+        "ELSE coalesce((SELECT sum(m.cost) FROM model_read m WHERE m.run_id = r.id AND m.project_id = :pid), 0) "
+        "END AS model_cost FROM run r WHERE r.feed = 'BASELINE' AND r.baseline "
+        "AND r.ended_at IS NOT NULL AND r.result <> 'SKIPPED' AND (r.scope = :key OR (r.scope = '' AND ("
+        "EXISTS (SELECT 1 FROM run_source rs JOIN source s ON s.id = rs.source_id WHERE rs.run_id = r.id AND s.project_id = :pid) "
+        "OR EXISTS (SELECT 1 FROM model_read m WHERE m.run_id = r.id AND m.project_id = :pid) "
+        "OR EXISTS (SELECT 1 FROM snapshot s JOIN proposal p ON p.snapshot_id = s.id JOIN gate g ON g.id = p.gate_id "
+        "WHERE s.run_id = r.id AND g.project_id = :pid)))) ORDER BY r.id DESC LIMIT 1",
+        {"key": project["key"], "pid": project["id"]},
+    ).fetchone()
+
+
 def run_record(conn, run_id):
     return conn.execute("SELECT * FROM run WHERE id = ?", (run_id,)).fetchone()
 

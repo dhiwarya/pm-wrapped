@@ -7,14 +7,14 @@
   <header class="story-toolbar">
     <h1 id="story-title">{{ short_date(digest.day) }} story</h1>
     <button type="button" class="btn" data-story-pause aria-pressed="false">Pause</button>
-    <a class="btn" href="/" aria-label="Close story">Close</a>
+    <a class="btn" href="{{ with_query('/', p=scope_key) }}" aria-label="Close story" data-story-close>Close</a>
   </header>
   <div class="story-progress" aria-hidden="true">{% for card in cards %}<span data-story-bar><i></i></span>{% endfor %}</div>
   <div class="story-feedback" role="status"></div>
   <div class="story-count" data-story-count aria-live="polite"></div>
   {% for card in cards %}
-  <section class="tile story-card {{ {'OPENING':'t-lime', 'DAYS':'t-violet', 'DECISION':'t-butter', 'CHANGES':'t-blue', 'WAITING':'t-pink', 'PROJECT':'t-mint', 'MORE':'t-tangerine', 'CLOSING':'t-night'}[card.kind] }}" id="story-card-{{ loop.index0 }}" data-story-card {% if loop.index0 != slide %}hidden{% endif %}>
-    {% if card.hero is defined %}<div class="n sm" aria-hidden="true">{{ card.hero }}</div>{% endif %}
+  <section class="tile slide story-card {{ {'OPENING':'t-lime', 'DAYS':'t-violet', 'DECISION':'t-butter', 'CHANGES':'t-blue', 'WAITING':'t-pink', 'PROJECT':'t-mint', 'MORE':'t-tangerine', 'CLOSING':'t-night'}[card.kind] }}" id="story-card-{{ loop.index0 }}" data-story-card {% if loop.index0 != slide %}hidden{% endif %}>
+    {% if card.hero is defined %}<div class="huge" aria-hidden="true">{{ card.hero }}</div>{% endif %}
     <h2>{{ card.title }}</h2>
     {% if card.kind == 'DECISION' %}{{ sticker(STATUS[card.value], big=True) }}{% endif %}
     {% for line in card.lines %}<p>{{ line }}</p>{% endfor %}

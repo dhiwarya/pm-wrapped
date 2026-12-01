@@ -6,21 +6,6 @@
 
 {% macro badge(text) -%}<span class="own">{{ text }}</span>{%- endmacro %}
 
-{# Decorative shapes only (R-V5): no data, hidden from screen readers. #}
-{% macro blob(colour) -%}
-{% if colour == "VIOLET" -%}
-<svg class="blob" aria-hidden="true" viewBox="0 0 200 200" style="right:-70px;bottom:-80px;width:300px"><circle cx="100" cy="100" r="96" fill="#ff5aa5"/><circle cx="100" cy="100" r="54" fill="#6a43ff"/></svg>
-{%- elif colour == "BLUE" -%}
-<svg class="blob" aria-hidden="true" viewBox="0 0 200 200" style="right:-60px;bottom:-70px;width:240px"><rect x="20" y="20" width="160" height="160" rx="40" fill="#3fe0a6" transform="rotate(18 100 100)"/></svg>
-{%- elif colour == "TANGERINE" -%}
-<svg class="blob" aria-hidden="true" viewBox="0 0 200 200" style="right:-70px;bottom:-95px;width:230px"><path d="M10 150 Q60 60 100 120 T190 80" stroke="#6a43ff" stroke-width="26" fill="none" stroke-linecap="round"/></svg>
-{%- elif colour == "PINK" -%}
-<svg class="blob" aria-hidden="true" viewBox="0 0 100 100" style="right:-18px;top:-18px;width:130px"><path fill="#ffd84a" d="M50 0 L61 35 L98 35 L68 57 L79 92 L50 70 L21 92 L32 57 L2 35 L39 35Z"/></svg>
-{%- else -%}
-<svg class="blob" aria-hidden="true" viewBox="0 0 200 200" style="right:-60px;bottom:-60px;width:250px"><circle cx="70" cy="100" r="60" fill="#6a43ff"/><circle cx="130" cy="100" r="60" fill="#ff5aa5" style="mix-blend-mode:multiply"/></svg>
-{%- endif %}
-{%- endmacro %}
-
 {% macro segbar(summary, label="") -%}
 <div class="segbar" role="img" aria-label="{% for s in summary.segments %}{{ s.n }} {{ s.word|lower }}{% if not loop.last %}, {% endif %}{% endfor %}">
   {%- for s in summary.segments %}<span class="{{ s.o }}" style="flex:{{ s.n }}"></span>{% endfor -%}
@@ -50,7 +35,7 @@
 
 {% macro proposal_health(project_key, gate, back) -%}
   <div class="eyebrow">{% if gate.needs_call %}Proposed by PM Dash{% else %}Confirmed{% endif %}</div>
-  <div class="row">{{ sticker(gate.status, big=True) }}{% if gate.proposal.produced_by == 'RULES' %}<span class="own">Rules only</span>{% endif %}</div>
+  <div class="row">{{ sticker(gate.status, big=True) }}{% if gate.needs_call %}{{ proposal_badge(gate.proposal) }}{% endif %}</div>
   {% if gate.confirmation %}
     <p class="was">Confirmed {{ STATUS[gate.confirmation.value].word|lower }} · {{ gate.confirmed_on }}{% if gate.confirmation.note %} · {{ gate.confirmation.note }}{% endif %}</p>
   {% endif %}
@@ -65,6 +50,10 @@
     </form>{% endif %}
     <button class="pill ghost" type="button" data-open="health-{{ gate.id }}">{{ 'Override' if gate.needs_call else 'Change' }}</button>
   </div>
+{%- endmacro %}
+
+{% macro proposal_badge(proposal) -%}
+{{ sticker({"cls": "dash", "icon": "◌", "word": "Proposed · rules only" if proposal.produced_by == "RULES" else "Proposed today"}) }}
 {%- endmacro %}
 
 {# Where a fact was read (P-3): a link when the source is on GitHub, else the path and commit. #}

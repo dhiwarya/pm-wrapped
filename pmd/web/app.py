@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import subprocess
 import sys
@@ -27,7 +28,7 @@ from .. import __version__
 from ..config import Config
 from ..data import db, hand, retention, views
 from ..data.hand import InputError
-from ..rules.schedule import FEEDS
+from ..rules import schedule
 from ..run.lock import Busy, exclusive_run_inputs
 from . import people, present, reports, selection
 from .guard import GuardMiddleware
@@ -47,13 +48,14 @@ templates.env.globals.update(
     short_date=present.short_date,
     version=__version__,
     asset_versions={name: hashlib.sha256((HERE / "static" / name).read_bytes()).hexdigest()[:12]
-                    for name in ("pmd.css", "pmd.js", "story.js")},
+                    for name in ("pmd.css", "pmd.js", "story.js", "theme.js")},
     RUN_RESULT=present.RUN_RESULT,
     BLOCKER_WORD=present.BLOCKER_WORD,
     KIND_WORD=present.KIND_WORD,
     LINK_WORD=present.LINK_WORD,
     SOURCE_ROLES=hand.SOURCE_ROLES,
     json_pretty=present.json_pretty,
+    TASK_STATUS=present.TASK_STATUS,
 )
 templates.env.filters["fromjson"] = json.loads
 
@@ -90,6 +92,17 @@ def redirect(url: str, *, msg: str = "", err: str = "") -> RedirectResponse:
     return RedirectResponse(with_query(url, msg=msg, err=err), status_code=303)
 
 
+templates.env.globals["with_query"] = with_query
+SETTINGS_TABS = ("project", "agent", "schedules", "general")
+CLOCK_TIME = r"(?:[01][0-9]|2[0-3]):[0-5][0-9]"
+
+
+def scoped_project(conn: sqlite3.Connection, request: Request) -> sqlite3.Row | None:
+    key = request.query_params.get("p")
+    project = hand.get_project(conn, key) if key else None
+    return project if project and project["state"] == "ACTIVE" else None
+
+
 def create_app(config: Config, *, now: Callable[[], datetime] | None = None, config_path: Path | None = None,
                spawn: Callable[[list[str]], None] | None = None) -> FastAPI:
     app = FastAPI(title="PM Dash", docs_url=None, redoc_url=None, openapi_url=None)
@@ -115,13 +128,27 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
         own = conn is None
         conn = conn or db.connect(config.db_path)
         try:
-            head = ctx.get("head") or present.header(conn, app.state.now())
+            now_ = app.state.now()
+            head = ctx.get("head") or present.header(conn, now_)
+            scope = scoped_project(conn, request)
+            options = present.project_menu(conn, now_)
+            snap_id = head["snapshot"]["id"] if head["snapshot"] else None
+            pr_count = sum(scope is None or pr["project_id"] == scope["id"] for pr in views.open_pulls(conn, snap_id))
+            feeds = ctx.get("feeds") or views.feed_status(conn)
+            freshness = present.freshness(feeds, present.zone(conn))
         finally:
             if own:
                 conn.close()
         ctx = {
             "head": head,
             "nav": nav,
+            "scope": scope,
+            "scope_key": scope["key"] if scope else "",
+            "project_options": options,
+            "scope_url": with_query("/settings/project" if request.url.path.startswith("/p/")
+                                    else request.url.path + "?" + request.url.query, p="", project=""),
+            "pr_count": pr_count,
+            "freshness": freshness,
             "msg": request.query_params.get("msg", "")[:300],
             "err": request.query_params.get("err", "")[:300],
             **ctx,
@@ -137,14 +164,19 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
     async def act(request: Request, default_back: str, fn: Callable[[dict], str | tuple[str, str]]):
         form = dict(await request.form())
         back = safe_back(form.get("back"), default_back)
+        key = request.query_params.get("p")
+
+        def scoped_target(target):
+            return with_query(target, p=key) if key and "p" not in dict(parse_qsl(urlsplit(target).query)) else target
+
         try:
             result = fn(form)
         except (InputError, Busy) as exc:
-            return redirect(back, err=str(exc))
+            return redirect(scoped_target(back), err=str(exc))
         except sqlite3.IntegrityError:
-            return redirect(back, err="That change conflicts with data already stored. Nothing was saved.")
+            return redirect(scoped_target(back), err="That change conflicts with data already stored. Nothing was saved.")
         msg, target = (result, back) if isinstance(result, str) else result
-        return redirect(target, msg=msg)
+        return redirect(scoped_target(target), msg=msg)
 
     @app.exception_handler(StarletteHTTPException)
     async def not_found(request: Request, exc: StarletteHTTPException):
@@ -157,19 +189,20 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
     @app.get("/", response_class=HTMLResponse)
     def today_view(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
         now = app.state.now()
-        return render(request, "today.html", present.build_today(conn, now, present.header(conn, now)), nav="today", conn=conn)
+        scope = scoped_project(conn, request)
+        ctx = present.build_today(conn, now, present.header(conn, now), scope)
+        ctx.update(changes_context(conn, scope=scope))
+        return render(request, "today.html", ctx, nav="today", conn=conn)
 
     @app.get("/pulls", response_class=HTMLResponse)
     def pulls_view(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
         head = present.header(conn, app.state.now())
         token_file = config.data_dir / "secrets" / "github-token"
         configured = token_file.is_file() and token_file.stat().st_size > 0
-        return render(request, "pulls.html", {"pulls": present.pull_queue(conn, head), "head": head,
+        return render(request, "pulls.html", {"pulls": present.pull_queue(conn, head, scoped_project(conn, request)), "head": head,
                       "has_token": configured}, nav="pulls", conn=conn)
 
-    @app.get("/changes", response_class=HTMLResponse)
-    @app.get("/changes/{day}", response_class=HTMLResponse)
-    def changes_view(request: Request, day: str | None = None, conn: sqlite3.Connection = Depends(get_conn)):
+    def changes_context(conn, day=None, scope=None):
         digest = views.digest(conn, day)
         if day and digest is None:
             raise StarletteHTTPException(status_code=404)
@@ -179,9 +212,14 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
         names = {p["id"]: p["name"] for p in conn.execute("SELECT id, name FROM project")}
         rows = json.loads(digest["changes"]) if day else [dict(row) for row in views.changes(conn, snapshot_id)]
         changes = [dict(row, project=names.get(row["project_id"]) or "Dashboard", project_group=row["project_id"] or 0,
-                        src=present.src_link(json.loads(row.get("source", "{}")), repos)) for row in rows]
-        return render(request, "changes.html", {"digest": digest, "days": views.digest_days(conn), "changes": changes,
-                                                  "historical": bool(day)}, nav="changes", conn=conn)
+                        src=present.src_link(json.loads(row.get("source", "{}")), repos)) for row in rows
+                   if scope is None or row["project_id"] == scope["id"]]
+        return {"digest": digest, "days": views.digest_days(conn), "changes": changes, "historical": bool(day)}
+
+    @app.get("/changes", response_class=HTMLResponse)
+    @app.get("/changes/{day}", response_class=HTMLResponse)
+    def changes_view(request: Request, day: str | None = None, conn: sqlite3.Connection = Depends(get_conn)):
+        return render(request, "changes.html", changes_context(conn, day, scoped_project(conn, request)), nav="changes", conn=conn)
 
     @app.get("/story", response_class=HTMLResponse)
     @app.get("/story/{day}", response_class=HTMLResponse)
@@ -189,7 +227,7 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
         digest = views.digest(conn, day)
         if digest is None:
             if not day:
-                return RedirectResponse("/changes", status_code=303)
+                return redirect(with_query("/changes", p=request.query_params.get("p", "")))
             raise StarletteHTTPException(status_code=404)
         cards = json.loads(digest["cards"])
         decision_ids = [card["gate_id"] for card in cards if card["kind"] == "DECISION"]
@@ -228,7 +266,7 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
 
     @app.get("/people", response_class=HTMLResponse)
     def people_view(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
-        return render(request, "people.html", people.build(conn, app.state.now()), nav="people", conn=conn)
+        return render(request, "people.html", people.build(conn, app.state.now(), scoped_project(conn, request)), nav="people", conn=conn)
 
     @app.get("/health", response_class=PlainTextResponse)
     def health(conn: sqlite3.Connection = Depends(get_conn)):
@@ -244,10 +282,14 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
     @app.get("/p/{key}", response_class=HTMLResponse)
     def project_view(request: Request, key: str, tab: str = "overview", conn: sqlite3.Connection = Depends(get_conn)):
         project = project_or_404(conn, key)
+        return project_settings(request, conn, project, tab)
+
+    def project_settings(request, conn, project, tab, *, show_default=False):
         if tab not in ("overview", "gates", "tasks", "sources", "reading", "holidays"):
             tab = "overview"
-        ctx = present.build_project(conn, project, app.state.now())
-        return render(request, "project.html", {**ctx, "tab": tab}, nav="project", conn=conn)
+        ctx = present.build_project(conn, project, app.state.now()) if project else {}
+        return render(request, "settings.html", {**ctx, "tab": tab, "settings_tab": "project",
+                      "show_default": show_default}, nav="settings", conn=conn)
 
     @app.get("/p/{key}/gates/{gate}/report.md")
     def gate_report(request: Request, key: str, gate: str, include_proposal: bool = False,
@@ -265,9 +307,27 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
             "Cache-Control": "no-store",
         })
 
-    @app.get("/settings", response_class=HTMLResponse)
-    def settings_view(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
-        ctx = {
+    @app.get("/settings")
+    def settings_index(request: Request):
+        return RedirectResponse("/settings/project" + ("?" + request.url.query if request.url.query else ""), status_code=303)
+
+    @app.get("/settings/{settings_tab}", response_class=HTMLResponse)
+    def settings_view(request: Request, settings_tab: str, tab: str = "overview", conn: sqlite3.Connection = Depends(get_conn)):
+        if settings_tab not in SETTINGS_TABS:
+            raise StarletteHTTPException(status_code=404)
+        if settings_tab == "project":
+            scope = scoped_project(conn, request)
+            active = hand.list_projects(conn, ("ACTIVE",)) if scope is None else []
+            return project_settings(request, conn, scope or next(iter(active), None), tab, show_default=scope is None)
+        ctx = {"settings_tab": settings_tab}
+        if settings_tab == "general":
+            ctx.update(general_context(conn))
+        elif settings_tab == "schedules":
+            ctx.update(schedules_context(conn, request))
+        return render(request, "settings.html", ctx, nav="settings", conn=conn)
+
+    def general_context(conn):
+        return {
             "time_zone": hand.get_setting(conn, "time_zone", ""),
             "host_zone": datetime.now().astimezone().tzname(),
             "holidays": hand.list_holidays(conn),
@@ -288,7 +348,6 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
             "unmatched": views.unmatched_names(conn, (views.current_snapshot(conn) or {"id": None})["id"]),
             "aliases": conn.execute("SELECT a.*, p.display_name FROM person_alias a JOIN person p ON p.id = a.person_id ORDER BY p.display_name, a.kind").fetchall(),
         }
-        return render(request, "settings.html", ctx, nav="settings", conn=conn)
 
     # ------------------------------------------------------------ projects
 
@@ -552,7 +611,7 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
             hand.set_setting(conn, "time_zone", name)
             return "Time zone saved." if name else "Time zone cleared: the host's time zone is used."
 
-        return await act(request, "/settings", do)
+        return await act(request, "/settings/general", do)
 
     @app.post("/settings/holidays")
     async def holiday_add(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
@@ -560,7 +619,7 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
             hand.add_holiday(conn, f.get("date"), f.get("label"))
             return "Holiday added for all projects."
 
-        return await act(request, "/settings", do)
+        return await act(request, "/settings/general", do)
 
     @app.post("/settings/holidays/{hid}/remove")
     async def holiday_remove(request: Request, hid: int, conn: sqlite3.Connection = Depends(get_conn)):
@@ -568,7 +627,7 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
             hand.remove_holiday(conn, hid)
             return "Holiday removed."
 
-        return await act(request, "/settings", do)
+        return await act(request, "/settings/general", do)
 
     @app.post("/settings/people")
     async def person_add(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
@@ -576,7 +635,7 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
             hand.add_person(conn, f.get("name"))
             return "Person added."
 
-        return await act(request, "/settings", do)
+        return await act(request, "/settings/general", do)
 
     @app.post("/settings/people/{pid}")
     async def person_rename(request: Request, pid: int, conn: sqlite3.Connection = Depends(get_conn)):
@@ -584,7 +643,7 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
             hand.rename_person(conn, pid, f.get("name"))
             return "Name saved."
 
-        return await act(request, "/settings", do)
+        return await act(request, "/settings/general", do)
 
     # ------------------------------------------------------------ Phase 2: run, views of the snapshot
 
@@ -598,65 +657,127 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
         if views.running(conn):
             raise InputError("A run or onboarding is in progress. Wait for it to end.")
         app.state.spawn(arguments)
-        return "Run started. This page refreshes until it ends.", "/runs"
+        return "Run started. This page refreshes until it ends.", "/settings/schedules"
 
     @app.post("/run")
     async def run_now(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
-        return await act(request, "/runs", lambda _: start_run(conn, ["tick", "--trigger", "hand"]))
+        return await act(request, "/settings/schedules", lambda _: start_run(conn, ["tick", "--trigger", "hand"]))
 
     @app.post("/feeds/{name}/run")
     async def feed_now(request: Request, name: str, conn: sqlite3.Connection = Depends(get_conn)):
-        if name not in FEEDS:
+        if name not in schedule.FEEDS:
             raise StarletteHTTPException(status_code=404)
-        return await act(request, "/runs", lambda _: start_run(conn, ["feed", name, "--trigger", "hand"]))
+        project = scoped_project(conn, request)
+        args = ["feed", name, "--trigger", "hand"]
+        if project:
+            args += ["--project", project["key"]]
+        return await act(request, "/settings/schedules", lambda _: start_run(conn, args))
 
     @app.post("/p/{key}/baseline")
     async def baseline_now(request: Request, key: str, conn: sqlite3.Connection = Depends(get_conn)):
         project_or_404(conn, key)
-        return await act(request, "/runs", lambda _: start_run(conn, ["baseline", "--project", key]))
+        return await act(request, "/settings/schedules", lambda _: start_run(conn, ["baseline", "--project", key]))
 
-    @app.get("/runs", response_class=HTMLResponse)
-    @app.get("/runs/{run_id}", response_class=HTMLResponse)
-    def runs_view(request: Request, run_id: int | None = None, conn: sqlite3.Connection = Depends(get_conn)):
+    def schedule_project(conn, request):
+        return scoped_project(conn, request) or next(iter(hand.list_projects(conn, ("ACTIVE",))), None)
+
+    @app.post("/settings/schedules/baseline")
+    async def rebuild_baseline(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
+        def do(form):
+            project = schedule_project(conn, request)
+            if not project or project["key"] != form.get("project"):
+                raise InputError("Choose an active project and try again.")
+            return start_run(conn, ["baseline", "--project", project["key"]])
+
+        return await act(request, "/settings/schedules", do)
+
+    @app.post("/settings/schedules")
+    async def save_schedules(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
+        def do(form):
+            hours = str(form.get("work_hours", "")).strip()
+            if not re.fullmatch(fr"{CLOCK_TIME}-{CLOCK_TIME}", hours):
+                raise InputError("Working hours must be HH:MM-HH:MM, for example 08:00-20:00.")
+            start, end = hours.split("-")
+            if start >= end:
+                raise InputError("The start of working hours must be before the end.")
+            values = {"work_hours": hours}
+            for name, defaults in schedule.DEFAULTS.items():
+                field = next(iter(defaults))
+                key = f"feed.{name}.{field}"
+                value = str(form.get(key, "")).strip()
+                label = present.FEED_INFO[name][0]
+                if field == "every_minutes":
+                    if not re.fullmatch(r"[0-9]{1,4}", value) or not 5 <= int(value) <= 1440:
+                        raise InputError(f"{label}: enter 5 to 1440 minutes.")
+                elif not re.fullmatch(CLOCK_TIME, value):
+                    raise InputError(f"{label}: enter a time from 00:00 to 23:59.")
+                values[key] = value
+                enabled = f"feed.{name}.enabled"
+                values[enabled] = "1" if form.get(enabled) == "1" else "0"
+            with db.transaction(conn):
+                for key, value in values.items():
+                    hand.set_setting(conn, key, value)
+            return "Schedules saved."
+
+        return await act(request, "/settings/schedules", do)
+
+    def run_rows(conn, items):
         tz = present.zone(conn)
         now_ = app.state.now()
-        selected = views.run_record(conn, run_id) if run_id is not None else None
-        if run_id is not None and selected is None:
-            raise StarletteHTTPException(status_code=404)
-        items = [selected] if selected is not None else views.runs(conn)
         ids = [r["id"] for r in items]
         srcs, probs = views.run_sources(conn, ids), views.run_problems(conn, ids)
         rows = []
         for r in items:
-            took = ""
-            if r["ended_at"]:
-                secs = int((present.local_stamp(r["ended_at"], tz) - present.local_stamp(r["started_at"], tz)).total_seconds())
-                took = f"{secs // 60} min {secs % 60:02d} s" if secs >= 60 else f"{secs} s"
-            rows.append({"row": r, "when": present.when_text(r["started_at"], tz, now_), "took": took, "sources": srcs[r["id"]],
+            rows.append({"row": r, "when": present.when_text(r["started_at"], tz, now_), "took": present.run_duration(r), "sources": srcs[r["id"]],
                          "problems": probs[r["id"]], "counts": views.run_counts(conn, r["id"]), "look": present.RUN_RESULT[r["result"]],
                          "model_reads": views.model_reads(conn, r["id"]), "snapshot": views.kept_snapshot(conn, r["id"])})
-        projects = hand.list_projects(conn)
+        return rows
+
+    def schedules_context(conn, request):
+        project = schedule_project(conn, request)
+        baseline = views.project_baseline(conn, project) if project else None
+        tz, now_ = present.zone(conn), app.state.now()
+        feeds = views.feed_status(conn)
+        return {"baseline_project": project, "baseline": baseline,
+                "baseline_when": present.when_text(baseline["started_at"], tz, now_) if baseline else "",
+                "baseline_took": present.run_duration(baseline) if baseline else "",
+                "feeds": feeds, "feed_info": present.FEED_INFO,
+                "feed_times": {name: present.when_text(feed["last_run"]["started_at"], tz, now_)
+                               for name, feed in feeds.items() if feed["last_run"]},
+                "work_hours": hand.get_setting(conn, "work_hours", schedule.WORK_HOURS),
+                "rows": run_rows(conn, views.feed_history(conn))}
+
+    @app.get("/runs")
+    def runs_index(request: Request):
+        return RedirectResponse("/settings/schedules" + ("?" + request.url.query if request.url.query else ""), status_code=303)
+
+    @app.get("/runs/{run_id}", response_class=HTMLResponse)
+    def runs_view(request: Request, run_id: int, conn: sqlite3.Connection = Depends(get_conn)):
+        selected = views.run_record(conn, run_id)
+        if selected is None:
+            raise StarletteHTTPException(status_code=404)
+        rows = run_rows(conn, [selected])
         history = None
-        if selected is not None and rows[0]["snapshot"]:
+        if rows[0]["snapshot"]:
             snapshot = rows[0]["snapshot"]
             repos = present.repos_of(conn)
             blockers = [{"project": p["name"], "detail": b["detail"], "src": present.citation(b, repos, "blocker")}
                         for p in hand.list_projects(conn, hand.PROJECT_STATES)
                         for b in views.snapshot_rows(conn, "blocker", snapshot["id"], p["id"])]
             history = {"id": snapshot["id"], "blockers": blockers}
-        return render(request, "runs.html", {"rows": rows, "projects": projects, "selected": selected, "history": history}, nav="runs", conn=conn)
+        return render(request, "runs.html", {"rows": rows, "selected": selected, "history": history}, nav="runs", conn=conn)
 
     @app.get("/units", response_class=HTMLResponse)
     def units_view(request: Request, project: str | None = None, conn: sqlite3.Connection = Depends(get_conn)):
         candidates = [p for p in hand.list_projects(conn) if views.facts(conn, (views.current_snapshot(conn) or {"id": None})["id"], p["id"], "unit.exists")]
-        chosen = hand.get_project(conn, project) if project else (candidates[0] if candidates else None)
+        chosen = scoped_project(conn, request) or (hand.get_project(conn, project) if project else (candidates[0] if candidates else None))
         ctx = present.build_units(conn, chosen) if chosen else {"project": None, "rows": []}
         return render(request, "units.html", {**ctx, "candidates": candidates}, nav="units", conn=conn)
 
     @app.get("/timeline", response_class=HTMLResponse)
     def timeline_view(request: Request, project: str | None = None, gate: str = "", owner: str = "", status: str = "",
                       late: str = "", view: str = "chart", conn: sqlite3.Connection = Depends(get_conn)):
-        chosen = pick_project(conn, project)
+        chosen = scoped_project(conn, request) or pick_project(conn, project)
         if chosen is None:
             return render(request, "timeline.html", {"project": None, "projects": []}, nav="timeline", conn=conn)
         day = present.today(conn, app.state.now())
@@ -753,11 +874,11 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
             hand.attach_name(conn, f.get("value"), f.get("kind"), f.get("person"))
             return "Name attached."
 
-        return await act(request, "/settings", do)
+        return await act(request, "/settings/general", do)
 
     @app.post("/settings/names/attach-selected")
     async def attach_selected(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
-        return await act(request, "/settings", lambda f: selection.attach(conn, f))
+        return await act(request, "/settings/general", lambda f: selection.attach(conn, f))
 
     @app.post("/settings/retention")
     async def retention_settings(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
@@ -770,7 +891,7 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
                     hand.set_setting(conn, name, value)
             return "Retention settings saved for the next run."
 
-        return await act(request, "/settings", do)
+        return await act(request, "/settings/general", do)
 
     @app.post("/settings/run")
     async def run_settings(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
@@ -799,7 +920,7 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
                     hand.set_setting(conn, name, value)
             return "Run settings saved. The timer itself is set where PM Dash is installed."
 
-        return await act(request, "/settings", do)
+        return await act(request, "/settings/general", do)
 
     # ------------------------------------------------------------ Phase 2b: onboarding (Design §3-4, V-9)
 

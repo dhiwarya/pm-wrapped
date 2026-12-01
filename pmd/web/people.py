@@ -28,7 +28,7 @@ def _started(stamp, fallback, tz):
     return None
 
 
-def build(conn, now: datetime):
+def build(conn, now: datetime, scope=None):
     snapshot = views.current_snapshot(conn)
     snap_id = snapshot["id"] if snapshot else None
     day, tz = present.today(conn, now), present.zone(conn)
@@ -42,14 +42,15 @@ def build(conn, now: datetime):
 
     for row in conn.execute("SELECT pp.person_id, p.key FROM project_person pp JOIN project p ON p.id = pp.project_id "
                             "WHERE p.state <> 'ARCHIVED' ORDER BY p.key"):
-        cards[row["person_id"]]["projects"].append(row["key"])
+        if scope is None or row["key"] == scope["key"]:
+            cards[row["person_id"]]["projects"].append(row["key"])
 
     def person(kind, raw, stored):
         name = raw.strip().casefold()
         return aliases.get((kind, name), by_name.get(name, stored))
 
     review_groups = views.pull_reviews(conn, snap_id)
-    for project in hand.list_projects(conn):
+    for project in [scope] if scope else hand.list_projects(conn):
         pid = project["id"]
         holidays = hand.holiday_dates(conn, pid)
         horizon = _due_through(day, holidays)
@@ -92,5 +93,10 @@ def build(conn, now: datetime):
         card["reviews"].sort(key=lambda r: (-(r["age"] if r["age"] is not None else -1), r["started"] or date.max, r["title"]))
         card["late"].sort(key=lambda t: (-t["late"], t["title"]))
         card["due"].sort(key=lambda t: (t["finish"], t["title"]))
+    unmatched = views.unmatched_names(conn, snap_id)
+    if scope:
+        cards = {pid: card for pid, card in cards.items() if any(card[field] for field in
+                 ("projects", "reviews", "prs", "in_work", "late", "due"))}
+        unmatched = [dict(row, projects=scope["key"]) for row in unmatched if scope["key"] in row["projects"].split(",")]
     return {"cards": sorted(cards.values(), key=lambda c: (-len(c["reviews"]), c["name"].casefold())),
-            "people": people, "unmatched": views.unmatched_names(conn, snap_id)}
+            "people": people, "unmatched": unmatched}

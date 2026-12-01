@@ -79,11 +79,11 @@ def test_add_from_a_repository_review_and_run(live, conn):
 
     r = post(live, "/p/WIDGETS/baseline")
     assert live.spawned[-1] == ["baseline", "--project", "WIDGETS"]
-    assert "Run started" in r.text and "/runs" in str(r.url)
+    assert "Run started" in r.text and r.url.path == "/settings/schedules"
     assert "OK" in r.text and "facts" in r.text
     today = live.get("/").text
     assert "Holding things back" in today and "Task late" in today and "linked" in today and "AI-DLC" in today
-    assert "snapshot today 09:" in today
+    assert "Snapshot today 09:" in today
     units = live.get("/units").text
     assert "alpha" in units and "beta" in units and "Stale input." in units and "ucell w flag" in units
     timeline = live.get("/timeline?project=WIDGETS").text
@@ -124,7 +124,7 @@ def test_sources_reading_links_and_names(live, conn):
     conn.execute("UPDATE source SET enabled = 0 WHERE github_repo = 'acme/widgets'")  # test only: no network
     post(live, f"/p/WIDGETS/proposals/{next(iter(proposal_ids(conn, 'WBS').values()))}", {"action": "accept"})
     post(live, "/p/WIDGETS/baseline")
-    settings = live.get("/settings").text
+    settings = live.get("/settings/general").text
     assert "Names with no person" in settings and "Rani" in settings
     r = post(live, "/settings/names", {"value": "Rani", "kind": "WBS", "person": "Rani Putri"})
     assert "Name attached" in r.text
@@ -187,14 +187,14 @@ def test_attach_selected_names_is_atomic_and_updates_both_views(live, conn):
     for row in rows:
         conn.execute("INSERT INTO unmatched_name(snapshot_id, project_id, kind, value) VALUES (?, ?, ?, ?)",
                      (snap, pid, row["kind"], row["value"]))
-    assert 'id="alias-GITHUB-rock-1"' in live.get("/settings").text
+    assert 'id="alias-GITHUB-rock-1"' in live.get("/settings/general").text
     endpoint = "/settings/names/attach-selected"
     failed = post(live, endpoint, {"items": json.dumps([*rows, dict(rows[0], person="Wrong")]), "back": "/people"})
     assert "belongs to another person" in failed.text
     assert conn.execute("SELECT count(*) FROM person_alias").fetchone()[0] == 0
     result = post(live, endpoint, {"items": json.dumps(rows), "back": "/people"})
     assert "Attached 3 selected" in result.text
-    for page in (result, live.get("/settings")):
+    for page in (result, live.get("/settings/general")):
         assert 'id="alias-GITHUB-rock-1"' not in page.text and "Robin" in page.text and "Paris" in page.text
     assert conn.execute("SELECT count(DISTINCT person_id), count(*) FROM person_alias").fetchone()[:] == (2, 3)
 
@@ -237,6 +237,7 @@ def test_timeline_uses_only_wbs_and_clears_after_its_removal(live, conn):
     post(live, "/feeds/docs/run")
     for view in ("table", "chart"):
         page = live.get(f"/timeline?view={view}").text
+        page = page[page.index("<main"):]  # the project menu in the toolbar names every project's next gate
         assert "Sign-in flow" in page and "G1" in page
         assert "MANUALGATE" not in page and "Hand-only item" not in page
     git(live.repo, "mv", "plan/wbs.csv", "plan/schedule.csv")

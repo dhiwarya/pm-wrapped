@@ -1,13 +1,17 @@
 """Pages, actions and the guard (Design §6, §9; Part 2 §7; Part 3 §11-6)."""
 
 import re
+from datetime import timedelta
+
+import pytest
 
 from pmd.config import Config
-from pmd.data import hand
+from pmd.data import hand, run as records
+from pmd.run.controller import feed
 from pmd.web import guard
 from pmd.web.app import safe_back, with_query
 
-from .conftest import ORIGIN, post
+from .conftest import NOW, ORIGIN, post
 
 
 def add_project(client, key="ALPHA", name="Alpha launch"):
@@ -16,11 +20,20 @@ def add_project(client, key="ALPHA", name="Alpha launch"):
 
 # ------------------------------------------------------------------ guard
 
-def test_get_pages_carry_security_headers(client):
-    r = client.get("/")
-    assert r.status_code == 200
-    assert "script-src 'self'" in r.headers["content-security-policy"]
-    assert r.headers["x-frame-options"] == "DENY"
+PAGES = ("/", "/pulls", "/timeline", "/units", "/people", "/settings/project", "/settings/agent",
+         "/settings/schedules", "/settings/general", "/projects/new", "/changes")
+
+
+@pytest.mark.parametrize("path", PAGES)
+def test_pages_carry_security_headers_and_use_system_fonts(client, path):
+    response = client.get(path)
+    assert response.status_code == 200
+    assert response.headers["content-security-policy"] == guard.CSP
+    assert response.headers["x-frame-options"] == "DENY"
+    assert "set-cookie" not in response.headers
+    assert "fonts.googleapis.com" not in response.text
+    assert not re.search(r'\.(?:woff2?|ttf|otf)\b', response.text)
+    assert all(re.match(r'<script\b[^>]*\bsrc=', tag) for tag in re.findall(r'<script\b[^>]*>', response.text))
 
 
 def test_post_without_own_header_is_refused(client):
@@ -132,9 +145,9 @@ def test_archive_hides_project_and_settings_restores_it(client):
     add_project(client)
     post(client, "/p/ALPHA/state", {"state": "ARCHIVED"})
     assert "Alpha launch" not in client.get("/").text
-    settings = client.get("/settings").text
+    settings = client.get("/settings/general").text
     assert "Alpha launch" in settings
-    post(client, "/p/ALPHA/state", {"state": "ACTIVE", "back": "/settings"})
+    post(client, "/p/ALPHA/state", {"state": "ACTIVE", "back": "/settings/general"})
     assert "Alpha launch" in client.get("/").text
 
 
@@ -164,11 +177,159 @@ def test_time_zone_setting(client):
     assert "Time zone saved." in r.text and "Tuesday 24 November 2026" in r.text
 
 
-def test_static_font_is_served_locally(client):
+def test_no_font_is_loaded_by_stylesheet(client):
     css = client.get("/static/pmd.css").text
-    assert "fonts/bricolage-grotesque-latin-wght.woff2" in css and "googleapis" not in css
-    assert client.get("/static/fonts/bricolage-grotesque-latin-wght.woff2").status_code == 200
-    assert "googleapis" not in client.get("/").text
+    assert "system-ui" in css and "@font-face" not in css and "fonts.googleapis.com" not in css
+
+
+def test_sidebar_marks_current_page(client):
+    for path in ("/", "/pulls", "/timeline", "/units", "/people", "/settings/project"):
+        sidebar = client.get(path).text.split('<aside class="side"', 1)[1].split('</aside>', 1)[0]
+        assert re.findall(r'<a href="([^"]*)" aria-current="page">', sidebar) == [path]
+        assert "My work" in sidebar and "PM work" in sidebar
+        assert 'href="/changes"' not in sidebar and 'href="/runs"' not in sidebar
+
+
+def test_project_scope_filters_today_and_pull_requests(client, conn):
+    run_id = records.start_run(conn, "HAND", "", True, NOW)
+    snap = records.insert(conn, "snapshot", {"run_id": run_id, "created_at": records.stamp(NOW)})
+    for number, (key, name) in enumerate((("ALPHA", "Alpha launch"), ("BETA", "Beta rollout")), 1):
+        project = hand.create_project(conn, key, name)
+        repo = f"https://github.com/pmd-test-fixtures/mock-{key.lower()}"
+        source = hand.add_source(conn, project, repo)
+        records.insert(conn, "pr_state", {"snapshot_id": snap, "project_id": project, "source_id": source,
+                       "number": number, "state": "OPEN", "title": f"Mock PR {key}", "src_url": f"{repo}/pull/{number}"})
+        records.insert(conn, "change", {"snapshot_id": snap, "project_id": project, "grp": "hand",
+                       "subject_type": "project", "subject_key": f"Mock change {key}", "kind": "name", "change": "CHANGED"})
+    records.end_run(conn, run_id, "OK")
+    records.publish(conn, snap)
+
+    for path, first, second in (("/", "<h2><a href=\"/p/ALPHA\">Alpha launch</a></h2>", "<h2><a href=\"/p/BETA\">Beta rollout</a></h2>"),
+                                ("/pulls", "Mock PR ALPHA", "Mock PR BETA")):
+        all_projects = client.get(path).text
+        unknown = client.get(path + "?p=UNKNOWN").text
+        scoped = client.get(path + "?p=ALPHA").text
+        assert first in all_projects and second in all_projects
+        assert first in unknown and second in unknown
+        assert first in scoped and second not in scoped
+        assert 'data-project-scope="ALPHA"' in scoped and 'aria-label="1 open pull request"' in scoped
+        assert 'data-project-scope=""' in unknown
+    today = client.get("/?p=BETA").text
+    assert "Since yesterday" in today and "Mock change BETA" in today and "Mock change ALPHA" not in today
+
+
+def test_project_scope_selects_timeline_units_and_people(client, conn):
+    run_id = records.start_run(conn, "HAND", "", True, NOW)
+    snap = records.insert(conn, "snapshot", {"run_id": run_id, "created_at": records.stamp(NOW)})
+    for key in ("ALPHA", "BETA"):
+        project = hand.create_project(conn, key, f"Project {key}")
+        hand.set_project_team(conn, project, f"Person {key}")
+        source = hand.add_source(conn, project, f"https://github.com/pmd-test-fixtures/mock-{key.lower()}")
+        conn.execute("UPDATE project_setting SET wbs_source_id = ?, wbs_path = 'WBS.csv' WHERE project_id = ?", (source, project))
+        records.insert(conn, "task_state", {"snapshot_id": snap, "project_id": project, "key": "T1", "title": f"Task {key}",
+                       "start": "2026-11-20", "finish": "2026-11-28", "status": "IN_PROGRESS", "src_source_id": source, "src_path": "WBS.csv"})
+        records.insert(conn, "fact", {"snapshot_id": snap, "project_id": project, "subject_type": "UNIT",
+                       "subject_key": f"Unit {key}", "kind": "unit.exists", "src_path": "aidlc-state.md"})
+    records.end_run(conn, run_id, "OK")
+    records.publish(conn, snap)
+
+    for path, label in (("/timeline", "Task"), ("/units", "Unit"), ("/people", "Person")):
+        scoped = client.get(path + "?p=BETA").text
+        assert f"{label} BETA" in scoped and f"{label} ALPHA" not in scoped
+    timeline = client.get("/timeline?p=BETA").text.split('<svg class="timeline"', 1)[1].split("</svg>", 1)[0]
+    assert 'class="today-line"' in timeline and 'class="bar-progress"' in timeline and "fill=" not in timeline
+
+
+def test_today_includes_the_digest_and_links_to_the_story_and_earlier_days(client, config, conn):
+    hand.create_project(conn, "ALPHA", "Alpha launch")
+    for day in (NOW - timedelta(days=1), NOW):
+        assert feed(config, "digest", now=day, trigger="hand").result == "OK"
+    today = client.get("/").text.split('id="since-yesterday"', 1)[1]
+    assert "PMD digest · 2026-11-24" in today and 'href="/story/2026-11-24"' in today
+    assert 'href="/changes/2026-11-23"' in today
+    earlier = client.get("/changes/2026-11-23")
+    assert earlier.status_code == 200 and "PMD digest · 2026-11-23" in earlier.text
+    story = client.get("/story/2026-11-24")
+    assert story.status_code == 200 and 'class="tile slide story-card' in story.text
+    assert earlier.headers["content-security-policy"] == story.headers["content-security-policy"] == guard.CSP
+
+
+def test_settings_tabs_and_legacy_routes(client):
+    add_project(client)
+    add_project(client, "BETA", "Beta rollout")
+    settings = client.get("/settings?p=BETA", follow_redirects=False)
+    assert settings.status_code == 303 and settings.headers["location"] == "/settings/project?p=BETA"
+    for tab, content in (("project", "Edit project"), ("agent", "Agent settings arrive with the agent."),
+                         ("schedules", "Rebuild baseline"), ("general", "Holidays for all projects")):
+        page = client.get(f"/settings/{tab}?p=BETA").text
+        assert f'href="/settings/{tab}?p=BETA" aria-current="page"' in page
+        assert content in page
+    assert "All projects is selected; showing Alpha launch" in client.get("/settings/project").text
+    legacy = client.get("/p/BETA?tab=sources").text
+    assert 'href="/settings/project" aria-current="page"' in legacy
+    assert "Beta rollout" in legacy and "Look for new setup" in legacy
+    runs = client.get("/runs?p=BETA", follow_redirects=False)
+    assert runs.status_code == 303 and runs.headers["location"] == "/settings/schedules?p=BETA"
+
+
+def test_schedule_form_validates_and_saves_atomically(client, conn):
+    form = {"work_hours": "08:30-19:15", "feed.pulls.every_minutes": "5", "feed.issues.every_minutes": "1440",
+            "feed.docs.every_minutes": "60", "feed.prose.every_minutes": "120", "feed.health.at": "00:00",
+            "feed.digest.at": "23:59", "feed.pulls.enabled": "1"}
+    for key, value, error in (("feed.pulls.every_minutes", "4", "5 to 1440 minutes"),
+                              ("feed.issues.every_minutes", "1441", "5 to 1440 minutes"),
+                              ("feed.health.at", "24:00", "00:00 to 23:59"),
+                              ("work_hours", "09:00–18:00", "HH:MM-HH:MM"),
+                              ("work_hours", "20:00-08:00", "must be before the end")):
+        result = post(client, "/settings/schedules", {**form, key: value})
+        assert error in result.text
+        assert hand.get_setting(conn, "work_hours") is None
+        assert hand.get_setting(conn, "feed.pulls.every_minutes") is None
+    result = post(client, "/settings/schedules", form)
+    assert "Schedules saved." in result.text and 'value="08:30-19:15"' in result.text
+    assert all(hand.get_setting(conn, key) == value for key, value in form.items())
+    assert hand.get_setting(conn, "feed.issues.enabled") == "0"
+
+
+def test_schedules_starts_scoped_reads_and_baseline(client, conn, monkeypatch):
+    hand.create_project(conn, "ALPHA", "Alpha launch")
+    hand.create_project(conn, "BETA", "Beta rollout")
+    baseline = records.start_run(conn, "HAND", "BETA", True, NOW - timedelta(minutes=4))
+    conn.execute("UPDATE run SET result = 'OK', ended_at = ?, model_cost = 2.10 WHERE id = ?", (records.stamp(NOW), baseline))
+    spawned = []
+    monkeypatch.setattr(client.app.state, "spawn", spawned.append)
+    page = client.get("/settings/schedules?p=BETA").text
+    assert "Last baseline" in page and "4 min 00 s" in page and "The last baseline cost $2.10" in page
+    assert 'action="/feeds/docs/run"' in page and 'action="/settings/schedules/baseline"' in page
+    read = post(client, "/feeds/docs/run?p=BETA")
+    rebuild = post(client, "/settings/schedules/baseline?p=BETA", {"project": "BETA"})
+    assert spawned == [["feed", "docs", "--trigger", "hand", "--project", "BETA"], ["baseline", "--project", "BETA"]]
+    for result in (read, rebuild):
+        assert result.url.path == "/settings/schedules" and result.url.params["p"] == "BETA"
+        assert "Run started" in result.text
+    detail = client.get(f"/runs/{baseline}")
+    assert detail.status_code == 200 and detail.headers["content-security-policy"] == guard.CSP
+    assert "Baseline · hand" in detail.text
+
+
+def test_freshness_uses_success_and_enabled_failures(client, conn):
+    def finish(feed, result, minutes):
+        start = NOW + timedelta(minutes=minutes - 1)
+        run_id = records.start_run(conn, "SCHEDULE", "", False, start, feed=feed)
+        conn.execute("UPDATE run SET result = ?, ended_at = ? WHERE id = ?",
+                     (result, records.stamp(start + timedelta(minutes=1)), run_id))
+
+    finish("DOCS", "OK", 45)
+    finish("PULLS", "OK", 30)
+    assert "Up to date · 09:45" in client.get("/").text
+    finish("DOCS", "FAILED", 50)
+    assert "1 feed failed" in client.get("/").text
+    finish("PULLS", "FAILED", 51)
+    assert "2 feeds failed" in client.get("/").text
+    hand.set_setting(conn, "feed.pulls.enabled", "0")
+    assert "1 feed failed" in client.get("/").text
+    finish("DOCS", "OK", 55)
+    assert "Up to date · 09:55" in client.get("/").text
 
 
 def test_not_found_page(client):

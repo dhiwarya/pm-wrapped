@@ -4,41 +4,73 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{% block title %}pm·dash{% endblock %}</title>
-<script src="/static/theme.js"></script>
+<script src="/static/theme.js?v={{ asset_versions['theme.js'] }}"></script>
 <link rel="stylesheet" href="/static/pmd.css?v={{ asset_versions['pmd.css'] }}">
 <script src="/static/vendor/morphdom-2.7.8/morphdom-umd.min.js" defer></script>
 <script src="/static/pmd.js?v={{ asset_versions['pmd.js'] }}" defer></script>
 {% block head_extra %}{% endblock %}
 </head>
-<body>
-<div class="top">
-  <div class="wrap">
-    <a class="brand" href="/"><svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="11" cy="16" r="9" fill="#c9f23f"/><circle cx="21" cy="16" r="9" fill="#ff5aa5" style="mix-blend-mode:multiply"/></svg>pm·dash</a>
-    <nav class="nav" aria-label="Views">
-      <a href="/" {% if nav == "today" %}aria-current="page"{% endif %}>Today</a>
-      <a href="/pulls" {% if nav == "pulls" %}aria-current="page"{% endif %}>Pull requests</a>
-      <a href="/timeline" {% if nav == "timeline" %}aria-current="page"{% endif %}>Timeline</a>
-      <a href="/units" {% if nav == "units" %}aria-current="page"{% endif %}>Units</a>
-      <a href="/people" {% if nav == "people" %}aria-current="page"{% endif %}>People</a>
-      <a href="/changes" {% if nav == "changes" %}aria-current="page"{% endif %}>Changes</a>
-      <a href="/runs" {% if nav == "runs" %}aria-current="page"{% endif %}>Runs</a>
-      <a href="/settings" {% if nav == "settings" %}aria-current="page"{% endif %}>Settings</a>
+<body data-project-scope="{{ scope_key }}">
+{% from "_ui.html" import sticker %}
+{% macro page_link(key, href, icon, label, count=none) -%}
+<a href="{{ with_query(href, p=scope_key) }}"{% if nav == key or (key == "settings" and nav in ("project", "runs")) %} aria-current="page"{% endif %}>
+  <span class="ic" aria-hidden="true">{{ icon }}</span>{{ label }}{% if count is not none %}<span class="count" aria-label="{{ count }} open {{ plural(count, "pull request") }}">{{ count }}</span>{% endif %}
+</a>
+{%- endmacro %}
+<div class="app">
+  <aside class="side" id="page-sidebar">
+    <a class="brand" href="{{ with_query('/', p=scope_key) }}"><svg viewBox="0 0 32 32" aria-hidden="true"><rect x="3" y="3" width="26" height="26" rx="7" fill="var(--blue)"/><path d="M10 21V11h6a4 4 0 0 1 0 8h-6" stroke="#fff" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>PM Dash</a>
+    <nav class="nav" aria-label="Pages">
+      {{ page_link("today", "/", "☀︎", "Today") }}
+      <div class="sec">My work</div>
+      {{ page_link("pulls", "/pulls", "⇄", "Pull requests", pr_count) }}
+      {{ page_link("timeline", "/timeline", "▤", "Timeline") }}
+      <div class="sec">PM work</div>
+      {{ page_link("units", "/units", "◫", "Units") }}
+      {{ page_link("people", "/people", "◍", "People") }}
+      <div class="nav-foot">{{ page_link("settings", "/settings/project", "⚙︎", "Settings") }}</div>
     </nav>
-    <span class="spacer"></span>
-    {% if head %}<a class="snap" href="/runs"><span class="sticker xs {{ head.result.cls }}"><i aria-hidden="true">{{ head.result.icon }}</i>{% if head.running %}Running{% elif head.run %}Run {{ head.result.word }}{% else %}No run yet{% endif %}</span>{% if head.snapshot %}snapshot {{ head.snap_when }}{% elif not head.linked %}kept by hand{% endif %}</a>
-    {% if head.linked %}<form method="post" action="/run" class="inline-form"><button class="btn" type="submit" {% if head.running %}disabled{% endif %}>Run now</button></form>{% endif %}{% endif %}
-    <a class="btn" href="/projects/new" {% if nav == "new" %}aria-current="page"{% endif %}>Add project</a>
-    <button class="btn icon" type="button" data-theme-toggle title="Switch light and dark" aria-label="Switch light and dark">◐</button>
+  </aside>
+  <div class="content">
+    <header class="top" id="page-toolbar">
+      <div class="wrap">
+        {% set path = {"today": "Today", "pulls": "My work / Pull requests", "timeline": "Timeline", "units": "PM work / Units", "people": "PM work / People", "changes": "Today / Changes", "runs": "Settings / Schedules / Run", "project": "Settings / Project / Onboarding", "new": "Add project"} %}
+        <span class="crumb">{{ "Settings / " ~ settings_tab|capitalize if settings_tab else path.get(nav, "PM Dash") }}{% if nav == "runs" %} {{ selected.id }}{% endif %}</span>
+        <span class="spacer"></span>
+        <div class="pwrap">
+          <button type="button" class="btn pbtn" id="project-picker" aria-expanded="false" aria-controls="project-menu"><i class="project-dot {{ COLOUR_TILE[scope.colour] if scope else 'all' }}" aria-hidden="true"></i><span>{{ scope.name if scope else "All projects" }}</span><span aria-hidden="true">⌄</span></button>
+          <nav class="pmenu" id="project-menu" aria-label="Project menu" hidden>
+            <a href="{{ scope_url }}" data-project-choice=""{% if not scope %} aria-current="true"{% endif %}><i class="project-dot all" aria-hidden="true"></i>All projects</a>
+            {% for option in project_options %}
+            {% set item = option.row %}
+            <a href="{{ with_query(scope_url, p=item.key) }}" data-project-choice="{{ item.key }}"{% if item.key == scope_key %} aria-current="true"{% endif %}>
+              <i class="project-dot {{ COLOUR_TILE[item.colour] }}" aria-hidden="true"></i>{{ item.name }}<small>{{ option.note }}</small>
+            </a>
+            {% endfor %}
+            <hr>
+            <a href="{{ with_query('/projects/new', p=scope_key) }}">Add project…</a>
+            <a href="{{ with_query('/settings/project', p=scope_key) }}">Settings of this project…</a>
+          </nav>
+        </div>
+        <a class="freshness" href="{{ with_query('/settings/schedules', p=scope_key) }}">{{ sticker(freshness) }}</a>
+        <a class="btn" href="{{ with_query('/projects/new', p=scope_key) }}">Add project</a>
+        <button class="btn icon" type="button" data-theme-toggle title="Switch light and dark" aria-label="Switch light and dark">◐</button>
+      </div>
+    </header>
+    <div class="stale" id="stale-banner" role="alert"{% if not head.stale %} hidden{% endif %}>
+      {% if head.stale %}<div class="wrap">✕ <b>Showing an old snapshot{% if head.stale.age %} from {{ head.stale.age }}{% endif %}.</b> {{ head.stale.reason }} <a href="{{ with_query('/settings/schedules', p=scope_key) }}">See the schedules</a></div>{% endif %}
+    </div>
+    {% if msg %}<div class="flash ok" role="status"><div class="wrap">✓ {{ msg }}</div></div>{% endif %}
+    {% if err %}<div class="flash err" role="alert"><div class="wrap">✕ {{ err }}</div></div>{% endif %}
+    <div class="flash err" role="alert" id="net-error" hidden><div class="wrap"></div></div>
+    <div id="save-status" class="save-status" role="status" aria-live="polite"></div>
+    <main class="wrap">
+      <div class="view">
+      {% block main %}{% endblock %}
+      </div>
+    </main>
+    <footer class="foot"><div class="wrap">pm·dash {{ version }}</div></footer>
   </div>
 </div>
-{% if head and head.stale %}<div class="flash err" role="alert"><div class="wrap"><b>Showing an old snapshot{% if head.stale.age %} from {{ head.stale.age }}{% endif %}.</b> {{ head.stale.reason }} <a href="/runs">See the runs</a></div></div>{% endif %}
-{% if msg %}<div class="flash ok" role="status"><div class="wrap">✓ {{ msg }}</div></div>{% endif %}
-{% if err %}<div class="flash err" role="alert"><div class="wrap">✕ {{ err }}</div></div>{% endif %}
-<div class="flash err" role="alert" id="net-error" hidden><div class="wrap"></div></div>
-<div id="save-status" class="save-status" role="status" aria-live="polite"></div>
-<main class="wrap">
-{% block main %}{% endblock %}
-</main>
-<footer class="foot"><div class="wrap">pm·dash {{ version }}</div></footer>
 </body>
 </html>

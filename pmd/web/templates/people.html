@@ -16,8 +16,8 @@
 </details>
 {% endmacro %}
 {% block main %}
-<div class="vhead"><h1>People</h1>
-  {% if cards %}<div class="layout-switch" role="group" aria-label="People layout">
+<div class="vhead"><h1>People</h1>{% if scope %}<p>{{ scope.name }}</p>{% endif %}
+  {% if cards %}<div class="seg layout-switch" role="group" aria-label="People layout">
     <button type="button" class="btn" data-people-layout="grid" aria-pressed="true">Grid</button>
     <button type="button" class="btn" data-people-layout="rows" aria-pressed="false">Rows</button>
   </div>{% endif %}</div>
@@ -38,7 +38,7 @@
     {{ entries('tasks due in the next 5 working days', card.due) }}
   </details>{% endfor %}
 </div>
-{% else %}<section class="tile t-surface empty"><h2>No people yet</h2><p>Add a person in <a href="/settings">Settings</a>, or attach a name from the latest run below.</p></section>{% endif %}
+{% else %}<section class="tile t-surface empty"><h2>No people yet</h2>{% if scope %}<p>{{ scope.name }} has no team or recorded activity. <a href="/settings/project?p={{ scope.key }}&amp;tab=sources">Open project settings</a></p>{% else %}<p>Add a person in <a href="/settings/general">Settings</a>, or attach a name from the latest run below.</p>{% endif %}</section>{% endif %}
 <section id="unmatched-names" class="tile t-surface people-unmatched names-tile"><h2>Unmatched names</h2>
   {{ names(unmatched, people, "/people") }}
 </section>

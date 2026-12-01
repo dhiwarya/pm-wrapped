@@ -4,7 +4,7 @@
 {% block main %}
 <div class="vhead"><h1>Units</h1><p>{% if project %}{{ project.name }} · where each unit is in AI-DLC{% else %}AI-DLC projects only{% endif %}</p>
   <span class="spacer"></span>
-  {% if candidates|length > 1 %}
+  {% if not scope and candidates|length > 1 %}
   <form class="inline" method="get" action="/units"><label class="sr" for="up">Project</label>
     <select id="up" name="project">{% for c in candidates %}<option value="{{ c.key }}" {% if project and c.key == project.key %}selected{% endif %}>{{ c.name }}</option>{% endfor %}</select>
     <button class="btn" type="submit">Show</button></form>
@@ -12,7 +12,8 @@
 </div>
 {% if not project or not rows %}
 <section class="tile t-night empty"><div class="eyebrow">No units</div><h2>No AI-DLC project has been read yet.</h2>
-  <p>A project shows here when a run finds <code>aidlc-docs/aidlc-state.md</code> in one of its DOCS sources.</p></section>
+  {% if scope %}<p>{{ scope.name }} has no AI-DLC units in the current snapshot. <a href="/settings/project?p={{ scope.key }}&amp;tab=sources">Open project settings</a></p>
+  {% else %}<p>A project shows here when a run finds <code>aidlc-docs/aidlc-state.md</code> in one of its DOCS sources.</p>{% endif %}</section>
 {% else %}
 <div class="kpis">
   <div class="tile t-violet kpi"><div class="eyebrow">Units</div><div class="v" data-count="{{ rows|length }}">{{ rows|length }}</div><div class="l">read from aidlc-docs</div></div>
@@ -34,14 +35,14 @@
         <td>{{ r.lead }}</td>
         {% for c in r.cells %}
         <td class="c">
-          {% if c.state == "APPROVED" %}<span class="ucell a{% if c.flag %} flag{% endif %}" title="Approved · {{ c.src.label }}">✓</span>
-          {% elif c.state == "ARTIFACT_PRESENT" %}<span class="ucell w{% if c.flag %} flag{% endif %}" title="{% if c.flag %}The folders say this stage; the dashboard file says {{ c.flag.value.dashboard }} ({{ c.flag.value.dashboard_updated[:10] }}). {% endif %}In work · {{ c.src.label }}">◐</span>
-          {% else %}<span class="ucell n" title="Not started">·</span>{% endif %}
+          {% if c.state == "APPROVED" %}<span class="ucell a{% if c.flag %} flag{% endif %}" title="Approved · {{ c.src.label }}"><i aria-hidden="true">✓</i> Approved</span>
+          {% elif c.state == "ARTIFACT_PRESENT" %}<span class="ucell w{% if c.flag %} flag{% endif %}" title="{% if c.flag %}The folders say this stage; the dashboard file says {{ c.flag.value.dashboard }} ({{ c.flag.value.dashboard_updated[:10] }}). {% endif %}In work · {{ c.src.label }}"><i aria-hidden="true">◐</i> In work</span>
+          {% else %}<span class="ucell n" title="Not started"><i aria-hidden="true">○</i> Not started</span>{% endif %}
         </td>
         {% endfor %}
         <td class="r num">{{ r.prs or "" }}</td>
         <td class="num">{% if r.plan %}<span class="bar"><span style="width:{{ (100 * r.plan.done / r.plan.total)|round|int }}%"></span></span>{{ r.plan.done }} / {{ r.plan.total }}{% else %}<span class="d">no plan yet</span>{% endif %}</td>
-        <td class="r">{% if r.blockers %}<span class="sticker xs crit"><i aria-hidden="true">!</i>{{ r.blockers }}</span>{% endif %}</td>
+        <td class="r">{% if r.blockers %}<span class="sticker xs crit"><i aria-hidden="true">!</i>{{ r.blockers }} {{ plural(r.blockers, "blocker") }}</span>{% endif %}</td>
       </tr>
     {% endfor %}
     </tbody>
