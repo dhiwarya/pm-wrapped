@@ -100,6 +100,47 @@ def test_baseline_and_feeds_publish_work_and_links(conn, source):
         assert len(logged) == conn.execute("SELECT count(*) FROM request_log WHERE run_id = ?", (outcome.run_id,)).fetchone()[0]
 
 
+def test_feeds_keep_fetched_comments_with_github_comment_counts(conn, source):
+    mock, run, _, _ = source
+    answers = mock["github_answers"]
+    # Give the comments references that do not overlap with links from the PR body.
+    mock["pulls"][0]["pr"]["body"] = answers[ROOT + "/pulls/12"][0]["body"] = "Closes #1"
+    answers[ROOT + "/issues/1/comments"][0][0]["body"] = "Tracked in #2."
+    answers[ROOT + "/pulls/12/comments"][0][0]["body"] = "Can this be clearer? See #4."
+    issue_url = f"https://github.com/{REPO}/issues/1#issuecomment-43"
+    pr_url = f"https://github.com/{REPO}/pull/12"
+    expected_events = {
+        ("ISSUE", 1): {("COMMENT", "comments:43", issue_url)},
+        ("PR", 12): {("COMMENT", "comments:41", pr_url + "#issuecomment-41"),
+                     ("REVIEW_COMMENT", "review_comments:42", pr_url + "#discussion_r42")},
+    }
+    expected_links = {
+        ("ISSUE", 1, "ISSUE", 2, issue_url),
+        ("PR", 12, "ISSUE", 2, pr_url + "#issuecomment-41"),
+        ("PR", 12, "ISSUE", 4, pr_url + "#discussion_r42"),
+    }
+
+    for minute in (0, 30):
+        run("issues", minute)
+        pulls = run("pulls", minute + 15)
+        saved = {(r["part"], r["number"]): json.loads(r["payload"]) for r in rows(conn, "github_input", pulls.snapshot_id)}
+        assert saved["ISSUES", 2]["comments"] == 2
+        non_owner_pr = saved["PULLS", 13]
+        assert (non_owner_pr["pr"]["comments"], non_owner_pr["pr"]["review_comments"]) == (2, 3)
+        assert not {"comments", "review_comments"} & non_owner_pr.keys()
+        for (kind, number), expected in expected_events.items():
+            detail = work.work_item_detail(conn, "demo", kind, number)
+            assert {(e["kind"], e["github_id"], e["url"]) for e in detail["events"]
+                    if e["kind"] in ("COMMENT", "REVIEW_COMMENT")} == expected
+        assert expected_links <= {
+            (r["from_kind"], r["from_number"], r["to_kind"], r["to_number"], r["src_url"])
+            for r in rows(conn, "link", pulls.snapshot_id) if r["kind"] == "REFERENCES"
+        }
+        # Later comment polls return only changes since the previous observation.
+        for path in ("/issues/1/comments", "/issues/12/comments", "/pulls/12/comments"):
+            answers[ROOT + path] = ([], None)
+
+
 def test_escalation_stales_on_deleted_input_and_work_remains_after_close(conn, source):
     mock, run, _, _ = source
     run()
@@ -131,7 +172,8 @@ def test_escalation_stales_on_deleted_input_and_work_remains_after_close(conn, s
 def test_needs_you_counts_each_category(conn, source):
     mock, run, _, gate = source
     new_pr = {**mock["pulls"][0]["pr"], "number": 19, "html_url": f"https://github.com/{REPO}/pull/19",
-              "requested_reviewers": [], "head": {"sha": "next", "ref": "topic"}, "body": ""}
+              "requested_reviewers": [], "head": {"sha": "next", "ref": "topic"}, "body": "",
+              "comments": 0, "review_comments": 0}
     review = {"id": 55, "state": "APPROVED", "commit_id": "next", "user": {"login": "bayu-dev"}}
     mock["pulls"].append({"pr": new_pr, "reviews": [review], "requests": [], "checks": "PASSING"})
     mock["checks"] = [{"status": "completed", "conclusion": "success"}]

@@ -94,7 +94,7 @@ def setup_linked(conn, monkeypatch):
             return httpx.Response(200, json=[entry["pr"] for entry in mock["pulls"]
                                               if entry["pr"]["state"] == request.url.params["state"]])
         if path.endswith("/issues"):
-            return httpx.Response(200, json=[{"number": 1, "title": mock["issue"], "state": "open",
+            return httpx.Response(200, json=[{"number": 1, "title": mock["issue"], "state": "open", "comments": 0,
                                              "html_url": "https://github.com/example-fixtures/demo/issues/1",
                                              "updated_at": "2026-11-25T02:01:00Z"}])
         if path.endswith("/timeline"):

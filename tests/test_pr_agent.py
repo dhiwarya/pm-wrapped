@@ -66,6 +66,7 @@ class AgentFixture:
         self.comments = []
         self.pr = {
             "number": 12, "title": "Fixture", "body": "Change the example result", "state": "open",
+            "comments": 0, "review_comments": 0,
             "user": {"login": "fixture-owner"}, "head": {"ref": BRANCH, "sha": self.sha, "repo": {"full_name": REPO}},
             "base": {"ref": "main", "repo": {"full_name": REPO}}, "html_url": PR_URL,
             "mergeable": True, "mergeable_state": "clean", "created_at": STAMP, "updated_at": STAMP,
@@ -82,7 +83,7 @@ class AgentFixture:
 
     def payload(self):
         head = dict(self.pr["head"], sha=self.current_head())
-        return dict(pr=dict(self.pr, head=head), review_comments=self.comments)
+        return dict(pr=dict(self.pr, head=head, review_comments=len(self.comments)), review_comments=self.comments)
 
     def current_head(self):
         return git(self.remote, "rev-parse", "refs/heads/" + self.pr["head"]["ref"]).strip() if self.remote else self.sha
@@ -226,7 +227,7 @@ def test_write_client_only_permits_named_requests(agent):
 def test_draft_writer_requires_owner_issue_prefix_and_closes(agent):
     owners, _ = work.owner_logins(agent.conn)
     source = agent.conn.execute("SELECT * FROM source WHERE id = ?", (agent.sid,)).fetchone()
-    issue = dict(user={"login": "fixture-reviewer"}, assignees=[{"login": "fixture-owner"}])
+    issue = dict(user={"login": "fixture-reviewer"}, assignees=[{"login": "fixture-owner"}], comments=0)
     work.update_item(agent.conn, source, dict(number=7, title="Issue", src_url="", state="OPEN"),
                      issue, "ISSUE", owners, [], STAMP)
     item_id = agent.conn.execute("SELECT id FROM work_item WHERE kind = 'ISSUE'").fetchone()[0]

@@ -8,7 +8,7 @@ from datetime import date
 from difflib import SequenceMatcher
 from pathlib import Path
 
-from ..adapters import file_ref, object_ref
+from ..adapters import file_ref, object_list, object_ref
 from ..sources import git
 from . import quote
 
@@ -110,7 +110,7 @@ def github_inputs(root: Path, source_id: int, previous: str, *, part: str):
         pr = entry["pr"]
         if previous or pr.get("state") == "open":
             yield from parts(pr, "PR", pr["number"], pr.get("updated_at", ""), ("title", "body"))
-            for review in entry.get("reviews", []):
+            for review in object_list(entry.get("reviews")):
                 yield from parts(review, "REVIEW", pr["number"], review.get("submitted_at", ""), ("body",))
     for issue in saved("issues") if part == "ISSUES" else ():
         yield from parts(issue, "ISSUE", issue["number"], issue.get("updated_at", ""), ("title", "body"))

@@ -7,7 +7,7 @@ import re
 from collections import defaultdict
 from itertools import combinations
 
-from . import Result, object_ref
+from . import Result, object_list, object_ref
 from .github import branch_pattern_regex, unit_of_branch
 
 REPO = r"[\w.-]+/[\w.-]+"
@@ -150,8 +150,9 @@ def extract(items, sources, projects, facts=()):
         raw = payload["pr"] if kind == "PR" else payload
         ref = cite(key)
         texts(key, raw.get("body") or "", ref, pr_body=kind == "PR", body=True)
-        for comment in (*payload.get("comments", ()), *payload.get("review_comments", ()), *payload.get("reviews", ())):
-            texts(key, comment.get("body") or "", cite(key, comment.get("html_url") or ""))
+        for field in ("comments", "review_comments", "reviews"):
+            for comment in object_list(payload.get(field)):
+                texts(key, comment.get("body") or "", cite(key, comment.get("html_url") or ""))
         for event in sorted(payload.get("timeline", ()), key=lambda e: (e.get("created_at") or "", e.get("id") or 0)):
             event_kind = event.get("event")
             if event_kind not in ("connected", "disconnected", "cross-referenced"):

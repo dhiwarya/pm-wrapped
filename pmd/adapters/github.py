@@ -6,7 +6,7 @@ import json
 import re
 from pathlib import Path
 
-from . import Result, object_ref
+from . import Result, object_list, object_ref
 
 REVIEW_STATES = {"APPROVED": "APPROVED", "CHANGES_REQUESTED": "CHANGES_REQUESTED", "COMMENTED": "COMMENTED", "DISMISSED": "DISMISSED"}
 
@@ -58,7 +58,7 @@ def extract(folder: Path, *, source_id: int, project_id: int, snapshot_id: int, 
         unit = unit_of_branch(head, patterns)
         # The newest review of each reviewer counts; requested reviewers with no review are PENDING.
         newest: dict[str, dict] = {}
-        for review in sorted(entry.get("reviews", []), key=lambda r: r.get("submitted_at") or ""):
+        for review in sorted(object_list(entry.get("reviews")), key=lambda r: r.get("submitted_at") or ""):
             login = ((review.get("user") or {}).get("login") or "").lower()
             if login and review.get("state") in REVIEW_STATES:
                 if review["state"] == "COMMENTED" and login in newest:

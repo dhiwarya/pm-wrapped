@@ -1,12 +1,13 @@
 """Inputs for applying a batch of review feedback to an owner PR."""
 
+from ...adapters import object_list
 from ...model import editor
 
 TASK = "Apply the trusted review input within this PR's scope. Account for every input."
 
 
 def inputs(tree, payload, events):
-    comments = {f"review_comments:{comment['id']}": comment for comment in payload.get("review_comments", ())}
+    comments = {f"review_comments:{comment['id']}": comment for comment in object_list(payload.get("review_comments"))}
     events = [dict(event=str(e["id"]), author=e["actor_raw"], kind=e["kind"], body=e["body"],
                    path=e["path"], line=e["line"], url=e["url"],
                    in_reply_to=comments.get(e["github_id"], {}).get("in_reply_to_id"))

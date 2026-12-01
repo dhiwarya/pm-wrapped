@@ -41,3 +41,8 @@ def file_ref(source_id: int, commit: str, path: str, line_from: int | None = Non
 
 def object_ref(source_id: int, kind: str, number: int, url: str) -> dict:
     return {"src_source_id": source_id, "src_object": kind, "src_number": number, "src_url": url}
+
+
+def object_list(value: object) -> list[dict] | tuple[()]:
+    """Use fetched GitHub objects and ignore counts or missing values."""
+    return value if isinstance(value, list) and all(isinstance(item, dict) for item in value) else ()

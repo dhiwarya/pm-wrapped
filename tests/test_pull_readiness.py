@@ -46,7 +46,7 @@ def test_readiness(changes, label, reason):
 ])
 def test_advisory_uses_current_effective_reviews(tmp_path, fields, reviews, label):
     pr = {"number": 1, "state": "open", "user": {"login": "author"}, "head": {"sha": "head"},
-          "mergeable": True, "mergeable_state": "clean", **fields}
+          "comments": 0, "review_comments": 0, "mergeable": True, "mergeable_state": "clean", **fields}
     entry = {"pr": pr, "checks": "PASSING", "reviews": [
         {"state": state, "user": {"login": login}, "commit_id": commit} for login, state, commit in reviews]}
     (tmp_path / "pulls.json").write_text(json.dumps([entry]))
@@ -82,7 +82,8 @@ def test_checks_use_combined_status_and_all_check_pages(conclusions, combined, e
 @pytest.mark.parametrize("branch_moved", [False, True])
 def test_pending_merge_calculation_rechecks_the_same_revision(tmp_path, branch_moved):
     detail_calls = 0
-    pr = {"number": 7, "head": {"sha": "initial"}, "base": {"sha": "base"}, "state": "open", "updated_at": "today"}
+    pr = {"number": 7, "head": {"sha": "initial"}, "base": {"sha": "base"}, "state": "open", "updated_at": "today",
+          "comments": 0, "review_comments": 0}
 
     def handler(request):
         nonlocal detail_calls

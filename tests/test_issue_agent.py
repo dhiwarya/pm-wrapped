@@ -41,7 +41,7 @@ def issue_feed(config, conn, monkeypatch):
         path.write_text(PLACEHOLDER, encoding="utf-8")
     person = {"login": "fixture-owner"}
     issue = dict(number=41, title="Adjust the example", body="Use the new value.", state="open", user=person,
-                 assignees=[person], html_url=ISSUE_URL, updated_at=NOW.isoformat())
+                 assignees=[person], html_url=ISSUE_URL, updated_at=NOW.isoformat(), comments=0)
     posts = []
     remote = {}
 
@@ -66,6 +66,7 @@ def issue_feed(config, conn, monkeypatch):
         sha = git(remote["path"], "rev-parse", f"refs/heads/{body['head']}").strip()
         return httpx.Response(201, json={
             "number": 55, "state": "open", "draft": True, "user": person, "title": body["title"],
+            "comments": 0, "review_comments": 0,
             "body": body["body"], "html_url": f"https://github.com/{REPO}/pull/55",
             "head": {"ref": body["head"], "sha": sha, "repo": {"full_name": REPO}},
             "base": {"ref": body["base"], "repo": {"full_name": REPO}},

@@ -125,18 +125,21 @@ def saved_pulls() -> list[dict]:
     """Saved GitHub answers for two open PRs and one merged PR, invented."""
     return [
         {"pr": {"number": 12, "title": "alpha: sign-in flow 1.001", "body": "", "state": "open", "draft": False, "merged_at": None,
+                "comments": 0, "review_comments": 0,
                 "html_url": "https://github.com/acme/widgets/pull/12", "user": {"login": "rani-p"},
                 "head": {"ref": "unit/alpha", "sha": "aaa"}, "base": {"ref": "dev"},
                 "created_at": "2026-11-16T03:00:00Z", "updated_at": "2026-11-24T03:00:00Z",
                 "requested_reviewers": [{"login": "bayu-dev"}]},
          "reviews": [], "requests": [{"login": "bayu-dev", "at": "2026-11-18T02:00:00Z"}], "checks": "FAILING"},
         {"pr": {"number": 13, "title": "beta: contract stubs", "body": "Part of 1.002", "state": "open", "draft": False, "merged_at": None,
+                "comments": 0, "review_comments": 0,
                 "html_url": "https://github.com/acme/widgets/pull/13", "user": {"login": "bayu-dev"},
                 "head": {"ref": "beta/stubs", "sha": "bbb"}, "base": {"ref": "dev"},
                 "created_at": "2026-11-20T03:00:00Z", "updated_at": "2026-11-24T05:00:00Z", "requested_reviewers": []},
          "reviews": [{"user": {"login": "rani-p"}, "state": "CHANGES_REQUESTED", "submitted_at": "2026-11-23T01:00:00Z",
                       "html_url": "https://github.com/acme/widgets/pull/13#r1"}], "requests": [], "checks": "PASSING"},
         {"pr": {"number": 9, "title": "runbook 1.003", "body": "", "state": "closed", "draft": False, "merged_at": "2026-11-22T00:00:00Z",
+                "comments": 0, "review_comments": 0,
                 "html_url": "https://github.com/acme/widgets/pull/9", "user": {"login": "rani-p"},
                 "head": {"ref": "unit/alpha-runbook", "sha": "ccc"}, "base": {"ref": "dev"},
                 "created_at": "2026-11-19T03:00:00Z", "updated_at": "2026-11-22T00:00:00Z", "requested_reviewers": []},
@@ -151,16 +154,17 @@ def saved_work(repo, pulls):
     mine, owed, _ = pulls
     mine["pr"]["body"] = "Closes #1\nDepends on #2\nSee #4 and https://github.com/synthetic-neighbour/untracked/issues/8"
     mine["pr"]["base"]["ref"] = owed["pr"]["head"]["ref"]
-    owed["pr"]["requested_reviewers"] = [{"login": "RANI-P"}]
+    mine["pr"].update(comments=1, review_comments=1)
+    owed["pr"].update(requested_reviewers=[{"login": "RANI-P"}], comments=2, review_comments=3)
     issues = [
-        {"number": number, "title": title, "body": body, "state": "open", "assignees": assignees,
+        {"number": number, "title": title, "body": body, "state": "open", "assignees": assignees, "comments": comments,
          "labels": [{"name": "pilot"}], "user": {"login": "bayu-dev"}, "html_url": f"{root}/issues/{number}",
          "updated_at": "2026-11-25T01:50:00Z"}
-        for number, title, body, assignees in (
-            (1, "Landing page", "", [{"login": "Rani-P"}]),
-            (2, "Release dependency", "", []),
-            (3, "Sub-issue for 1.001", "In unit/alpha", []),
-            (4, "Related work", "", []),
+        for number, title, body, assignees, comments in (
+            (1, "Landing page", "", [{"login": "Rani-P"}], 1),
+            (2, "Release dependency", "", [], 2),
+            (3, "Sub-issue for 1.001", "In unit/alpha", [], 0),
+            (4, "Related work", "", [], 0),
         )
     ]
     at = "2026-11-25T01:45:00Z"

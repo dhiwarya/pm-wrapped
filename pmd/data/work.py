@@ -8,6 +8,7 @@ from collections import defaultdict
 from datetime import UTC, date, datetime
 from urllib.parse import quote
 
+from ..adapters import object_list
 from ..adapters.links import endpoints, identity, item_url
 from ..sources.github import login, owner_issue, owner_pull, review_owed
 from ..work import state
@@ -292,7 +293,7 @@ def _observed_events(item, previous, payload, team, owners):
 
     if item["kind"] != "REVIEW_OWED":
         for field, kind in INPUT_FIELDS.items():
-            for raw in payload.get(field, ()):
+            for raw in object_list(payload.get(field)):
                 if raw.get("state") == "PENDING" or not raw.get("id"):
                     continue
                 yield event(f"{field}:{raw['id']}", kind, raw)
@@ -402,12 +403,14 @@ def update_item(conn, source, row, payload, kind, owners, reviews, at, *, closin
         "SELECT 1 FROM setting WHERE key = 'agent_paused' AND lower(value) IN ('1', 'true', 'on', 'yes')"
     ).fetchone() is not None)
     deleted = set(payload.get("deleted_inputs", ()))
-    if kind == "PR" and observed and "reviews" in payload:
-        reviews_seen = {f"reviews:{r['id']}" for r in payload["reviews"] if r.get("id") and r.get("state") != "DISMISSED"}
-        deleted.update(e["github_id"] for e in events if e["kind"] == "REVIEW" and e["github_id"] not in reviews_seen)
+    if kind == "PR" and observed:
+        observed_reviews = object_list(payload.get("reviews"))
+        if isinstance(observed_reviews, list):
+            reviews_seen = {f"reviews:{r['id']}" for r in observed_reviews if r.get("id") and r.get("state") != "DISMISSED"}
+            deleted.update(e["github_id"] for e in events if e["kind"] == "REVIEW" and e["github_id"] not in reviews_seen)
     if kind in ("PR", "ISSUE"):
         seen = {f"{field}:{raw['id']}" for field in ("comments", "review_comments")
-                for raw in payload.get(field, ()) if raw.get("id")}
+                for raw in object_list(payload.get(field)) if raw.get("id")}
         deleted.update(set(previous_details.get("deleted_inputs", ())) - seen)
         details["deleted_inputs"] = sorted(deleted)
     escalations = _stale_escalations(conn, item, item_id, events, deleted, control, closing_pr, at)

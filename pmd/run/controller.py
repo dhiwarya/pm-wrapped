@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from ..adapters import Result, aidlc, github as gh_adapter, links as link_adapter, wbs
+from ..adapters import Result, aidlc, github as gh_adapter, links as link_adapter, object_list, wbs
 from ..config import Config
 from ..data import db, retention, run as R, work as W
 from ..model import provider
@@ -525,10 +525,11 @@ def _github_inputs(conn, previous, snap, sid, part, objects):
             # Comment endpoints return a delta; timeline and sub-issues return the whole list.
             deleted = set(old.get("deleted_inputs", ())) | set(payload.get("deleted_inputs", ()))
             for field in ("comments", "review_comments"):
-                new = payload.get(field, ())
+                new = object_list(payload.get(field))
                 deleted -= {f"{field}:{c['id']}" for c in new if c.get("id")}
-                if new or field in old or field in payload:
-                    comments = {c.get("id") or c.get("html_url"): c for c in (*old.get(field, ()), *new)}
+                saved = object_list(old.get(field))
+                if isinstance(saved, list) or isinstance(new, list):
+                    comments = {c.get("id") or c.get("html_url"): c for c in (*saved, *new)}
                     payload[field] = [c for c in comments.values() if f"{field}:{c.get('id')}" not in deleted]
             if deleted:
                 payload["deleted_inputs"] = sorted(deleted)
