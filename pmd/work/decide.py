@@ -54,7 +54,7 @@ def pending_inputs(events, *, owners, dismissed, deleted):
             and event["body"].strip() and not event.get("agent_reply")]
 
 
-def blocked_before_action(*, kind, fork, stacked, events, attempts, budget):
+def blocked_before_action(*, kind, fork, stacked, events, attempts, budget, max_attempts=2):
     if fork:
         return "RULE", "R-W1 fork", "The pull request is from another repository."
     if stacked:
@@ -63,8 +63,8 @@ def blocked_before_action(*, kind, fork, stacked, events, attempts, budget):
         return "RULE", "R-W6 case 4", "An input came from outside the project team."
     if budget < 0.01:
         return "LIMIT", "R-W6 case 9", "The remaining action budget is below one cent."
-    if attempts >= 2:
-        return ("CHECKS" if kind == "FIX_CHECKS" else "UNSURE"), "R-W8", "Two attempts were used today."
+    if attempts >= max_attempts:
+        return ("CHECKS" if kind in ("FIX_CHECKS", "WORK_ISSUE") else "UNSURE"), "R-W8", "Today's attempt limit was reached."
     return None
 
 
@@ -80,7 +80,7 @@ def protected_path(path, extra=()):
     if not parts:
         return True
     name = parts[-1].lower()
-    return (bool(PROTECTED_DIRS.intersection(part.lower() for part in parts))
+    return (".pmd-input" in parts or bool(PROTECTED_DIRS.intersection(part.lower() for part in parts))
             or name in {file.lower() for file in EXCLUDED_NAMES}
             or name in CI_FILES or name in LOCK_FILES or name.endswith(".lock") or bool(SECRET_NAME.search(name))
             or any(fnmatch.fnmatchcase(path, pattern)

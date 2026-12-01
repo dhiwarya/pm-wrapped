@@ -227,6 +227,11 @@
     const confirmation = event.submitter?.dataset.confirm || form.dataset.confirm;
     if (confirmation && !window.confirm(confirmation)) return;
     const data = new FormData(form, event.submitter || undefined);
+    if (form.hasAttribute("data-agent-source") && ["ASK", "AUTO"].includes(data.get("mode"))) {
+      const mode = data.get("mode");
+      if (!window.confirm(`Save ${mode}? The agent may then push commits to your PR branches, post marked replies, and open draft PRs. It never merges.`)) return;
+      data.set("confirm", "1");
+    }
     try {
       if (form.dataset.batch) data.set("items", JSON.stringify(batchRows(form)));
       if (form.matches(".propform") && data.get("action") === "accept" && Object.keys(edits(form)).length)

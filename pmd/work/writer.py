@@ -1,8 +1,10 @@
 """The three GitHub HTTP writes allowed by Part 3 §11-3."""
 
 import json
+import os
 import re
 import stat
+from datetime import date
 from pathlib import Path
 
 import httpx
@@ -75,7 +77,9 @@ class GitHubWriter:
         path = f"/repos/{item['repository']}/{paths[operation]}"
         if not write_token_available(self._token_file.parent.parent):
             raise WriteRefused("GitHub write token is unavailable.")
-        token = self._token_file.read_text(encoding="utf-8").strip()
+        with self._token_file.open(encoding="utf-8") as stream:
+            version = work.token_version(os.fstat(stream.fileno()))
+            token = stream.read().strip()
         if not token:
             raise WriteRefused("GitHub write token is empty.")
         headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
@@ -92,6 +96,13 @@ class GitHubWriter:
                 raise PostError("GitHub write could not be reached.") from None
         work.log_request(self._conn, action_id=action_id, method="POST", host=API_HOST,
                          path=path, status=response.status_code)
+        if expiry := response.headers.get("github-authentication-token-expiration"):
+            try:
+                expires = date.fromisoformat(expiry[:10]).isoformat()
+                (self._token_file.parent.parent / "github-write-expiry.json").write_text(
+                    json.dumps(dict(version=version, expires=expires)), encoding="utf-8")
+            except (OSError, ValueError):
+                pass
         if response.status_code != 201:
             raise PostError(f"GitHub refused the write ({response.status_code}).")
         try:

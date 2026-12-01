@@ -360,18 +360,18 @@ def test_pulls_feed_invokes_work_after_snapshot_publication(config, conn, monkey
     mock, factory, _, _ = setup_linked(conn, monkeypatch)
     calls = []
 
-    def run_tick(db, settings, run_id, *, now, observed, github_factory):
+    def run_tick(db, settings, run_id, *, now, observed, github_factory, part, cycle):
         with exclusive(config.data_dir / "locks" / "snapshot.lock", "test the released snapshot lock"):
             assert db.execute("SELECT result FROM run WHERE id = ?", (run_id,)).fetchone()[0] == "OK"
             assert db.execute("SELECT 1 FROM current_snapshot").fetchone()
         assert settings == config and github_factory is factory
-        calls.append((run_id, {number for _, number in observed}))
+        calls.append((run_id, part, {number for _, number in observed}))
         return ""
 
     monkeypatch.setattr(loop, "run_tick", run_tick)
     result = controller.feed(config, "pulls", trigger="hand", now=WED, github_factory=factory)
     assert result.result == "OK"
-    assert calls == [(result.run_id, {entry["pr"]["number"] for entry in mock["pulls"]})]
+    assert calls == [(result.run_id, "PULLS", {entry["pr"]["number"] for entry in mock["pulls"]})]
 
 
 def test_digest_uses_pull_readiness_from_the_snapshot_it_freezes(config, conn, client, monkeypatch):

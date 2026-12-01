@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import stat
 from collections import defaultdict
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from urllib.parse import quote
 
 from ..adapters.links import endpoints, identity, item_url
@@ -15,7 +16,50 @@ from .db import transaction
 INPUT_FIELDS = {"reviews": "REVIEW", "review_comments": "REVIEW_COMMENT", "comments": "COMMENT"}
 ITEM_FIELDS = ("source_id", "kind", "number", "title", "url", "author_raw", "github_state", "draft", "base", "head",
                "head_sha", "merge_state", "checks_state", "review_state", "state", "turn", "turn_person_id", "checked_at", "details")
-WORK_WRITES = {"upsert_item", "insert_events", "replace_links", "log_request", "update_item", "mark_handled", "refresh_pr_turn"}
+WORK_WRITES = {"upsert_item", "insert_events", "replace_links", "log_request", "update_item", "mark_handled",
+               "refresh_pr_turn", "refresh_issue_turn"}
+INSTRUCTION_CHOICES = {"do it this way", "change it", "try again with", "change the plan", "raise today's limit to"}
+TEXT_CHOICES = {"PLAN": "change the plan", "CLOSE": "post it", "QUESTION": "send", "APPROVE_PUSH": "change it",
+                "CHECKS": "try again with", "LIMIT": "raise today's limit to"}
+
+
+def escalation_options(row):
+    return [option if isinstance(option, str) else option.get("label") or option.get("text") or option.get("choice")
+            for option in json.loads(row["options"])]
+
+
+def answer_choice(kind, choice):
+    if choice == "TEXT":
+        return TEXT_CHOICES.get(kind, "do it this way")
+    return choice.partition(":")[0].strip(" .…").lower().replace("’", "'").replace("_", " ")
+
+
+def dismissible_input(item, event, control):
+    details = item["details"] if isinstance(item["details"], dict) else json.loads(item["details"])
+    return (event["kind"] in INPUT_FIELDS.values() and not event["handled_by_action_id"]
+            and bool(event["body"].strip()) and str(event["id"]) not in control["dismissed"]
+            and event["github_id"] not in control["dismissed"]
+            and event["github_id"] not in details.get("deleted_inputs", ()))
+
+
+def token_version(info):
+    return [info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size]
+
+
+def write_token_status(data_dir):
+    try:
+        info = (data_dir / "secrets" / "github-write-token").lstat()
+    except OSError:
+        return "Missing"
+    if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600 or not info.st_size:
+        return "Missing"
+    try:
+        record = json.loads((data_dir / "github-write-expiry.json").read_text())
+        if record["version"] == token_version(info):
+            return f"Present · expires {date.fromisoformat(record['expires'])}"
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return "Present"
 
 
 def owner_logins(conn):
@@ -35,8 +79,9 @@ def _event_ids(escalation):
 
 def _open_escalations(conn, item_id):
     return [dict(row) for row in conn.execute(
-        "SELECT e.*, a.start_sha, a.kind AS action_kind, a.answers_event_ids FROM escalation e "
-        "LEFT JOIN agent_action a ON a.id = e.action_id WHERE e.work_item_id = ? AND e.state = 'OPEN' ORDER BY e.id",
+        "SELECT e.*, a.start_sha, a.kind AS action_kind, a.answers_event_ids, ea.at AS answered_at FROM escalation e "
+        "LEFT JOIN agent_action a ON a.id = e.action_id LEFT JOIN escalation_answer ea ON ea.escalation_id = e.id "
+        "WHERE e.work_item_id = ? AND e.state = 'OPEN' ORDER BY e.id",
         (item_id,),
     )]
 
@@ -203,6 +248,38 @@ def refresh_pr_turn(conn, item, *, at, mode):
                  (result.state, result.turn, turn_person, json.dumps(details), result.state, at, item["id"]))
 
 
+def _issue_turn(conn, item_id, row, escalations, closing, actions, control, mode):
+    outcome = conn.execute("""
+        SELECT e.kind, a.choice FROM escalation_answer a JOIN escalation e ON e.id = a.escalation_id
+        WHERE e.work_item_id = ? AND e.state = 'ANSWERED' AND e.kind IN ('PLAN', 'CLOSE', 'APPROVE_PUSH', 'RULE')
+        ORDER BY a.id DESC LIMIT 1
+    """, (item_id,)).fetchone()
+    choice = answer_choice(outcome["kind"], outcome["choice"]) if outcome else ""
+    latest = next((a for a in actions if a["kind"] in ("WORK_ISSUE", "PLAN_ISSUE")), None)
+    working = latest and latest["kind"] == "WORK_ISSUE" and latest["result"] in (None, "PREPARED", "PUSHED")
+    no_change = latest and latest["kind"] == "PLAN_ISSUE" and latest["result"] == "NO_CHANGE"
+    return state.issue_state(row, escalations=escalations, closing_pr=closing,
+                             in_work=choice in ("approve", "change the plan") or bool(working),
+                             not_for_agent=choice in ("not for agent", "not for the agent", "keep it open", "post it",
+                                                      "ignore this input", "drop it") or bool(no_change),
+                             control=dict(control, paused=control["paused"] or mode == "OFF"), mode=mode)
+
+
+def refresh_issue_turn(conn, item_id, *, at):
+    item = conn.execute("SELECT * FROM work_item WHERE id = ?", (item_id,)).fetchone()
+    details = json.loads(item["details"])
+    closing = state.State("DRAFT", "OWNER") if details.get("closing_pr") else None
+    actions = conn.execute("SELECT * FROM agent_action WHERE work_item_id = ? ORDER BY id DESC", (item_id,))
+    result = _issue_turn(conn, item_id, {"state": item["github_state"]}, _open_escalations(conn, item_id), closing,
+                         actions, agent_control(conn, item), _agent_mode(conn, item["source_id"]))
+    owner = setting(conn, "owner_person_id") if result.turn == "OWNER" else None
+    conn.execute("""
+        UPDATE work_item SET state = ?, turn = ?, turn_person_id = ?,
+          changed_at = CASE WHEN state <> ? THEN max(changed_at, ?) ELSE changed_at END
+        WHERE id = ?
+    """, (result.state, result.turn, owner, result.state, at, item_id))
+
+
 def _observed_events(item, previous, payload, team, owners):
     def event(github_id, kind, raw, *, body="", actor=None):
         actor = actor or raw.get("user") or raw.get("actor") or {}
@@ -265,11 +342,11 @@ def _stale_escalations(conn, item, item_id, events, deleted, control, closing_pr
             continue
         stale = (item["github_state"] != "OPEN" or control["owner_takes"] or not item["active"]
                  or bool(_event_ids(escalation) & removed)
-                 or ((kind == "APPROVE_PUSH" or escalation["action_kind"] == "RESOLVE_CONFLICT") and head
+                 or (item["kind"] == "PR" and (kind == "APPROVE_PUSH" or escalation["action_kind"] == "RESOLVE_CONFLICT") and head
                      and item["head_sha"] != head)
                  or ((kind == "CHECKS" or escalation["action_kind"] == "FIX_CHECKS") and item["checks_state"] == "PASSING")
                  or (escalation["action_kind"] == "RESOLVE_CONFLICT" and item["merge_state"] in ("CLEAN", "BLOCKED"))
-                 or (kind in ("PLAN", "CLOSE") and closing_pr is not None))
+                 or (item["kind"] == "ISSUE" and closing_pr is not None))
         if stale:
             conn.execute("UPDATE escalation SET state = 'STALE', closed_at = ? WHERE id = ?", (at, escalation["id"]))
             conn.execute("""
@@ -328,7 +405,7 @@ def update_item(conn, source, row, payload, kind, owners, reviews, at, *, closin
     if kind == "PR" and observed and "reviews" in payload:
         reviews_seen = {f"reviews:{r['id']}" for r in payload["reviews"] if r.get("id") and r.get("state") != "DISMISSED"}
         deleted.update(e["github_id"] for e in events if e["kind"] == "REVIEW" and e["github_id"] not in reviews_seen)
-    if kind == "PR":
+    if kind in ("PR", "ISSUE"):
         seen = {f"{field}:{raw['id']}" for field in ("comments", "review_comments")
                 for raw in payload.get(field, ()) if raw.get("id")}
         deleted.update(set(previous_details.get("deleted_inputs", ())) - seen)
@@ -337,18 +414,8 @@ def update_item(conn, source, row, payload, kind, owners, reviews, at, *, closin
     actions = [dict(a) for a in conn.execute("SELECT * FROM agent_action WHERE work_item_id = ? ORDER BY id DESC", (item_id,))]
     mode = _agent_mode(conn, source["id"])
     if is_issue:
-        outcome = conn.execute(
-            "SELECT a.choice FROM escalation_answer a JOIN escalation e ON e.id = a.escalation_id "
-            "WHERE e.work_item_id = ? AND e.kind = 'PLAN' AND e.state = 'ANSWERED' ORDER BY a.id DESC LIMIT 1",
-            (item_id,),
-        ).fetchone()
-        choice = outcome[0].upper().replace(" ", "_") if outcome else ""
-        work_action = next((a for a in actions if a["kind"] == "WORK_ISSUE"), None)
-        plan = next((a for a in actions if a["kind"] == "PLAN_ISSUE"), None)
-        classification = state.issue_state(row, escalations=escalations, closing_pr=closing_pr["classification"] if closing_pr else None,
-                                           in_work=choice == "APPROVE" or bool(work_action and not work_action["result"]),
-                                           not_for_agent=choice in ("NOT_FOR_AGENT", "NOT_FOR_THE_AGENT") or bool(plan and plan["result"] == "NO_CHANGE"),
-                                           control=control, mode=mode)
+        classification = _issue_turn(conn, item_id, row, escalations, closing_pr["classification"] if closing_pr else None,
+                                     actions, control, mode)
     elif kind == "PR":
         scoped = {**item, "id": item_id, "project_id": source["project_id"]}
         live = [e for e in agent_events(conn, scoped) if e["github_id"] not in deleted
@@ -395,6 +462,12 @@ def _item_list(conn, project_key, predicate):
     return {"items": [item for item in _items(conn, project_key, owners) if predicate(item)], "reason": reason}
 
 
+def visible_item(conn, item_id):
+    owners, _ = owner_logins(conn)
+    return next((item for item in _items(conn, None, owners)
+                 if item["id"] == item_id and item["kind"] in ("PR", "ISSUE")), None)
+
+
 def my_prs(conn, project_key=None):
     return _item_list(conn, project_key, lambda item: item["kind"] == "PR")
 
@@ -411,7 +484,7 @@ def waiting_on_others(conn, project_key=None):
     return _item_list(conn, project_key, lambda item: item["github_state"] == "OPEN" and item["turn"] == "REVIEWER")
 
 
-def needs_you(conn, project_key=None):
+def needs_you(conn, project_key=None, *, snapshot_id=None):
     owners, reason = owner_logins(conn)
     items = _items(conn, project_key, owners)
     escalations = [{"kind": "ESCALATION", "item": item, "escalation": escalation}
@@ -423,12 +496,13 @@ def needs_you(conn, project_key=None):
             if item["kind"] == "REVIEW_OWED" and item["github_state"] == "OPEN"]
     gates = [{"kind": "GATE", "gate": dict(gate)} for gate in conn.execute("""
         SELECT g.*, p.key AS project_key, pr.value AS proposal
-        FROM current_snapshot cs JOIN proposal pr ON pr.snapshot_id = cs.snapshot_id
+        FROM proposal pr
         JOIN gate g ON g.id = pr.gate_id JOIN project p ON p.id = g.project_id
-        WHERE p.state = 'ACTIVE' AND (? IS NULL OR p.key = ?) AND g.closed_at IS NULL AND g.outcome = ''
+        WHERE pr.snapshot_id = coalesce(?, (SELECT snapshot_id FROM current_snapshot))
+          AND p.state = 'ACTIVE' AND (? IS NULL OR p.key = ?) AND g.closed_at IS NULL AND g.outcome = ''
           AND pr.value IS NOT (SELECT value FROM confirmation WHERE gate_id = g.id ORDER BY id DESC LIMIT 1)
         ORDER BY g.date, p.key, g.key
-    """, (project_key, project_key))]
+    """, (snapshot_id, project_key, project_key))]
     rows = escalations + ready + owed + gates
     return {"items": rows, "count": len(rows), "reason": reason}
 

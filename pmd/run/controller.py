@@ -99,6 +99,9 @@ def _due(conn, name, local_now):
 def tick(config: Config, *, trigger: str, now: datetime | None = None,
          github_factory: GitHubFactory = default_github, model_call=None):
     """Yield one result at a time so the caller can report it before the next read."""
+    from ..work.loop import WorkCycle
+
+    work_cycle = WorkCycle()
     scheduled = trigger.upper() == "SCHEDULE"
     with closing(db.open_store(config.db_path)) as conn:
         if not R.projects(conn):
@@ -113,7 +116,7 @@ def tick(config: Config, *, trigger: str, now: datetime | None = None,
                 continue
             try:
                 outcome = _execute(config, name.upper(), trigger, None, None, moment, github_factory,
-                                   model_call, check_due=scheduled)
+                                   model_call, check_due=scheduled, work_cycle=work_cycle)
             except Exception as exc:  # the rest of the due feeds still run
                 outcome = Outcome(None, "FAILED", f"{type(exc).__name__}: {exc}")
             if outcome.result == "REFUSED" and outcome.message.startswith("A run or onboarding is in progress"):
@@ -121,7 +124,8 @@ def tick(config: Config, *, trigger: str, now: datetime | None = None,
             yield name, outcome
 
 
-def _execute(config, name, trigger, project_key, source_key, now, github_factory, model_call, *, check_due=False):
+def _execute(config, name, trigger, project_key, source_key, now, github_factory, model_call, *, check_due=False,
+             work_cycle=None):
     now = now or datetime.now(UTC)
     try:
         with exclusive(config.data_dir / "locks" / f"{name.lower()}.lock", name.lower()):
@@ -131,12 +135,12 @@ def _execute(config, name, trigger, project_key, source_key, now, github_factory
                 conn.execute("UPDATE run SET result = 'FAILED', error = 'The previous process ended before publication', "
                              "ended_at = ? WHERE feed = ? AND result = 'RUNNING'", (R.stamp(), name))
                 return _run(conn, config, name, trigger.upper(), project_key, source_key, now,
-                            github_factory, model_call or provider.call)
+                            github_factory, model_call or provider.call, work_cycle=work_cycle)
     except Busy as exc:
         return Outcome(None, "REFUSED", str(exc))
 
 
-def _run(conn, config, name, trigger, project_key, source_key, now, github_factory, model_call):
+def _run(conn, config, name, trigger, project_key, source_key, now, github_factory, model_call, *, work_cycle=None):
     tz = tz_of(conn)
     local_now = now.astimezone(tz)
     day = local_now.date()
@@ -199,12 +203,13 @@ def _run(conn, config, name, trigger, project_key, source_key, now, github_facto
             R.publish(conn, snap)
             R.end_run(conn, run_id, result, **R.model_totals(conn, run_id))
         published = True
-        if name == "PULLS":
+        if name in ("PULLS", "ISSUES"):
             from ..work.loop import run_tick
 
-            observed = {(sid, number): payload for (sid, part), read in fetched.items() if part == "PULLS" and read.read
+            observed = {(sid, number): payload for (sid, part), read in fetched.items() if part == name and read.read
                         for number, payload in read.objects.items()}
-            if problem := run_tick(conn, config, run_id, now=local_now, observed=observed, github_factory=github_factory):
+            if problem := run_tick(conn, config, run_id, now=local_now, observed=observed, github_factory=github_factory,
+                                   part=name, cycle=work_cycle):
                 problems.append(problem)
         if digest_text is not None:
             _write_digest_file(conn, config, run_id, day, digest_text)
@@ -787,8 +792,25 @@ def _update_work(conn, snap, stamp, fetched, items, sources, links):
         if observed or key in prior:
             candidates = sorted(closing.get(key, ()), key=lambda value: (
                 value["item"]["repository"], value["item"]["number"]))
+            chosen = next(iter(candidates), None)
+            if not chosen:
+                # A draft created after publication is a work item before the
+                # pulls feed has published its first snapshot row.
+                saved = conn.execute("""
+                    SELECT json_extract(details, '$.closing_pr') FROM work_item
+                    WHERE source_id = ? AND kind = 'ISSUE' AND number = ?
+                """, (sid, number)).fetchone()
+                if saved and saved[0]:
+                    linked = json.loads(saved[0])
+                    if linked["repository"] == sources[sid]["github_repo"] and (sid, "PR", linked["number"]) not in items:
+                        pr = conn.execute("""
+                            SELECT state, turn FROM work_item WHERE source_id = ? AND kind = 'PR'
+                              AND number = ? AND github_state = 'OPEN'
+                        """, (sid, linked["number"])).fetchone()
+                        if pr:
+                            chosen = {"item": linked, "classification": work_state.State(pr["state"], pr["turn"])}
             W.update_item(conn, sources[sid], item["row"], item["payload"], kind, owners, [], stamp,
-                          closing_pr=next(iter(candidates), None), observed=observed)
+                          closing_pr=chosen, observed=observed)
     keys = {identity(item) for item in owner_items()}
     link_stamp = conn.execute("SELECT created_at FROM snapshot WHERE id = ?", (snap,)).fetchone()[0]
     W.replace_links(conn, keys, links, link_stamp, removed=prior - keys)

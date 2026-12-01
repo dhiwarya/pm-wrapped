@@ -71,7 +71,7 @@ class WorkTree:
             raise GitError("The work action timed out.")
         return max(1, math.ceil(remaining))
 
-    def _run(self, *args, cwd=None, auth=None, data=None, statuses=(0,), overrides=None):
+    def _run(self, *args, cwd=None, auth=None, data=None, statuses=(0,), overrides=None, hooks=None):
         env = clean_environment()
         env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0",
                    GIT_ASKPASS="/bin/false", GIT_NO_REPLACE_OBJECTS="1", LC_ALL="C")
@@ -80,6 +80,8 @@ class WorkTree:
         cmd = ["git", "-c", "credential.helper=", "-c", "http.followRedirects=false",
                "-c", "http.sslVerify=true", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
                "-c", "push.followTags=false", "-c", "push.recurseSubmodules=no"]
+        if hooks is not None:
+            cmd += ["-c", f"core.hooksPath={hooks}"]
         if self.remote.startswith("/"):
             cmd += ["-c", "protocol.file.allow=always"]
         elif auth:
@@ -141,6 +143,20 @@ class WorkTree:
         sha = self.item["head_sha"]
         if not SHA.fullmatch(sha):
             raise GitError("The PR head commit is missing or invalid.")
+        self._fetch()
+        if self._tracking(self.item["head"]) != sha:
+            raise HeadMoved("The remote PR head moved before the action started.")
+        self._checkout(sha)
+
+    def prepare_issue(self, base):
+        self._fetch()
+        self.item["base"] = base
+        sha = self.base_sha()
+        self.item["head_sha"] = sha
+        self._checkout(sha)
+        return sha
+
+    def _fetch(self):
         self.source.mkdir(parents=True, exist_ok=True, mode=0o700)
         (self.source / "source-id").write_text(str(self.item["source_id"]), encoding="utf-8")
         if not self.clone.exists():
@@ -148,9 +164,8 @@ class WorkTree:
                       cwd=self.source, auth="github-token")
         self._verify_remote()
         self._run("fetch", "--no-tags", "--prune", "origin", cwd=self.clone, auth="github-token")
-        head = self._tracking(self.item["head"])
-        if head != sha:
-            raise HeadMoved("The remote PR head moved before the action started.")
+
+    def _checkout(self, sha):
         self.remove()
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._run("worktree", "add", "--detach", "--no-checkout", str(self.path), sha, cwd=self.clone)
@@ -184,6 +199,9 @@ class WorkTree:
 
     def _paths(self, *args):
         return [os.fsdecode(path) for path in self._run(*args).stdout.split(b"\0") if path]
+
+    def visible_files(self):
+        return [entry[2:] for entry in self._paths("ls-files", "-t", "-z") if entry.startswith("H ")]
 
     def pr_files(self):
         base = self._run("merge-base", self.item["head_sha"], self.base_sha()).stdout.decode().strip()
@@ -266,8 +284,8 @@ class WorkTree:
     def head(self):
         return self._run("rev-parse", "--verify", "HEAD").stdout.decode().strip()
 
-    def remote_head(self):
-        ref = self._ref(self.item["head"])
+    def remote_head(self, branch=None):
+        ref = self._ref(branch or self.item["head"])
         self._verify_remote()
         result = self._run("ls-remote", "--refs", "origin", ref, cwd=self.clone, auth="github-token")
         for line in result.stdout.decode().splitlines():
@@ -275,6 +293,57 @@ class WorkTree:
             if name == ref and SHA.fullmatch(sha):
                 return sha
         return ""
+
+    def push_issue(self, conn, gh, action, *, approval_id=None):
+        item = write_item(conn, self.item["id"])
+        branch, base, sha = self.item["head"], self.item["base"], action["prepared_sha"]
+        prefix = item["branch_prefix"]
+        ref = self._ref(branch)
+        plan_approval = conn.execute("""
+            SELECT a.choice FROM agent_action ac JOIN escalation e ON e.id = ac.answers_escalation_id
+            JOIN escalation_answer a ON a.escalation_id = e.id
+            WHERE ac.id = ? AND ac.work_item_id = ? AND ac.kind = 'WORK_ISSUE' AND ac.result = 'PREPARED'
+              AND ac.branch = ? AND ac.start_sha = ? AND ac.prepared_sha = ? AND ac.check_result LIKE 'PASSED%'
+              AND e.work_item_id = ac.work_item_id AND e.kind = 'PLAN' AND e.state = 'ANSWERED'
+        """, (action["id"], item["id"], branch, self.item["head_sha"], sha)).fetchone()
+        if (item["kind"] != "ISSUE" or item["repository"] != self.item["repository"] or not plan_approval
+                or work.answer_choice("PLAN", plan_approval["choice"]) not in {"approve", "change the plan"}
+                or not prefix or not branch.startswith(f"{prefix}{item['number']}-")
+                or branch == base or gh.json(f"/repos/{item['repository']}").get("default_branch") != base):
+            raise BranchRefused("The issue branch is outside the approved source and default branch.")
+        if (not SHA.fullmatch(sha) or self.head() != sha or not action["check_result"].startswith("PASSED")
+                or self._run("rev-parse", "HEAD^").stdout.decode().strip() != action["start_sha"]):
+            raise BranchRefused("The issue work tree does not hold the checked commit.")
+        remote = self.remote_head()
+        if remote == sha:
+            return
+        if remote or self.remote_head(base) != action["start_sha"]:
+            raise HeadMoved("The issue branch already exists or the default branch moved before delivery.")
+        item = write_item(conn, item["id"])
+        if not branch.startswith(f"{item['branch_prefix']}{item['number']}-"):
+            raise BranchRefused("The issue branch prefix changed before delivery.")
+        if item["mode"] == "ASK" and not conn.execute("""
+            SELECT 1 FROM escalation e JOIN escalation_answer a ON a.escalation_id = e.id
+            WHERE e.id = ? AND e.action_id = ? AND e.state = 'OPEN' AND e.kind = 'APPROVE_PUSH' AND lower(a.choice) = 'push'
+        """, (approval_id, action["id"])).fetchone():
+            raise WriteRefused("The checked commit needs the owner's approval in ASK mode.")
+        if not write_token_available(self.config.data_dir):
+            raise WriteRefused("GitHub write token is unavailable.")
+        # Git calls this hook with the remote advertisement it will use. Require
+        # an absent ref there as well as in ls-remote, including during a race.
+        hooks = self.source / "issue-push-hooks"
+        hooks.mkdir(mode=0o700, exist_ok=True)
+        hook = hooks / "pre-push"
+        hook.write_text('#!/bin/sh\nwhile read -r local_ref local_sha remote_ref remote_sha; do\n'
+                        '    case "$remote_sha" in *[!0]*) exit 1 ;; esac\ndone\n', encoding="utf-8")
+        hook.chmod(0o700)
+        status = None
+        try:
+            self._run("push", "origin", f"HEAD:{ref}", auth="github-write-token", hooks=hooks)
+            status = 0
+        finally:
+            work.log_request(conn, action_id=action["id"], method="PUSH", host="github.com",
+                             path=f"/{item['repository']}/{ref}", status=status)
 
     def push(self, conn, gh, action_id, start_sha, prepared_sha, *, authorize, approval_id=None):
         item = write_item(conn, self.item["id"])

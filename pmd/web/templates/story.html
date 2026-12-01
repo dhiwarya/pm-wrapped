@@ -13,7 +13,7 @@
   <div class="story-feedback" role="status"></div>
   <div class="story-count" data-story-count aria-live="polite"></div>
   {% for card in cards %}
-  <section class="tile slide story-card {{ {'OPENING':'t-lime', 'DAYS':'t-violet', 'DECISION':'t-butter', 'CHANGES':'t-blue', 'WAITING':'t-pink', 'PROJECT':'t-mint', 'MORE':'t-tangerine', 'CLOSING':'t-night'}[card.kind] }}" id="story-card-{{ loop.index0 }}" data-story-card {% if loop.index0 != slide %}hidden{% endif %}>
+  <section class="tile slide story-card {{ {'OPENING':'t-lime', 'DAYS':'t-violet', 'DECISION':'t-butter', 'CHANGES':'t-blue', 'WAITING':'t-pink', 'AGENT':'t-lime', 'PROJECT':'t-mint', 'MORE':'t-tangerine', 'CLOSING':'t-night'}[card.kind] }}" id="story-card-{{ loop.index0 }}" data-story-card {% if loop.index0 != slide %}hidden{% endif %}>
     {% if card.hero is defined %}<div class="huge" aria-hidden="true">{{ card.hero }}</div>{% endif %}
     <h2>{{ card.title }}</h2>
     {% if card.kind == 'DECISION' %}{{ sticker(STATUS[card.value], big=True) }}{% endif %}

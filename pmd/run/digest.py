@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from datetime import date
 
 from ..data import run as R
+from ..data import work
 from ..data.views import pull_sources
 from ..rules.changes import highlights
 from ..rules.pulls import assess
@@ -129,12 +131,69 @@ def _card(kind, title, lines, **fields):
     return {"kind": kind, "title": title, "lines": lines, **fields}
 
 
+def _my_work(conn, snapshot, projects, day, at):
+    keys = {p["key"] for p in projects}
+    ids = json.dumps([p["id"] for p in projects])
+    needs, escalations = [], []
+    for entry in work.needs_you(conn, snapshot_id=snapshot)["items"]:
+        if entry["kind"] == "GATE":
+            gate = entry["gate"]
+            if gate["project_key"] in keys:
+                needs.append(f"{gate['project_key']} · {gate['name']} needs your call")
+            continue
+        item = entry["item"]
+        if item["project_key"] not in keys:
+            continue
+        ref = f"{item['repository']}#{item['number']} · {item['title']}"
+        if entry["kind"] == "ESCALATION":
+            line = f"{ref} · {entry['escalation']['question']}"
+            escalations.append(line)
+        else:
+            line = f"{ref} · {_word(entry['kind'])}"
+        needs.append(line)
+    prs = [p for p in work.my_prs(conn)["items"] if p["project_key"] in keys and p["github_state"] == "OPEN"]
+    issues = [i for i in work.my_issues(conn)["items"] if i["project_key"] in keys and i["github_state"] == "OPEN"]
+    previous = conn.execute("""
+        SELECT d.day, s.created_at FROM digest d JOIN snapshot s ON s.id = d.snapshot_id
+        WHERE d.day < ? ORDER BY d.day DESC LIMIT 1
+    """, (day.isoformat(),)).fetchone()
+    since = previous["created_at"] if previous else ""
+    through = work.stamp(at)
+    actions = conn.execute("""
+        SELECT a.kind, a.result,
+          CASE WHEN a.started_at > ? AND a.started_at <= ? THEN a.model_cost ELSE 0 END AS cost
+        FROM agent_action a JOIN work_item w ON w.id = a.work_item_id JOIN source s ON s.id = w.source_id
+        WHERE s.project_id IN (SELECT value FROM json_each(?))
+          AND (a.started_at > ? AND a.started_at <= ? OR a.ended_at > ? AND a.ended_at <= ?)
+    """, (since, through, ids, since, through, since, through)).fetchall()
+    raised = conn.execute("""
+        SELECT count(*) FROM escalation e JOIN work_item w ON w.id = e.work_item_id JOIN source s ON s.id = w.source_id
+        WHERE s.project_id IN (SELECT value FROM json_each(?)) AND e.created_at > ? AND e.created_at <= ?
+    """, (ids, since, through)).fetchone()[0]
+    by_kind = Counter(a["kind"] for a in actions)
+    counts = ", ".join(f"{n} {_word(kind).lower()}" for kind, n in sorted(by_kind.items()))
+    pushed = sum(a["result"] == "PUSHED" for a in actions)
+    interval = f"since {previous['day']}" if previous else "before the first digest"
+    agent = (f"Agent {interval} · {len(actions)} actions"
+             + (f" ({counts})" if counts else "")
+             + f" · {pushed} pushed · {raised} escalations raised"
+             + f" · ${sum(a['cost'] for a in actions):.2f}")
+    prs_line = (f"PRs: {len(prs)} open ({sum(p['state'] == 'READY_TO_MERGE' for p in prs)} ready to merge, "
+                f"{sum(p['state'] == 'WAITING_REVIEW' for p in prs)} waiting for review)")
+    issues_line = f"Issues: {len(issues)} open ({sum(i['state'] == 'PR_OPEN' for i in issues)} with a PR)"
+    lines = [f"Work tables read at {at:%H:%M %Z}", f"Needs you: {len(needs)}", *needs, agent,
+             prs_line, issues_line]
+    return "My work\n" + "\n".join(lines), escalations, (
+        [_card("AGENT", "Agent", [agent, prs_line, issues_line], hero=pushed)] if actions or raised else [])
+
+
 def build(conn, run_id, snapshot, projects, day, changes_, at):
     summary = {p["id"]: [] for p in projects}
     for item in changes_:
         if item["project_id"] in summary:
             summary[item["project_id"]].append(item)
-    entries, waiting = [], []
+    my_work, waiting, agent = _my_work(conn, snapshot, projects, day, at)
+    entries = []
     pull_sections = []
     refreshed = {source["id"] for source in pull_sources(conn, snapshot) if source["refreshed"]}
     owner = R.setting(conn, "owner_person_id", "")
@@ -206,12 +265,13 @@ def build(conn, run_id, snapshot, projects, day, changes_, at):
     opening = _card("OPENING", f"{day:%A %d %B %Y}", [f"{len(projects)} projects · {needs_call} need your call", f"Snapshot {at:%H:%M}"], hero=len(projects))
     closing = _card("CLOSING", "Run summary", [f"{sources} sources read · {len(problems)} problems", f"Model facts · {kept} kept · {dropped} dropped", *(r[0] for r in problems)])
     wait = [_card("WAITING", "Waiting on you", waiting, hero=len(waiting))] if waiting else []
-    full = [opening, *entries, *wait, closing]
-    lines = [f"PMD digest · {day.isoformat()}", *(f"{c['title']}\n" + "\n".join(c["lines"]) for c in full), *pull_sections]
-    budget = 10 - len(wait)
+    full = [opening, *entries, *wait, *agent, closing]
+    lines = [f"PMD digest · {day.isoformat()}", my_work,
+             *(f"{c['title']}\n" + "\n".join(c["lines"]) for c in full), *pull_sections]
+    budget = 10 - len(wait) - len(agent)
     if len(entries) > budget:
         extra = entries[budget - 1:]
         more = _card("MORE", "More project updates", [f"{c['title']} · {c['lines'][0]}" for c in extra])
         lines.append(more["title"] + "\n" + "\n".join(more["lines"]))
-        full = [opening, *entries[:budget - 1], more, *wait, closing]
+        full = [opening, *entries[:budget - 1], more, *wait, *agent, closing]
     return "\n\n".join(lines) + "\n", full

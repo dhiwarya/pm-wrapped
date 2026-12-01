@@ -9,6 +9,7 @@ from xml.etree import ElementTree
 import pytest
 
 from pmd.data import hand, run as records, work
+from pmd.run import controller
 from .conftest import NOW, post
 
 API = "pmd-test-fixtures/widget-api"
@@ -132,7 +133,7 @@ def test_work_list_filters(client, saved_work, path, query, shown, hidden):
     assert shown in response.text and hidden not in response.text
 
 
-def test_work_details_and_read_only_escalation(client, saved_work):
+def test_work_details_and_escalation_controls(client, saved_work):
     response = client.get(PR + "?p=WIDGET")
     assert response.status_code == 200
     text = response.text
@@ -142,7 +143,7 @@ def test_work_details_and_read_only_escalation(client, saved_work):
         assert word in text
     assert text.index("Updated the fixture") < text.index("Earlier comment")
     assert '<span class="own ag">agent</span>' in text and '<span class="own">hand</span>' in text
-    assert "<form" not in text and "<button" not in text.split("<main", 1)[1]
+    assert "Do it this way" in text and "Dismiss" in text and "Pause" in text
 
     response = client.get(ISSUE + "?p=WIDGET")
     assert response.status_code == 200
@@ -155,6 +156,92 @@ def test_work_details_and_read_only_escalation(client, saved_work):
         response = client.get(path)
         assert response.status_code == 404 and "Back to Today" in response.text
     assert "Open on GitHub" not in client.get("/work/issues/api/21?p=LAB").text
+
+
+def test_agent_settings_validate_and_save(client, conn, saved_work):
+    endpoint = f"/settings/agent/sources/{saved_work}"
+    fields = {"mode": "ASK", "check_command": "test -f example.txt", "protected_paths": "docs/\n**/schema.yml",
+              "branch_prefix": "pmd/fixture/", "max_lines": "120", "max_files": "6", "check_network": "1"}
+    assert "Missing" in client.get("/settings/agent").text
+    for mode in ("ASK", "AUTO"):
+        assert "Confirm the agent" in post(client, endpoint, dict(fields, mode=mode)).text
+    assert not conn.execute("SELECT 1 FROM source_agent").fetchone()
+    assert "Git branch prefix" in post(client, endpoint, dict(fields, confirm="1", branch_prefix="bad../")).text
+    assert "Changed lines must be between" in post(client, endpoint, dict(fields, confirm="1", max_lines="-1")).text
+    assert "Agent source settings saved." in post(client, endpoint, dict(fields, confirm="1")).text
+    row = dict(conn.execute("SELECT * FROM source_agent").fetchone())
+    assert row["mode"] == "ASK" and row["check_command"] == fields["check_command"]
+    assert json.loads(row["protected_paths"]) == ["docs/", "**/schema.yml"]
+    assert (row["branch_prefix"], row["max_lines"], row["max_files"], row["check_network"]) == ("pmd/fixture/", 120, 6, 1)
+    assert "selected>ASK" in client.get("/settings/agent").text
+    limits = {"agent_daily_budget_usd": "8.50", "agent_action_budget_usd": "1.75", "agent_actions_per_tick": "4",
+              "agent_attempts_per_day": "1"}
+    assert "positive dollar amount" in post(client, "/settings/agent/limits", dict(limits, agent_action_budget_usd="NaN")).text
+    assert hand.get_setting(conn, "agent_daily_budget_usd") == "10.00"
+    assert "Agent limits saved." in post(client, "/settings/agent/limits", limits).text
+    assert {key: hand.get_setting(conn, key) for key in limits} == limits
+
+
+def test_pause_item_dismiss_and_answer_once(client, conn, saved_work):
+    calls = []
+    client.app.state.spawn = calls.append
+    assert "Resume agent" in post(client, "/work/agent/pause", {"paused": "1"}).text
+    assert hand.get_setting(conn, "agent_paused") == "1"
+    assert "Pause agent" in post(client, "/work/agent/pause", {"paused": "0"}).text
+    item_id, event_id = conn.execute("SELECT work_item_id, id FROM work_event").fetchone()
+    endpoint = f"/work/items/{item_id}/control"
+    for control in ("PAUSED", "RESUMED", "OWNER_TAKES", "HANDED_BACK", "DISMISS_INPUT"):
+        response = post(client, endpoint, {"control": control, "event_id": str(event_id)})
+        assert "Item control saved." in response.text
+    assert "This input is no longer available" in post(client, endpoint, {"control": "DISMISS_INPUT", "event_id": event_id}).text
+    assert [tuple(row) for row in conn.execute("SELECT control, note FROM work_control ORDER BY id")] == [
+        ("PAUSED", ""), ("RESUMED", ""), ("OWNER_TAKES", ""), ("HANDED_BACK", ""), ("DISMISS_INPUT", str(event_id))]
+    escalation_id = conn.execute("SELECT id FROM escalation").fetchone()[0]
+    endpoint = f"/work/escalations/{escalation_id}/answer"
+    fields = {"choice": "TEXT", "text": "Use the existing format."}
+    assert "Answer saved." in post(client, endpoint, fields).text
+    assert "already has an answer" in post(client, endpoint, fields).text
+    assert [tuple(row) for row in conn.execute("SELECT choice, text FROM escalation_answer")] == [
+        ("TEXT", "Use the existing format.")]
+    assert calls == [["tick", "--trigger", "hand"]]
+
+
+def test_action_artifacts_are_plain_text_and_missing_ids_404(config, client, conn, saved_work):
+    action_id = conn.execute("SELECT id FROM agent_action").fetchone()[0]
+    escalation_id = conn.execute("SELECT id FROM escalation").fetchone()[0]
+    folder = config.data_dir / "actions" / str(action_id)
+    folder.mkdir(parents=True)
+    payload = "<script>example()</script>\n"
+    for name, route in (("diff.patch", "diff"), ("check.log", "check-log")):
+        (folder / name).write_text(payload, encoding="utf-8")
+        response = client.get(f"/work/actions/{action_id}/{route}")
+        assert response.status_code == 200 and response.headers["content-type"].startswith("text/plain")
+        assert response.headers["x-content-type-options"] == "nosniff" and response.text == payload
+        assert client.get(f"/work/actions/2000/{route}").status_code == 404
+    conn.execute("UPDATE escalation SET action_id = ?, prepared = ? WHERE id = ?",
+                 (action_id, str(folder / "diff.patch"), escalation_id))
+    page = client.get(PR + "?p=WIDGET").text
+    assert f'/work/actions/{action_id}/diff">Show prepared diff' in page
+    assert f'/work/actions/{action_id}/check-log">Show check log' in page
+    assert payload.strip() not in page
+
+
+def test_digest_starts_with_my_work_and_uses_same_lines_in_story(config, client, conn, saved_work):
+    conn.execute("UPDATE agent_action SET model_cost = 0.75")
+    outcome = controller.feed(config, "digest", trigger="hand", now=NOW + timedelta(minutes=5), project_key="WIDGET")
+    assert outcome.result == "OK"
+    digest = conn.execute("SELECT * FROM digest").fetchone()
+    text = digest["text"]
+    cards = json.loads(digest["cards"])
+    assert text.split("\n\n")[1].startswith("My work\n")
+    assert "Needs you: 4" in text and "PRs: 4 open" in text and "Issues: 1 open" in text
+    kinds = [card["kind"] for card in cards]
+    waiting = kinds.index("WAITING")
+    assert kinds[waiting + 1] == "AGENT"
+    assert any("Which behaviour?" in line for line in cards[waiting]["lines"])
+    assert "1 apply input" in text and "1 escalations raised" in text and "$0.75" in text
+    assert all(card["title"] in text and all(line in text for line in card["lines"]) for card in cards)
+    assert "1 apply input" in client.get(f"/story/{digest['day']}").text
 
 
 @pytest.mark.parametrize(("path", "widget", "lab"), [

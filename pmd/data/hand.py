@@ -6,12 +6,14 @@ it (R-H1, property test PR-2).
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from datetime import date
 
 from ..adapters.wbs import is_wbs_path
 
+from . import work
 from .db import transaction
 from .retention import forget_project
 
@@ -93,6 +95,103 @@ def _put_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
 def set_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
     with transaction(conn):
         _put_setting(conn, key, value)
+
+
+def _agent_integer(value, label, maximum):
+    if not re.fullmatch(r"[0-9]{1,8}", str(value)) or not 1 <= int(value) <= maximum:
+        raise InputError(f"{label} must be between 1 and {maximum}.")
+    return int(value)
+
+
+def save_source_agent(conn, source_id, fields):
+    mode = _choice(fields.get("mode"), ("OFF", "ASK", "AUTO"), "Agent mode")
+    if mode != "OFF" and fields.get("confirm") != "1":
+        raise InputError("Confirm the agent's write permissions before saving ASK or AUTO.")
+    prefix = _text(fields.get("branch_prefix", "pmd/"), "Branch prefix", required=True, max_len=100)
+    if not re.fullmatch(r"(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)+", prefix) or ".." in prefix or any(
+        part.endswith((".", ".lock")) for part in prefix.rstrip("/").split("/")
+    ):
+        raise InputError("Enter a Git branch prefix ending in /, such as pmd/.")
+    patterns = _text(fields.get("protected_paths"), "Protected paths", max_len=4000).splitlines()
+    paths = [line.strip() for line in patterns if line.strip()]
+    if any(path.startswith("/") or "\\" in path or ".." in path.split("/") or "\0" in path for path in paths):
+        raise InputError("Use repository-relative protected path patterns, one per line.")
+    command = _text(fields.get("check_command"), "Check command")
+    if "\0" in command or "\n" in command or "\r" in command:
+        raise InputError("Enter the check command on one line.")
+    lines = _agent_integer(fields.get("max_lines", "200"), "Changed lines", 100000)
+    files = _agent_integer(fields.get("max_files", "10"), "Changed files", 10000)
+    network = _choice(fields.get("check_network", "0"), ("0", "1"), "Check network")
+    with transaction(conn):
+        _one(conn, "SELECT id FROM source WHERE id = ? AND github_repo <> ''", (source_id,))
+        conn.execute("""
+            INSERT INTO source_agent(source_id, mode, check_command, protected_paths, branch_prefix,
+                                     max_lines, max_files, check_network)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(source_id) DO UPDATE SET mode = excluded.mode, check_command = excluded.check_command,
+              protected_paths = excluded.protected_paths, branch_prefix = excluded.branch_prefix,
+              max_lines = excluded.max_lines, max_files = excluded.max_files, check_network = excluded.check_network
+        """, (source_id, mode, command, json.dumps(paths), prefix, lines, files, int(network)))
+
+
+def save_agent_limits(conn, fields):
+    budgets = {}
+    for key, label in (("agent_daily_budget_usd", "Daily budget"), ("agent_action_budget_usd", "Action budget")):
+        value = str(fields.get(key, "")).strip()
+        if not re.fullmatch(r"[0-9]{1,8}(?:\.[0-9]{1,2})?", value) or float(value) <= 0:
+            raise InputError(f"{label} must be a positive dollar amount with up to two decimal places.")
+        budgets[key] = f"{float(value):.2f}"
+    limits = dict(budgets, agent_actions_per_tick=_agent_integer(fields.get("agent_actions_per_tick"), "Actions per tick", 100),
+                  agent_attempts_per_day=_agent_integer(fields.get("agent_attempts_per_day"), "Daily attempts", 2))
+    with transaction(conn):
+        for key, value in limits.items():
+            _put_setting(conn, key, str(value))
+
+
+def pause_agent(conn, paused):
+    set_setting(conn, "agent_paused", _choice(paused, ("0", "1"), "Pause state"))
+
+
+def control_work(conn, item, control, event_id="", *, at=None):
+    control = _choice(control, ("PAUSED", "RESUMED", "OWNER_TAKES", "HANDED_BACK", "DISMISS_INPUT"), "Item control")
+    with transaction(conn):
+        note = ""
+        if control == "DISMISS_INPUT":
+            event = _one(conn, "SELECT * FROM work_event WHERE id = ? AND work_item_id = ?", (event_id, item["id"]))
+            if not work.dismissible_input(item, event, work.agent_control(conn, item)):
+                raise InputError("This input is no longer available to dismiss.")
+            note = str(event["id"])
+        _insert_work_control(conn, item, control, note, work.stamp(at))
+
+
+def _insert_work_control(conn, item, control, note, at):
+    conn.execute("INSERT INTO work_control(source_id, kind, number, control, note, at) VALUES (?, ?, ?, ?, ?, ?)",
+                 (item["source_id"], item["kind"], item["number"], control, note, at))
+
+
+def answer_escalation(conn, item, escalation_id, choice, instruction="", draft="", *, at=None):
+    with transaction(conn):
+        row = _one(conn, "SELECT * FROM escalation WHERE id = ? AND work_item_id = ?", (escalation_id, item["id"]))
+        if conn.execute("SELECT 1 FROM escalation_answer WHERE escalation_id = ?", (escalation_id,)).fetchone():
+            raise InputError("This escalation already has an answer.")
+        if row["state"] != "OPEN":
+            raise InputError("This escalation is no longer open.")
+        choice = _choice(choice, (*work.escalation_options(row), "TEXT"), "Answer")
+        meaning = work.answer_choice(row["kind"], choice)
+        if meaning in work.INSTRUCTION_CHOICES:
+            text = _text(instruction or (draft if meaning == "change the plan" else ""), "Instruction",
+                         required=True, max_len=16000)
+        elif choice == "TEXT":
+            text = _text(instruction, "Instruction", required=True, max_len=16000)
+        elif meaning in {"send", "post it", "approve"}:
+            text = _text(draft, "Prepared text", max_len=16000)
+        else:
+            text = ""
+        stamp = work.stamp(at)
+        conn.execute("INSERT INTO escalation_answer(escalation_id, choice, text, at) VALUES (?, ?, ?, ?)",
+                     (escalation_id, choice, text, stamp))
+        if meaning == "i'll do it myself":
+            _insert_work_control(conn, item, "OWNER_TAKES", "", stamp)
 
 
 # ---------------------------------------------------------------- projects

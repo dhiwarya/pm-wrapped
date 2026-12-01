@@ -18,7 +18,7 @@
     <section class="tile"><h2>No active projects</h2><p><a href="/projects/new">Add a project</a> to manage its settings.</p></section>
   {% endif %}
 {% elif settings_tab == "agent" %}
-  <p>Agent settings arrive with the agent.</p>
+  {% include "_agent_settings.html" %}
 {% elif settings_tab == "schedules" %}
   {% include "_schedules.html" %}
 {% else %}

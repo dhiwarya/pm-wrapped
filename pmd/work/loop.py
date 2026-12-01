@@ -1,4 +1,4 @@
-"""WK-3 through WK-7, after the pulls feed publishes its observations."""
+"""WK-3 through WK-7, after the pulls or issues feed publishes its observations."""
 
 import json
 import math
@@ -6,6 +6,7 @@ import re
 import sqlite3
 import time
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 
@@ -30,6 +31,8 @@ OPTIONS = {
     "APPROVE_PUSH": ["Push", "Change it: …", "Drop it"],
     "CHECKS": ["Try again with: …", "I'll do it myself"],
     "LIMIT": ["Wait for tomorrow", "Raise today's limit to …"],
+    "PLAN": ["Approve", "Change the plan: …", "Not for the agent"],
+    "CLOSE": ["Post it", "Keep it open"],
 }
 
 
@@ -56,11 +59,23 @@ def _merge_status(pr):
     return "unknown" if status == "clean" and pr.get("mergeable") is not True else status
 
 
+@dataclass
+class WorkCycle:
+    remaining: int | None = None
+    deadline: float | None = None
+
+
 class WorkTick:
-    def __init__(self, conn, config, tick_id, now, github_factory, *, model=None, transport=None, tree_factory=WorkTree):
+    def __init__(self, conn, config, tick_id, now, github_factory, *, model=None, transport=None, tree_factory=WorkTree,
+                 cycle=None):
         self.conn, self.config, self.tick_id = conn, config, tick_id
         self.now, self.at = now, work.stamp(now)
-        self.deadline = time.monotonic() + 720
+        self.cycle = cycle if cycle is not None else WorkCycle()
+        if self.cycle.remaining is None:
+            self.cycle.remaining = int(work.setting(conn, "agent_actions_per_tick"))
+        if self.cycle.deadline is None:
+            self.cycle.deadline = time.monotonic() + 720
+        self.deadline = self.cycle.deadline
         self.day = now.date()
         self.start = work.stamp(now.replace(hour=0, minute=0, second=0, microsecond=0))
         self.end = work.stamp(now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1))
@@ -94,6 +109,15 @@ class WorkTick:
             SELECT count(*) FROM agent_action WHERE work_item_id = ? AND kind = ?
               AND started_at >= ? AND started_at < ? AND check_result <> 'NOT_STARTED'
         """, (item["id"], kind, self.start, self.end)).fetchone()[0]
+
+    def attempt_limit(self):
+        return min(2, max(1, int(work.setting(self.conn, "agent_attempts_per_day", "2"))))
+
+    def take_slot(self):
+        if self.cycle.remaining <= 0 or time.monotonic() >= self.deadline:
+            return False
+        self.cycle.remaining -= 1
+        return True
 
     def action(self, item, kind, events=(), answer=None):
         return self.conn.execute("""
@@ -208,13 +232,12 @@ class WorkTick:
                                         waiting=bool(waiting) or self._stacked(item), control=control)
             if kind:
                 candidates.append((decide.ORDER[kind], item["id"], kind, item, payload, events, answers, pending))
-        limit = int(work.setting(self.conn, "agent_actions_per_tick"))
-        for _, _, kind, item, payload, events, answers, pending in sorted(candidates)[:max(0, limit)]:
-            if time.monotonic() >= self.deadline:
-                break
+        for _, _, kind, item, payload, events, answers, pending in sorted(candidates):
             control = work.agent_control(self.conn, item)
             if control["paused"] or control["owner_takes"]:
                 continue
+            if not self.take_slot():
+                break
             if kind == "ANSWER":
                 self.answer(item, payload, events, answers[0])
             elif kind == "SEND_REPLY":
@@ -250,6 +273,7 @@ class WorkTick:
             stopped = decide.blocked_before_action(
                 kind=kind, fork=not decide.pull_repository(payload["pr"], item["repository"]),
                 stacked=self._stacked(item), events=events, attempts=self.attempts(item, kind) - 1, budget=self.budget(),
+                max_attempts=self.attempt_limit(),
             )
             if stopped:
                 escalation, rule, reason = stopped
@@ -271,16 +295,16 @@ class WorkTick:
             self.escalate(item, action_id, "RULE", str(exc), rule="R-W3")
         except (GitError, GitHubError, OSError, WriteRefused, ValueError) as exc:
             self.finish(action_id, "FAILED", str(exc))
-            if kind == "FIX_CHECKS" and self.attempts(item, kind) >= 2:
-                self.escalate(item, action_id, "CHECKS", "Two attempts did not fix the checks.", rule="R-W8")
+            if kind == "FIX_CHECKS" and self.attempts(item, kind) >= self.attempt_limit():
+                self.escalate(item, action_id, "CHECKS", "The attempts did not fix the checks.", rule="R-W8")
 
     def _action_row(self, action_id):
         row = self.conn.execute("SELECT * FROM agent_action WHERE id = ?", (action_id,)).fetchone()
         return dict(row) if row else None
 
     def answer(self, item, payload, events, escalation):
-        choice, sep, inline = escalation["choice"].partition(":")
-        choice = choice.strip().lower().replace("’", "'").replace("_", " ")
+        _, sep, inline = escalation["choice"].partition(":")
+        choice = work.answer_choice(escalation["kind"], escalation["choice"])
         text = (escalation["text"] or (inline if sep else "")).strip()
         kind = escalation["kind"]
         action = self._action_row(escalation["action_id"])
@@ -631,8 +655,8 @@ class Attempt:
         number = str(attempt)
         inputs = json.loads(_safe_text(json.dumps(inputs)))
         _json_file(self.folder / "input" / f"{number}.json", inputs)
-        result = ACTION_MODULE[self.kind].act(self.tick.model, inputs, config=self.tick.config, cwd=self.tree.path,
-                                               timeout=self.tree.seconds_left(), budget_usd=budget)
+        result = self.model_call(inputs, config=self.tick.config, cwd=self.tree.path,
+                                 timeout=self.tree.seconds_left(), budget_usd=budget)
         cost = result.cost if math.isfinite(result.cost) and result.cost >= 0 else 0
         self.tick.conn.execute("""
             UPDATE agent_action SET provider = ?, model_cost = model_cost + ?, model_seconds = model_seconds + ? WHERE id = ?
@@ -643,12 +667,15 @@ class Attempt:
             return None
         if result.data is None and result.error and result.error != "the answer did not match the output form":
             self.tick.finish(self.id, "FAILED", result.error)
-            if self.kind == "FIX_CHECKS" and self.tick.attempts(self.item, self.kind) >= 2:
-                self.tick.escalate(self.item, self.id, "CHECKS", "Two attempts did not fix the checks.", rule="R-W8")
+            if self.kind in ("FIX_CHECKS", "WORK_ISSUE") and self.tick.attempts(self.item, self.kind) >= self.tick.attempt_limit():
+                self.tick.escalate(self.item, self.id, "CHECKS", "The attempts did not fix the checks.", rule="R-W8")
             return None
         data = json.loads(_safe_text(json.dumps(result.data)))
         _json_file(self.folder / "output" / f"{number}.json", data)
         return editor.parse(data), cost
+
+    def model_call(self, inputs, **kwargs):
+        return ACTION_MODULE[self.kind].act(self.tick.model, inputs, **kwargs)
 
     def escalate(self, kind, reason, rule="", **options):
         context = {"event_ids": [e["id"] for e in self.events], "input_urls": [e["url"] for e in self.events]}
@@ -658,8 +685,8 @@ class Attempt:
 
     def fail_checks(self, reason):
         self.tick.finish(self.id, "FAILED", reason, check_result="FAILED")
-        if self.tick.attempts(self.item, self.kind) >= 2:
-            self.tick.escalate(self.item, self.id, "CHECKS", "The source check command still fails after two attempts.",
+        if self.tick.attempts(self.item, self.kind) >= self.tick.attempt_limit():
+            self.tick.escalate(self.item, self.id, "CHECKS", "The source check command still fails.",
                                rule="R-W8", prepared=str(self.folder / "check.log"))
 
     def validate(self, report, answer):
@@ -831,17 +858,24 @@ class RetryCheck(Exception):
         self.check = check
 
 
-def run_tick(conn, config, tick_id, *, now, observed, github_factory, model=None, transport=None, tree_factory=WorkTree):
+def run_tick(conn, config, tick_id, *, now, observed, github_factory, model=None, transport=None, tree_factory=WorkTree,
+             part="PULLS", cycle=None):
     try:
         with exclusive(config.data_dir / "work.lock", "work tick"):
             tick = WorkTick(conn, config, tick_id, now, github_factory, model=model, transport=transport,
-                            tree_factory=tree_factory)
+                            tree_factory=tree_factory, cycle=cycle)
             if write_token_available(config.data_dir):
-                tick.run(observed)
-            else:
+                if part == "ISSUES":
+                    from .actions import issue
+
+                    issue.run(tick, observed)
+                else:
+                    tick.run(observed)
+            elif part == "PULLS":
                 for item, _ in tick.observed_items(observed):
                     work.refresh_pr_turn(conn, item, at=tick.at, mode="OFF")
-            tick.prune()
+            if part == "PULLS":
+                tick.prune()
     except Busy:
         return "A work tick is in progress."
     except (GitError, GitHubError, OSError, ValueError, sqlite3.Error) as exc:

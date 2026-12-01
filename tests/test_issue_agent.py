@@ -1,0 +1,190 @@
+"""Issue agent feeds with a stub editor and GitHub transport."""
+
+import json
+from dataclasses import replace
+from datetime import timedelta
+
+import httpx
+import pytest
+
+from pmd.data import hand
+from pmd.model import cli, editor
+from pmd.run import controller
+from pmd.sources.github import ReadOnlyGitHub
+from pmd.work import loop
+from pmd.work.actions import plan
+from pmd.work.tree import WorkTree
+
+from .conftest import NOW, post
+from .fixtures import git, make_repo
+
+REPO = "invented-issues/fixture"
+API = f"/repos/{REPO}"
+HEAD = "pmd/41-adjust-the-example"
+ISSUE_URL = f"https://github.com/{REPO}/issues/41"
+PLACEHOLDER = "example-placeholder"
+
+
+@pytest.fixture
+def issue_feed(config, conn, monkeypatch):
+    config = replace(config, git_name="Fixture Owner", git_email="fixture@example.invalid")
+    project = hand.create_project(conn, "ISSUE", "Issue fixture")
+    source = hand.add_source(conn, project, f"https://github.com/{REPO}", key="fixture", role="CODE")
+    owner = hand.add_person(conn, "Fixture Owner")
+    hand.add_alias(conn, owner, "GITHUB", "fixture-owner")
+    hand.set_setting(conn, "owner_person_id", str(owner))
+    folder = config.data_dir / "secrets"
+    folder.mkdir(mode=0o700)
+    for name in ("github-token", "github-write-token"):
+        path = folder / name
+        path.touch(mode=0o600)
+        path.write_text(PLACEHOLDER, encoding="utf-8")
+    person = {"login": "fixture-owner"}
+    issue = dict(number=41, title="Adjust the example", body="Use the new value.", state="open", user=person,
+                 assignees=[person], html_url=ISSUE_URL, updated_at=NOW.isoformat())
+    posts = []
+    remote = {}
+
+    def get(request):
+        assert request.method == "GET"
+        path = request.url.path
+        if path == API:
+            return httpx.Response(200, json={"default_branch": "main"})
+        if path == f"{API}/issues":
+            return httpx.Response(200, json=[issue])
+        if path == f"{API}/issues/41":
+            return httpx.Response(200, json=issue)
+        assert path in {f"{API}/issues/41/{name}" for name in ("comments", "timeline", "sub_issues")} | {f"{API}/pulls"}
+        return httpx.Response(200, json=[])
+
+    def write(request):
+        assert request.method == "POST"
+        posts.append((request.url.path, json.loads(request.content)))
+        if request.url.path == f"{API}/issues/41/comments":
+            return httpx.Response(201, json={"html_url": ISSUE_URL + "#issuecomment-1"})
+        body = posts[-1][1]
+        sha = git(remote["path"], "rev-parse", f"refs/heads/{body['head']}").strip()
+        return httpx.Response(201, json={
+            "number": 55, "state": "open", "draft": True, "user": person, "title": body["title"],
+            "body": body["body"], "html_url": f"https://github.com/{REPO}/pull/55",
+            "head": {"ref": body["head"], "sha": sha, "repo": {"full_name": REPO}},
+            "base": {"ref": body["base"], "repo": {"full_name": REPO}},
+        }, headers={"github-authentication-token-expiration": "2027-01-15 13:00:00 UTC"})
+
+    def tree(settings, item, **kwargs):
+        return WorkTree(settings, item, remote_path=remote["path"], **kwargs)
+
+    real_tick = loop.run_tick
+
+    def run_tick(*args, **kwargs):
+        assert kwargs["part"] == "ISSUES"
+        return real_tick(*args, **kwargs, transport=httpx.MockTransport(write), tree_factory=tree)
+
+    monkeypatch.setattr(loop, "run_tick", run_tick)
+
+    def poll(minutes):
+        outcome = controller.feed(config, "issues", trigger="hand", now=NOW + timedelta(minutes=minutes),
+                                  github_factory=lambda token, log: ReadOnlyGitHub(token, log=log, transport=httpx.MockTransport(get)))
+        assert outcome.result == "OK" and not outcome.problems, outcome
+
+    return source, posts, remote, poll
+
+
+@pytest.mark.parametrize("mode", ("AUTO", "ASK"))
+def test_issue_plan_then_approved_work_opens_draft(conn, client, tmp_path, monkeypatch, issue_feed, mode):
+    source, requests, remote, poll = issue_feed
+    hand.save_source_agent(conn, source, {"mode": mode, "confirm": "1", "check_command": "test -s example.txt"})
+    seed = make_repo(tmp_path / "issue-seed", {"example.txt": "old\n"})
+    remote["path"] = tmp_path / "issue.git"
+    git(seed, "clone", "--bare", "--no-local", str(seed), str(remote["path"]))
+    calls = []
+
+    def model(prompt, schema, *, cwd, tools, **kwargs):
+        inputs = json.loads((cwd / ".pmd-input" / "action.json").read_text())
+        assert inputs["number"] == 41 and inputs["files" if not calls else "allowed_files"] == ["example.txt"]
+        calls.append(tools)
+        result = dict(outcome="CHANGED", summary="Adjust example", inputs=[], conflicts=[], doubts=[])
+        if tools == "Read,Glob,Grep":
+            assert (cwd / "example.txt").read_text() == "old\n"
+            result["plan"] = {"steps": ["Write the new value"], "files": ["example.txt"], "check": "Read the file", "size": "S"}
+        else:
+            assert (cwd / "example.txt").read_text() == "old\n"
+            expected = "Write the edited value" if mode == "ASK" else "Write the new value"
+            assert inputs["plan"]["steps"] == [expected]
+            (cwd / "example.txt").write_text("new\n", encoding="utf-8")
+        return cli.CliResult(result, cost=0.1, seconds=0.25)
+
+    monkeypatch.setattr(cli, "call", model)
+    poll(0)
+    row = conn.execute("SELECT * FROM escalation WHERE state = 'OPEN'").fetchone()
+    action = conn.execute("SELECT result, summary FROM agent_action ORDER BY id DESC LIMIT 1").fetchone()
+    assert row and row["kind"] == "PLAN" and calls == ["Read,Glob,Grep"] and not requests, tuple(action) if action else None
+    assert not git(remote["path"], "branch", "--list", HEAD).strip()
+    fields = {"choice": "Approve"}
+    if mode == "ASK":
+        fields = {"choice": "Change the plan: …", "draft": row["prepared"].replace("new value", "edited value")}
+    assert "Answer saved." in post(client, f"/work/escalations/{row['id']}/answer", fields).text
+    poll(15)
+    if mode == "ASK":
+        prepare = conn.execute("SELECT * FROM escalation WHERE state = 'OPEN'").fetchone()
+        assert prepare["kind"] == "APPROVE_PUSH" and not requests
+        assert not git(remote["path"], "branch", "--list", HEAD).strip()
+        assert "Answer saved." in post(client, f"/work/escalations/{prepare['id']}/answer", {"choice": "Push"}).text
+        poll(30)
+    assert calls == ["Read,Glob,Grep", "Read,Glob,Grep,Edit,Write"]
+    assert git(remote["path"], "show", f"refs/heads/{HEAD}:example.txt") == "new\n"
+    assert git(remote["path"], "show", "refs/heads/main:example.txt") == "old\n"
+    [(path, request)] = requests
+    assert path == f"{API}/pulls" and request["head"] == HEAD and request["base"] == "main"
+    assert request["draft"] is True and request["body"].endswith("Closes #41\n\nOpened by PMD agent")
+    assert "Read the file" in request["body"]
+    assert conn.execute("SELECT state FROM work_item WHERE kind = 'PR' AND number = 55").fetchone()[0] == "DRAFT"
+    assert "Present · expires 2027-01-15" in client.get("/settings/agent").text
+    poll(45)
+    assert len(requests) == 1
+    assert conn.execute("SELECT state FROM work_item WHERE kind = 'ISSUE'").fetchone()[0] == "PR_OPEN"
+
+
+def test_new_issue_in_off_source_gets_no_plan(conn, issue_feed):
+    _, requests, _, poll = issue_feed
+    poll(0)
+    assert conn.execute("SELECT state FROM work_item WHERE kind = 'ISSUE'").fetchone()[0] == "NEW"
+    assert not conn.execute("SELECT 1 FROM agent_action").fetchone() and not requests
+
+
+def test_close_answer_posts_marked_comment_and_leaves_issue_open(conn, client, issue_feed):
+    source, requests, _, poll = issue_feed
+    poll(0)
+    hand.save_source_agent(conn, source, {"mode": "ASK", "confirm": "1"})
+    item_id = conn.execute("SELECT id FROM work_item WHERE kind = 'ISSUE'").fetchone()[0]
+    escalation = conn.execute("""
+        INSERT INTO escalation(work_item_id, kind, question, options, recommended, prepared, created_at)
+        VALUES (?, 'CLOSE', 'Post a comment?', '["Post it","Keep it open"]', 0, 'Already resolved.', ?) RETURNING id
+    """, (item_id, NOW.isoformat())).fetchone()[0]
+    assert "Answer saved." in post(client, f"/work/escalations/{escalation}/answer",
+                                  {"choice": "Post it", "draft": "Verified, already resolved."}).text
+    poll(15)
+    poll(30)
+    assert requests == [(f"{API}/issues/41/comments", {"body": "PMD agent: Verified, already resolved."})]
+    assert tuple(conn.execute("SELECT github_state, state FROM work_item").fetchone()) == ("OPEN", "NOT_FOR_AGENT")
+
+
+@pytest.mark.parametrize(("files", "size", "expected"), [
+    ([".github/workflows/fixture.yml"], "S", "protected paths"),
+    (["example.txt"], "L", "size or changed-file limit"),
+    (["one.txt", "two.txt"], "M", "size or changed-file limit"),
+    (["../example.txt"], "S", "repository-relative"),
+])
+def test_plan_cannot_include_protected_files_or_exceed_limits(files, size, expected):
+    proposed = editor.Plan(steps=["Change one example"], files=files, check="Read the file", size=size)
+    assert expected in plan.rule(proposed, {"protected_paths": "[]", "max_files": 1})
+
+
+def test_planner_supplies_read_tools_to_restricted_cli(config, tmp_path, monkeypatch):
+    def call(prompt, schema, *, tools, **kwargs):
+        command = cli.build_command(prompt, schema, tools=tools, model=None, budget_usd=1)
+        assert "--restricted" in command and command[command.index("--tools") + 1] == "Read,Glob,Grep"
+        return cli.CliResult({"outcome": "NO_CHANGE"})
+
+    monkeypatch.setattr(cli, "call", call)
+    assert plan.act(None, {}, config=config, cwd=tmp_path, timeout=10, budget_usd=1).data == {"outcome": "NO_CHANGE"}

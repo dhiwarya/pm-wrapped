@@ -232,8 +232,59 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
         detail = work.work_item_detail(conn, source_key, kind, number, project_key=scope["key"] if scope else None)
         if detail["item"] is None:
             raise StarletteHTTPException(status_code=404)
-        ctx = present.work_detail(conn, app.state.now(), detail)
+        ctx = present.work_detail(conn, app.state.now(), detail, artifact_path)
         return render(request, "work_detail.html", ctx, nav=page, conn=conn, scope_path=f"/work/{page}")
+
+    def artifact_path(action_id, name):
+        root = config.data_dir.resolve()
+        path = root / "actions" / str(action_id) / name
+        return path if path.is_file() and path.resolve() == path else None
+
+    @app.get("/work/actions/{action_id:int}/diff", response_class=PlainTextResponse)
+    @app.get("/work/actions/{action_id:int}/check-log", response_class=PlainTextResponse)
+    def work_artifact(request: Request, action_id: int, conn: sqlite3.Connection = Depends(get_conn)):
+        row = conn.execute("SELECT work_item_id FROM agent_action WHERE id = ?", (action_id,)).fetchone()
+        if not row or not work.visible_item(conn, row["work_item_id"]):
+            return PlainTextResponse("Action not found.", status_code=404)
+        name = "diff.patch" if request.url.path.endswith("/diff") else "check.log"
+        path = artifact_path(action_id, name)
+        try:
+            if path:
+                return PlainTextResponse(path.read_text(encoding="utf-8", errors="replace"),
+                                         headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+        except OSError:
+            pass
+        return PlainTextResponse("Action artifact not found.", status_code=404)
+
+    @app.post("/work/items/{item_id:int}/control")
+    async def work_control(request: Request, item_id: int, conn: sqlite3.Connection = Depends(get_conn)):
+        item = work.visible_item(conn, item_id)
+        if not item or item["github_state"] != "OPEN":
+            raise StarletteHTTPException(status_code=404)
+
+        def save(form):
+            hand.control_work(conn, item, form.get("control"), form.get("event_id", ""), at=app.state.now())
+            return "Item control saved."
+
+        return await act(request, work.work_href(item), save)
+
+    @app.post("/work/escalations/{escalation_id:int}/answer")
+    async def work_answer(request: Request, escalation_id: int, conn: sqlite3.Connection = Depends(get_conn)):
+        row = conn.execute("SELECT work_item_id FROM escalation WHERE id = ?", (escalation_id,)).fetchone()
+        item = work.visible_item(conn, row["work_item_id"]) if row else None
+        if not item or item["github_state"] != "OPEN":
+            raise StarletteHTTPException(status_code=404)
+
+        def save(form):
+            hand.answer_escalation(conn, item, escalation_id, form.get("choice"), form.get("text"), form.get("draft"),
+                                   at=app.state.now())
+            try:
+                app.state.spawn(["tick", "--trigger", "hand"])
+            except OSError:
+                return "Answer saved. The agent will act on its next tick."
+            return "Answer saved. The agent check has started."
+
+        return await act(request, f"{work.work_href(item)}#escalation-{escalation_id}", save)
 
     @app.get("/graph", response_class=HTMLResponse)
     @app.get("/p/{key}/graph", response_class=HTMLResponse)
@@ -370,7 +421,34 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
             ctx.update(general_context(conn))
         elif settings_tab == "schedules":
             ctx.update(schedules_context(conn, request))
+        elif settings_tab == "agent":
+            scope = scoped_project(conn, request)
+            ctx.update(present.agent_settings(conn, config.data_dir, scope["key"] if scope else None))
         return render(request, "settings.html", ctx, nav="settings", conn=conn)
+
+    @app.post("/settings/agent/sources/{source_id:int}")
+    async def agent_source_save(request: Request, source_id: int, conn: sqlite3.Connection = Depends(get_conn)):
+        def save(form):
+            hand.save_source_agent(conn, source_id, form)
+            return "Agent source settings saved."
+
+        return await act(request, "/settings/agent", save)
+
+    @app.post("/settings/agent/limits")
+    async def agent_limits_save(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
+        def save(form):
+            hand.save_agent_limits(conn, form)
+            return "Agent limits saved."
+
+        return await act(request, "/settings/agent", save)
+
+    @app.post("/work/agent/pause")
+    async def agent_pause(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
+        def save(form):
+            hand.pause_agent(conn, form.get("paused"))
+            return "Agent paused." if form["paused"] == "1" else "Agent resumed."
+
+        return await act(request, "/", save)
 
     def general_context(conn):
         return {

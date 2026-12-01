@@ -10,21 +10,42 @@
 </div>
 <div class="tagrow work-item-tags">
   {{ work_badges(item) }}<span class="tag">Turn · {{ item.turn_label }}</span><span class="tag">Agent {{ item.agent_mode }}</span>
+  {% if item.github_state == "OPEN" %}
+  <form method="post" action="/work/items/{{ item.id }}/control" class="tagrow">
+    <button type="submit" class="btn" name="control" value="{{ 'RESUMED' if item_control.paused else 'PAUSED' }}">{{ 'Resume' if item_control.paused else 'Pause' }}</button>
+    <button type="submit" class="btn" name="control" value="{{ 'HANDED_BACK' if item_control.owner_takes else 'OWNER_TAKES' }}">{{ 'Hand back to the agent' if item_control.owner_takes else "I'll do it myself" }}</button>
+  </form>
+  {% endif %}
 </div>
 <div class="bento">
   {% for escalation in escalations %}
   <section class="tile t-pink esc s12" id="escalation-{{ escalation.id }}">
     <div class="eyebrow">⚑ Open escalation · {{ escalation.kind|lower|replace("_", " ") }}</div>
     <h2>{{ escalation.question }}</h2>
-    {% if escalation.context %}<h3>Context</h3><pre class="esc-ctx">{{ json_pretty(escalation.context) if escalation.context is mapping or escalation.context is sequence and escalation.context is not string else escalation.context }}</pre>{% endif %}
-    {% if escalation.prepared %}<h3>Prepared text</h3><pre class="esc-ctx">{{ escalation.prepared }}</pre>{% endif %}
-    {% if escalation.options %}
-    <h3>Options</h3>
-    <ul>
+    {% if escalation.rule %}<p>{{ escalation.rule }}</p>{% endif %}
+    {% if escalation.context %}<details><summary>Context</summary><pre class="esc-ctx">{{ json_pretty(escalation.context) }}</pre>
+      {% for url in escalation.source_urls %}<a class="src" href="{{ url }}">Open input on GitHub</a>{% endfor %}
+    </details>{% endif %}
+    {% if escalation.has_diff %}<a class="src" href="/work/actions/{{ escalation.action_id }}/diff">Show prepared diff</a>{% endif %}
+    {% if escalation.has_log %}<a class="src" href="/work/actions/{{ escalation.action_id }}/check-log">Show check log</a>{% endif %}
+    {% if escalation.answered_at %}
+      {% if escalation.prepared %}<pre class="esc-ctx">{{ escalation.prepared }}</pre>{% endif %}
+      <p>Answer saved. The agent will apply it when it checks this item.</p>
+    {% else %}
+    <form method="post" action="/work/escalations/{{ escalation.id }}/answer" class="stack">
+      {% if escalation.prepared %}
+        {% if escalation.editable %}
+        <label>{{ "Prepared plan" if escalation.kind == "PLAN" else "Drafted reply" }}<textarea name="draft" rows="{{ 10 if escalation.kind == 'PLAN' else 4 }}" maxlength="16000">{{ escalation.prepared }}</textarea></label>
+        {% else %}<pre class="esc-ctx">{{ escalation.prepared }}</pre>{% endif %}
+      {% endif %}
+      <div class="tagrow">
       {% for option in escalation.options %}
-      <li>{{ option.label or option.text or option.choice or json_pretty(option) if option is mapping else option }}{% if loop.index0 == escalation.recommended %} · Recommended{% endif %}</li>
+        <button class="pill{% if loop.index0 != escalation.recommended %} ghost{% endif %}" type="submit" name="choice" value="{{ option }}">{{ option }}{% if loop.index0 == escalation.recommended %} · Recommended{% endif %}</button>
       {% endfor %}
-    </ul>
+      </div>
+      <label>Your instruction <textarea name="text" rows="2" maxlength="16000"></textarea></label>
+      <div><button class="pill ghost" type="submit" name="choice" value="TEXT">Do it this way</button></div>
+    </form>
     {% endif %}
   </section>
   {% endfor %}
@@ -46,7 +67,15 @@
             {% if entry.path %}<code>{{ entry.path }}{% if entry.line %}:{{ entry.line }}{% endif %}</code>{% endif %}
             {% if entry.files_changed or entry.lines_changed %}<span class="d">{{ entry.files_changed }} files · {{ entry.lines_changed }} lines</span>{% endif %}
             {% if entry.check_result %}<span class="d">{{ entry.check_result }}</span>{% endif %}
+            {% if entry.has_diff %}<a class="src" href="/work/actions/{{ entry.id }}/diff">Show diff</a>{% endif %}
+            {% if entry.has_log %}<a class="src" href="/work/actions/{{ entry.id }}/check-log">Show check log</a>{% endif %}
             {% if entry.provider %}<span class="d">{{ entry.provider }} · ${{ "%.2f"|format(entry.model_cost) }} · {{ entry.model_seconds }}s</span>{% endif %}
+            {% if entry.dismissible and item.github_state == "OPEN" %}
+            <form method="post" action="/work/items/{{ item.id }}/control">
+              <input type="hidden" name="event_id" value="{{ entry.id }}">
+              <button type="submit" class="pill sm ghost" name="control" value="DISMISS_INPUT">Dismiss</button>
+            </form>
+            {% endif %}
           </div>
         </div>
       </li>

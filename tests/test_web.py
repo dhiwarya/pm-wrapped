@@ -259,7 +259,7 @@ def test_settings_tabs_and_legacy_routes(client):
     add_project(client, "BETA", "Beta rollout")
     settings = client.get("/settings?p=BETA", follow_redirects=False)
     assert settings.status_code == 303 and settings.headers["location"] == "/settings/project?p=BETA"
-    for tab, content in (("project", "Edit project"), ("agent", "Agent settings arrive with the agent."),
+    for tab, content in (("project", "Edit project"), ("agent", "Agent mode per source"),
                          ("schedules", "Rebuild baseline"), ("general", "Holidays for all projects")):
         page = client.get(f"/settings/{tab}?p=BETA").text
         assert f'href="/settings/{tab}?p=BETA" aria-current="page"' in page

@@ -23,6 +23,7 @@ from ..adapters.wbs import is_wbs_path
 from ..rules.pulls import assess
 from ..rules.gates import need_call_count, split_next_gate, task_days_late
 from ..rules.workdays import working_days_left, working_days_past
+from ..work.state import controls
 
 # Design §6-9 R-V2: icon + word for every status, and the tile colour of the value.
 STATUS = {
@@ -593,12 +594,29 @@ def work_overview(conn, now, scope):
         modes.setdefault(source["mode"], []).append(source["repository"])
     projects = [scope] if scope else hand.list_projects(conn, ("ACTIVE",))
     return {"day_text": full_date(today(conn, now)), "needs_count": need["count"], "needs_rows": rows,
+            "agent_paused": hand.get_setting(conn, "agent_paused", "0").lower() in ("1", "true", "on", "yes"),
             "reason": need["reason"], "reads": reads,
             "modes": [f"{mode} on {', '.join(repos)}" for mode, repos in modes.items()],
             "pull_rows": work_rows(conn, now, prs),
             "issue_rows": work_rows(conn, now, list(filter(open_work, lists["issues"]["items"]))),
             "owed_rows": work_rows(conn, now, lists["reviews"]["items"]),
             "gates": work_gate_tags(conn, now, projects), "work_counts": lists["work_counts"]}
+
+
+def agent_settings(conn, data_dir, project_key):
+    sources = conn.execute("""
+        SELECT s.id, s.github_repo, p.name AS project, coalesce(a.mode, 'OFF') AS mode,
+               coalesce(a.check_command, '') AS check_command, coalesce(a.protected_paths, '[]') AS protected_paths,
+               coalesce(a.branch_prefix, 'pmd/') AS branch_prefix, coalesce(a.max_lines, 200) AS max_lines,
+               coalesce(a.max_files, 10) AS max_files, coalesce(a.check_network, 0) AS check_network
+        FROM source s JOIN project p ON p.id = s.project_id LEFT JOIN source_agent a ON a.source_id = s.id
+        WHERE p.state <> 'ARCHIVED' AND s.github_repo <> '' AND (? IS NULL OR p.key = ?)
+        ORDER BY p.name, s.github_repo
+    """, (project_key, project_key))
+    keys = ("agent_daily_budget_usd", "agent_action_budget_usd", "agent_actions_per_tick", "agent_attempts_per_day")
+    return {"agent_sources": [dict(row, protected_paths="\n".join(json.loads(row["protected_paths"]))) for row in sources],
+            "agent_limits": {key: hand.get_setting(conn, key, "2") for key in keys},
+            "write_token_status": work.write_token_status(data_dir)}
 
 
 def work_reviews(conn, now, project_key):
@@ -626,7 +644,7 @@ def work_source_link(conn, link, repositories):
     return dict(source, read_by=work_word(link["read_by"]))
 
 
-def work_detail(conn, now, detail):
+def work_detail(conn, now, detail, artifact):
     item = work_rows(conn, now, [detail["item"]])[0]
     sources = {row["id"]: row["github_repo"] for row in conn.execute("SELECT id, github_repo FROM source")}
     owner = {(row["source_id"], row["kind"], row["number"]): row
@@ -658,20 +676,34 @@ def work_detail(conn, now, detail):
         links.append({"kind": link["kind"], "label": label, "url": url, "source": work_source_link(conn, link, sources)})
     tz = zone(conn)
     activity = []
+    control = controls(detail["controls"])
     for event in detail["events"]:
         activity.append(dict(event, label=work_word(event["kind"]), when=when_text(event["at"], tz, now),
-                             url=https_url(event["url"]), badge="hand"))
+                             url=https_url(event["url"]), badge="hand",
+                             dismissible=work.dismissible_input(item, event, control)))
     for action in detail["agent_actions"]:
         at = action["ended_at"] or action["started_at"]
         sha = action["pushed_sha"]
         activity.append(dict(action, at=at, when=when_text(at, tz, now), label=work_word(action["kind"]),
                              body=action["summary"], badge="agent", result_label=work_word(action["result"] or "RUNNING"),
+                             has_diff=bool(artifact(action["id"], "diff.patch")),
+                             has_log=bool(artifact(action["id"], "check.log")),
                              commit_url=f"https://github.com/{item['repository']}/commit/{url_quote(sha, safe='')}" if sha else "",
                              replies=[url for value in json.loads(action["reply_urls"]) if (url := https_url(value))]))
     activity.sort(key=lambda entry: (datetime.fromisoformat(entry["at"]), entry["id"]), reverse=True)
-    escalations = [dict(row, options=json.loads(row["options"]),
-                        context=json.loads(row["context"])) for row in detail["open_escalations"]]
-    return {"item": item, "links": links, "activity": activity, "escalations": escalations, "closing_url": closing_url}
+    escalations = []
+    for row in detail["open_escalations"]:
+        context = json.loads(row["context"])
+        prepared = row["prepared"]
+        has_diff = bool(row["action_id"] and prepared.endswith("/diff.patch") and artifact(row["action_id"], "diff.patch"))
+        has_log = bool(row["action_id"] and prepared.endswith("/check.log") and artifact(row["action_id"], "check.log"))
+        urls = [context.get("url"), *context.get("input_urls", ())]
+        escalations.append(dict(row, options=work.escalation_options(row), context=context, has_diff=has_diff, has_log=has_log,
+                                source_urls=list(dict.fromkeys(url for value in urls if (url := https_url(value)))),
+                                editable=row["kind"] in ("PLAN", "CLOSE", "QUESTION"),
+                                prepared="" if prepared.endswith(("/diff.patch", "/check.log")) else prepared))
+    return {"item": item, "links": links, "activity": activity, "escalations": escalations, "closing_url": closing_url,
+            "item_control": control}
 
 
 def work_graph(conn, project_key, scope, open_filter, gates_filter, view):
