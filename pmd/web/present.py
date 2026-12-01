@@ -11,10 +11,13 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from html import escape
 from urllib.parse import quote as url_quote
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ..adapters.aidlc import STAGES
-from ..data import hand, views
+from ..adapters.links import endpoints, item_url
+from ..data import hand, views, work
+from ..graph.layout import render_svg
 from ..rules.changes import highlights
 from ..adapters.wbs import is_wbs_path
 from ..rules.pulls import assess
@@ -379,6 +382,328 @@ def build_today(conn: sqlite3.Connection, now: datetime, head: dict, project: sq
             "pulls": pull_queue(conn, head, project), "head": head,
             "snap_when": when_text(snap["created_at"], tz, now) if snap else "", "sources_read": read, "problems": problems,
             "prose_failed": bool(snap and any(r["stage"] == "ST-4" and r["error"] for r in views.model_reads(conn, snap["run_id"])))}
+
+
+# ---------------------------------------------------------------- My work and Graph
+
+WORK_STATE = {
+    key: {"cls": cls, "icon": icon, "word": word}
+    for key, cls, icon, word in (
+        ("NEEDS_YOU", "need", "⚑", "Needs you"),
+        ("READY_TO_MERGE", "good", "✓", "Ready to merge"),
+        ("AGENT_WORKING", "work", "⟳", "Agent working"),
+        ("CONFLICT", "crit", "⚡", "Conflict"),
+        ("NEW_INPUT", "warn", "✎", "New input"),
+        ("CHECKS_FAILING", "crit", "✕", "Checks failing"),
+        ("WAITING_REVIEW", "unk", "⧗", "Waiting review"),
+        ("DRAFT", "unk", "◌", "Draft"),
+        ("IDLE", "unk", "○", "Open"),
+        ("OPEN", "unk", "○", "Open"),
+        ("MERGED", "done", "●", "Merged"),
+        ("CLOSED", "done", "●", "Closed"),
+        ("NEW", "unk", "○", "New"),
+        ("IN_WORK", "work", "⟳", "In work"),
+        ("PR_OPEN", "work", "⇄", "PR open"),
+        ("NOT_FOR_AGENT", "unk", "◌", "Not for agent"),
+    )
+}
+PR_ORDER = {key: index for index, key in enumerate(WORK_STATE)}
+PR_NEXT = {
+    "NEEDS_YOU": "Answer the open escalation",
+    "READY_TO_MERGE": "Review and merge on GitHub",
+    "AGENT_WORKING": "Wait for the agent",
+    "CONFLICT": "Resolve the merge conflict",
+    "NEW_INPUT": "Review the new input",
+    "CHECKS_FAILING": "Investigate the failing checks",
+    "WAITING_REVIEW": "Wait for a review",
+    "DRAFT": "Mark ready for review when complete",
+    "IDLE": "No action pending",
+}
+ISSUE_STEPS = ("New", "Plan", "In work", "PR open", "Closed")
+ISSUE_STAGE = {"NEEDS_YOU": 1, "IN_WORK": 2, "PR_OPEN": 3, "CLOSED": 4}
+
+
+def open_work(item):
+    return item["github_state"] == "OPEN"
+
+
+def https_url(value):
+    if not value or not value.startswith("https://") or "\\" in value or any(ch.isspace() or ord(ch) < 32 for ch in value):
+        return ""
+    try:
+        return value if urlsplit(value).hostname else ""
+    except ValueError:
+        return ""
+
+
+def work_ref(repository, number):
+    return f"{repository.rsplit('/', 1)[-1]}#{number}"
+
+
+def work_word(value):
+    return value.replace("_", " ").capitalize() if value and value != "NONE" else "None"
+
+
+def work_lists(conn, project_key):
+    pulls = work.my_prs(conn, project_key)
+    issues = work.my_issues(conn, project_key)
+    reviews = work.reviews_owed(conn, project_key)
+    return {"pulls": pulls, "issues": issues, "reviews": reviews, "work_counts": {
+        "pulls": sum(map(open_work, pulls["items"])), "issues": sum(map(open_work, issues["items"])),
+        "reviews": len(reviews["items"]),
+    }}
+
+
+def work_rows(conn, now, items):
+    if not items:
+        return []
+    tz = zone(conn)
+    pushed = {row["work_item_id"]: row for row in conn.execute("""
+        SELECT a.work_item_id, a.pushed_sha, coalesce(a.ended_at, a.started_at) AS at,
+                    (SELECT max(at) FROM work_event e WHERE e.work_item_id = a.work_item_id
+                     AND e.kind IN ('PUSH', 'COMMENT', 'REVIEW', 'REVIEW_COMMENT', 'ASSIGNED', 'CLOSED')) AS last_input
+        FROM agent_action a WHERE a.work_item_id IN (SELECT value FROM json_each(?))
+        AND a.result = 'PUSHED' AND a.id = (
+            SELECT id FROM agent_action WHERE work_item_id = a.work_item_id AND result = 'PUSHED' ORDER BY id DESC LIMIT 1
+        )
+    """, (json.dumps([item["id"] for item in items]),))}
+    rows = []
+    for item in items:
+        details = item["details"]
+        reviewers = ", ".join(dict.fromkeys(r["reviewer_raw"] for r in details.get("reviewers", ()) if r["reviewer_raw"]))
+        turn = {"OWNER": "You", "AGENT": "Agent", "NOBODY": "Nobody",
+                "REVIEWER": item["turn_person"] or details.get("turn_reviewer") or "Reviewer"}[item["turn"]]
+        closing = details.get("closing_pr")
+        action = pushed.get(item["id"])
+        agent_last = bool(action and (
+            (action["pushed_sha"] and item["head_sha"] == action["pushed_sha"])
+            or ((not action["pushed_sha"] or not item["head_sha"])
+                and action["at"] >= (action["last_input"] or ""))
+        ))
+        rows.append(dict(item, ref=work_ref(item["repository"], item["number"]), url=https_url(item["url"]),
+                         href=work.work_href(item) if item["kind"] != "REVIEW_OWED" else https_url(item["url"]),
+                         look=WORK_STATE.get(item["state"], WORK_STATE["OPEN"]), turn_label=turn,
+                         updated=when_text(details.get("updated_at") or item["changed_at"], tz, now),
+                         waiting_since=when_text(item["first_seen_at"], tz, now),
+                         agent_last=agent_last, next_step=PR_NEXT.get(item["state"], ""),
+                         review=work_word(item["review_state"]), reviewers=reviewers,
+                         checks=work_word(item["checks_state"]), merge=work_word(item["merge_state"]),
+                         step=ISSUE_STAGE.get(item["state"], 0),
+                         closing_ref=work_ref(closing["repository"], closing["number"]) if closing else ""))
+    return rows
+
+
+def work_sources(conn, project_key):
+    return conn.execute("""
+        SELECT s.github_repo AS repository, coalesce(a.mode, 'OFF') AS mode
+        FROM source s JOIN project p ON p.id = s.project_id LEFT JOIN source_agent a ON a.source_id = s.id
+        WHERE s.enabled AND s.github_repo <> '' AND p.state = 'ACTIVE' AND (? IS NULL OR p.key = ?)
+        ORDER BY s.github_repo
+    """, (project_key, project_key)).fetchall()
+
+
+def work_list(conn, now, data, page, selected, repository, sources):
+    pulls = page == "pulls"
+    all_items = data["items"]
+    items = [item for item in all_items if not repository or item["repository"].casefold() == repository.casefold()]
+    filters = [
+        ("open", "Open", open_work),
+        ("needs", "Your turn" if pulls else "Needs you",
+         lambda item: open_work(item) and (item["turn"] == "OWNER" if pulls else item["state"] == "NEEDS_YOU")),
+    ]
+    if pulls:
+        filters.extend((("agent", "Agent working", lambda item: item["state"] == "AGENT_WORKING"),
+                        ("waiting", "Waiting review", lambda item: item["state"] == "WAITING_REVIEW"),
+                        ("merged", "Merged", lambda item: item["github_state"] == "MERGED")))
+    else:
+        filters.extend((("withpr", "Has a PR", lambda item: item["state"] == "PR_OPEN"),
+                        ("notagent", "Not for the agent", lambda item: item["state"] == "NOT_FOR_AGENT"),
+                        ("closed", "Closed", lambda item: item["github_state"] == "CLOSED")))
+    groups = {key: list(filter(match, items)) for key, _, match in filters}
+    selected = selected if selected in groups else "open"
+    rows = groups[selected]
+    if pulls:
+        rows.sort(key=lambda item: PR_ORDER.get(item["state"], len(PR_ORDER)))
+    cards = [(label, len(groups[key])) for key, label, _ in filters if key in
+             (("open", "needs", "agent") if pulls else ("open", "needs", "withpr", "closed"))]
+    if pulls:
+        cards.append(("Ready to merge", sum(item["state"] == "READY_TO_MERGE" for item in items)))
+    return {"rows": work_rows(conn, now, rows), "reason": data["reason"], "cards": cards, "selected": selected,
+            "filters": [(key, label, len(groups[key])) for key, label, _ in filters], "repo": repository,
+            "repositories": sorted({source["repository"] for source in sources}, key=str.casefold)}
+
+
+def work_gate_tags(conn, now, projects):
+    day, tz = today(conn, now), zone(conn)
+    snapshot = views.current_snapshot(conn)
+    proposals = views.health_proposals(conn, snapshot["id"] if snapshot else None)
+    gates = [(project, split_next_gate(hand.list_gates(conn, project["id"]))[0]) for project in projects]
+    confirmations = hand.latest_confirmations(conn, [gate["id"] for _, gate in gates if gate])
+    tags = []
+    for project, gate in gates:
+        view = None
+        if gate:
+            view = gate_view(gate, day, hand.holiday_dates(conn, project["id"]), confirmations.get(gate["id"]), tz)
+            gate_proposal(view, proposals.get(gate["id"]))
+        tags.append({"project": project, "gate": view})
+    return tags
+
+
+def work_read_times(conn, project_key):
+    stamps = dict(conn.execute("""
+        SELECT c.part, max(c.read_at) FROM current_snapshot cs
+        JOIN source_checkpoint c ON c.snapshot_id = cs.snapshot_id
+        JOIN source s ON s.id = c.source_id JOIN project p ON p.id = s.project_id
+        WHERE c.part IN ('PULLS', 'ISSUES') AND c.read_at <> '' AND s.enabled AND s.github_repo <> ''
+          AND p.state = 'ACTIVE' AND (? IS NULL OR p.key = ?)
+        GROUP BY c.part
+    """, (project_key, project_key)))
+    if len(stamps) < 2:
+        # Older baselines recorded GitHub reads on the run, before feed checkpoints.
+        legacy = conn.execute("""
+            SELECT max(r.started_at) FROM run r JOIN run_source rs ON rs.run_id = r.id
+            JOIN source s ON s.id = rs.source_id JOIN project p ON p.id = s.project_id
+            WHERE r.feed = 'BASELINE' AND r.result IN ('OK', 'PARTIAL') AND rs.github_read
+              AND s.enabled AND s.github_repo <> '' AND p.state = 'ACTIVE' AND (? IS NULL OR p.key = ?)
+        """, (project_key, project_key)).fetchone()[0]
+        for part in ("PULLS", "ISSUES"):
+            stamps.setdefault(part, legacy)
+    return stamps
+
+
+def work_overview(conn, now, scope):
+    project_key = scope["key"] if scope else None
+    lists = work_lists(conn, project_key)
+    need = work.needs_you(conn, project_key)
+    rows = []
+    for entry in need["items"]:
+        item = entry.get("item")
+        if item:
+            url = https_url(item["url"])
+            if entry["kind"] == "ESCALATION" and item["kind"] != "REVIEW_OWED":
+                url = f"{work.work_href(item)}#escalation-{entry['escalation']['id']}"
+            entry = dict(entry, ref=work_ref(item["repository"], item["number"]), url=url)
+        rows.append(entry)
+    prs = sorted(filter(open_work, lists["pulls"]["items"]), key=lambda item: PR_ORDER.get(item["state"], len(PR_ORDER)))
+    tz = zone(conn)
+    reads = {part.lower(): f"read {when_text(stamp, tz, now)}" if stamp else "not yet read"
+             for part, stamp in work_read_times(conn, project_key).items()}
+    modes = {}
+    for source in work_sources(conn, project_key):
+        modes.setdefault(source["mode"], []).append(source["repository"])
+    projects = [scope] if scope else hand.list_projects(conn, ("ACTIVE",))
+    return {"day_text": full_date(today(conn, now)), "needs_count": need["count"], "needs_rows": rows,
+            "reason": need["reason"], "reads": reads,
+            "modes": [f"{mode} on {', '.join(repos)}" for mode, repos in modes.items()],
+            "pull_rows": work_rows(conn, now, prs),
+            "issue_rows": work_rows(conn, now, list(filter(open_work, lists["issues"]["items"]))),
+            "owed_rows": work_rows(conn, now, lists["reviews"]["items"]),
+            "gates": work_gate_tags(conn, now, projects), "work_counts": lists["work_counts"]}
+
+
+def work_reviews(conn, now, project_key):
+    lists = work_lists(conn, project_key)
+    waiting = work.waiting_on_others(conn, project_key)["items"]
+    return {"owed_rows": work_rows(conn, now, lists["reviews"]["items"]),
+            "waiting_rows": work_rows(conn, now, [item for item in waiting if item["kind"] == "PR"]),
+            "reason": lists["reviews"]["reason"], "work_counts": lists["work_counts"]}
+
+
+def work_source_link(conn, link, repositories):
+    source = src_link(link, repositories)
+    source["url"] = https_url(source["url"])
+    if not source["url"] and link["read_by"] == "MODEL" and link.get("src_path"):
+        fact = conn.execute("""
+            SELECT id, snapshot_id FROM fact
+            WHERE snapshot_id = coalesce(?, (SELECT snapshot_id FROM current_snapshot))
+              AND kind = 'link.stated' AND read_by = 'MODEL' AND quote = ?
+              AND src_source_id IS ? AND src_commit IS ? AND src_path = ? AND src_line_from IS ?
+            ORDER BY id LIMIT 1
+        """, (link.get("snapshot_id"), link["quote"], link["src_source_id"], link["src_commit"],
+              link["src_path"], link["src_line_from"])).fetchone()
+        if fact:
+            source["url"] = f"/facts/{fact['id']}?snapshot={fact['snapshot_id']}"
+    return dict(source, read_by=work_word(link["read_by"]))
+
+
+def work_detail(conn, now, detail):
+    item = work_rows(conn, now, [detail["item"]])[0]
+    sources = {row["id"]: row["github_repo"] for row in conn.execute("SELECT id, github_repo FROM source")}
+    owner = {(row["source_id"], row["kind"], row["number"]): row
+             for rows in (work.my_prs(conn), work.my_issues(conn)) for row in rows["items"]}
+    links = []
+    key = item["source_id"], item["kind"], item["number"]
+    closing = item["details"].get("closing_pr")
+    closing_url = ""
+    if closing:
+        candidates = [pr for pr in owner.values() if pr["kind"] == "PR"
+                      and all(pr[field] == closing.get(field) for field in ("source_key", "repository", "number"))]
+        scoped = next((pr for pr in candidates if pr["project_key"] == item["project_key"]), None)
+        pr = scoped or (candidates[0] if len(candidates) == 1 else None)
+        closing_url = (work.work_href(pr) if pr else https_url(closing.get("url"))
+                       or https_url(item_url(closing["repository"], "PR", closing["number"])))
+    for link in detail["links"]:
+        start, target = endpoints(link)
+        other = target if start == key else start
+        sid, kind, number = other
+        if kind == "OUTSIDE":
+            label, url = link["to_url"], https_url(link["to_url"])
+        else:
+            label = work_ref(sources[sid], number)
+            url = work.work_href(owner[other]) if other in owner else https_url(item_url(sources[sid], kind, number))
+        if closing and target == key and link["kind"] == "CLOSES" and start in owner:
+            pr = owner[start]
+            if (pr["repository"], pr["number"]) == (closing["repository"], closing["number"]):
+                closing_url = url
+        links.append({"kind": link["kind"], "label": label, "url": url, "source": work_source_link(conn, link, sources)})
+    tz = zone(conn)
+    activity = []
+    for event in detail["events"]:
+        activity.append(dict(event, label=work_word(event["kind"]), when=when_text(event["at"], tz, now),
+                             url=https_url(event["url"]), badge="hand"))
+    for action in detail["agent_actions"]:
+        at = action["ended_at"] or action["started_at"]
+        sha = action["pushed_sha"]
+        activity.append(dict(action, at=at, when=when_text(at, tz, now), label=work_word(action["kind"]),
+                             body=action["summary"], badge="agent", result_label=work_word(action["result"] or "RUNNING"),
+                             commit_url=f"https://github.com/{item['repository']}/commit/{url_quote(sha, safe='')}" if sha else "",
+                             replies=[url for value in json.loads(action["reply_urls"]) if (url := https_url(value))]))
+    activity.sort(key=lambda entry: (datetime.fromisoformat(entry["at"]), entry["id"]), reverse=True)
+    escalations = [dict(row, options=json.loads(row["options"]),
+                        context=json.loads(row["context"])) for row in detail["open_escalations"]]
+    return {"item": item, "links": links, "activity": activity, "escalations": escalations, "closing_url": closing_url}
+
+
+def work_graph(conn, project_key, scope, open_filter, gates_filter, view):
+    mine = scope != "all"
+    open_only = open_filter not in ("0", "false", "off")
+    gates = gates_filter in ("1", "true", "on")
+    table = view == "table"
+    data = work.graph_data(conn, project_key, "mine" if mine else "all", open_only, gates)
+    nodes = {}
+    for node in data["nodes"]:
+        kind = node["kind"]
+        url = node.get("href") or https_url(node.get("url"))
+        if not url and not node.get("url") and kind in ("PR", "ISSUE"):
+            url = https_url(item_url(node["repository"], kind, node["number"]))
+        if kind == "GATE":
+            key = url_quote(node["project_key"], safe="")
+            url = f"/p/{key}?tab=gates&p={key}#g-{node['number']}"
+        label = (work_ref(node["repository"], node["number"]) if kind in ("PR", "ISSUE")
+                 else node.get("title") or node.get("url"))
+        nodes[node["id"]] = dict(node, href=url, url=https_url(node.get("url")), label=label)
+    repos = repos_of(conn)
+    links = []
+    for link in data["links"]:
+        start, target = nodes[link["source"]], nodes[link["target"]]
+        citation = work_source_link(conn, link, repos)
+        if link["kind"] == "EVIDENCE_FOR":
+            citation = dict(citation, url=target["href"], label="Gate evidence")
+        links.append(dict(link, src_url=citation["url"], citation=citation, start=start, end=target))
+    limit = len(nodes) > 150
+    return {"mine": mine, "open_only": open_only, "show_gates": gates, "table": table, "limit": limit,
+            "reason": data["reason"], "links": links, "node_count": len(nodes),
+            "svg": render_svg(nodes.values(), links) if nodes and not table and not limit else ""}
 
 
 # ---------------------------------------------------------------- V-5 Project

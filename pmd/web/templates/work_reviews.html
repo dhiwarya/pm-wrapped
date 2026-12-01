@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% from "_work.html" import list_row, work_reason %}
+{% block title %}Reviews · pm·dash{% endblock %}
+{% block main %}
+<div class="vhead"><div><div class="crumbs"><a href="{{ with_query('/', p=scope_key) }}">My work</a></div><h1>Reviews</h1></div></div>
+{{ work_reason(reason, scope, manual_scope) }}
+<section class="work-review-list">
+  <h2 class="subh">You owe</h2>
+  <div class="list">
+    {% for item in owed_rows %}{{ list_row(item, "owed") }}
+    {% else %}<p class="work-empty">No reviews requested from you.</p>{% endfor %}
+  </div>
+</section>
+<section class="work-review-list">
+  <h2 class="subh">Your pull requests waiting on others</h2>
+  <div class="list">
+    {% for item in waiting_rows %}{{ list_row(item, "waiting") }}
+    {% else %}<p class="work-empty">None waiting for a reviewer.</p>{% endfor %}
+  </div>
+</section>
+{% endblock %}

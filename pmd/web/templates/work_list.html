@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% from "_work.html" import check_now, list_row, work_reason %}
+{% set page = "Pull requests" if nav == "pulls" else "Issues" %}
+{% block title %}{{ page }} · pm·dash{% endblock %}
+{% block main %}
+<div class="vhead">
+  <div><div class="crumbs"><a href="{{ with_query('/', p=scope_key) }}">My work</a></div><h1>{{ page }}</h1></div><span class="spacer"></span>
+  {{ check_now("/feeds/" ~ nav ~ "/run", scope_key) }}
+</div>
+{{ work_reason(reason, scope, manual_scope) }}
+<div class="kpis">
+  {% for label, count in cards %}
+  <div class="tile kpi {{ ('t-blue', 't-pink', 't-violet', 't-lime')[loop.index0] }}">
+    <div class="eyebrow">{{ label }}</div><div class="v">{{ count }}</div>
+  </div>
+  {% endfor %}
+</div>
+<div class="filters work-filters">
+  <nav class="seg" aria-label="Filter {{ page|lower }}">
+    {% for key, label, count in filters %}
+    <a href="{{ with_query('/work/' ~ nav, p=scope_key, f=key, repo=repo) }}"{% if key == selected %} aria-current="page"{% endif %}>
+      {{ label }} <span class="soft num">{{ count }}</span>
+    </a>
+    {% endfor %}
+  </nav>
+  <span class="spacer"></span>
+  <form class="row" method="get" action="/work/{{ nav }}">
+    {% if scope_key %}<input type="hidden" name="p" value="{{ scope_key }}">{% endif %}
+    <input type="hidden" name="f" value="{{ selected }}">
+    <label>Repository
+      <select name="repo">
+        <option value="">All</option>
+        {% for repository in repositories %}
+        <option value="{{ repository }}"{% if repository|lower == repo|lower %} selected{% endif %}>{{ repository }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <button class="btn" type="submit">Apply</button>
+  </form>
+</div>
+<div class="list">
+  {% for item in rows %}{{ list_row(item, nav) }}
+  {% else %}<p class="work-empty">No {{ page|lower }} match these filters.</p>{% endfor %}
+</div>
+{% endblock %}

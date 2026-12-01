@@ -18,7 +18,7 @@
     } catch {}
   }
 
-  if (page.searchParams.has("p")) {
+  if (page.searchParams.has("p") || scope) {
     rememberScope(scope);
   } else {
     let remembered;

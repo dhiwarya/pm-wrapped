@@ -59,7 +59,7 @@ def test_baseline_digest_story_and_confirmation(config, conn, client, tmp_path):
     assert fact["read_by"] == "MODEL" and fact["src_line_from"] == fact["src_line_to"]
     assert any(row["kind"] == "STATED" for row in views.snapshot_rows(conn, "blocker", outcome.snapshot_id, pid))
     assert "alpha waits for the base image review." in client.get(f"/facts/{fact['id']}").text
-    today = client.get("/")
+    today = client.get("/today")
     assert "Proposed by PM Dash" in today.text and "A review is pending" in today.text
     assert "Codex fallback" in client.get("/runs").text
     digest = views.digest(conn, "2026-11-25")
@@ -74,7 +74,7 @@ def test_baseline_digest_story_and_confirmation(config, conn, client, tmp_path):
     assert saved["value"] == "AT_RISK" and saved["answered_proposal_id"] == proposal["id"]
     assert "Currently confirmed at risk." in client.get("/story/2026-11-25").text
     assert ">Confirm</button>" not in client.get("/story/2026-11-25").text
-    assert "Nothing needs your call" in client.get("/").text
+    assert "Nothing needs your call" in client.get("/today").text
 
 
 def test_scoped_snapshot_and_daily_diff_keep_other_projects_and_early_changes(config, conn, tmp_path):

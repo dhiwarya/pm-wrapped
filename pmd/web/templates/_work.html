@@ -1,0 +1,57 @@
+{% from "_ui.html" import sticker %}
+
+{% macro work_reason(reason, scope, manual_scope) -%}
+{% if reason %}
+<p class="scope">{{ reason }} <a href="{{ with_query('/settings/general', p=scope.key if scope else '') }}">Settings → General</a></p>
+{% elif manual_scope %}
+<p class="scope">{{ scope.name }} has no enabled GitHub repositories. <a href="{{ with_query('/settings/project', p=scope.key, tab='sources') }}">Project settings → Sources</a></p>
+{% endif %}
+{%- endmacro %}
+
+{% macro check_now(action, scope_key) -%}
+<form method="post" action="{{ with_query(action, p=scope_key) }}">
+  <button type="submit" class="btn">Check now</button>
+</form>
+{%- endmacro %}
+
+{% macro path_to_close(item) -%}
+<span class="path" role="group" aria-label="Path to close">
+  {% for step in ("New", "Plan", "In work", "PR open", "Closed") %}
+  <span{% if loop.index0 < item.step %} class="done"{% elif loop.index0 == item.step %} class="on" aria-current="step"{% endif %}>
+    {% if loop.index0 < item.step %}<span aria-hidden="true">✓</span> {% endif %}{{ step }}
+  </span>
+  {% endfor %}
+</span>
+{%- endmacro %}
+
+{% macro work_badges(item) -%}
+{{ sticker(item.look, extra="sm") }}
+{% if item.agent_last %}<span class="own ag">agent</span>{% endif %}
+{%- endmacro %}
+
+{% macro list_row(item, page) -%}
+{% set owed = page == "owed" %}
+<{% if item.href %}a href="{{ item.href }}"{% else %}div{% endif %} class="lrow work-row">
+  <span class="ic {{ item.look.cls }}" aria-hidden="true">{{ "✎" if owed else item.look.icon }}</span>
+  <span class="t">{{ item.title }}</span>
+  <span class="r">
+    {% if owed %}{{ sticker({"cls": "warn", "icon": "⧗", "word": "Review requested"}, extra="sm") }}
+    {% else %}{{ work_badges(item) }}{% endif %}
+  </span>
+  {% if item.href %}<span class="chev" aria-hidden="true">›</span>{% endif %}
+  <span class="meta">
+    <span>{{ item.ref }}</span>
+    {% if owed %}
+    · by {{ item.author_raw or "Unknown" }} · waiting since {{ item.waiting_since }}
+    {% elif page == "issues" %}
+    · opened by {{ item.author_raw or "Unknown" }}{% if item.details.labels %} · {{ item.details.labels|join(", ") }}{% endif %}
+    {% if item.closing_ref %} · closing PR {{ item.closing_ref }}{% endif %} · updated {{ item.updated }}
+    {{ path_to_close(item) }}
+    {% else %}
+    {% if page == "pulls" and (item.head or item.base) %} · <code>{{ item.head or "?" }} → {{ item.base or "?" }}</code>{% endif %}
+    · {{ item.review }}{% if item.reviewers %} · {{ item.reviewers }}{% endif %}
+    {% if page == "pulls" %} · checks {{ item.checks|lower }}{% endif %} · updated {{ item.updated }}
+    {% endif %}
+  </span>
+</{% if item.href %}a{% else %}div{% endif %}>
+{%- endmacro %}

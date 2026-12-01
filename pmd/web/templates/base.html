@@ -12,19 +12,27 @@
 </head>
 <body data-project-scope="{{ scope_key }}">
 {% from "_ui.html" import sticker %}
-{% macro page_link(key, href, icon, label, count=none) -%}
+{% macro page_link(key, href, icon, label, count=none, count_label="") -%}
 <a href="{{ with_query(href, p=scope_key) }}"{% if nav == key or (key == "settings" and nav in ("project", "runs")) %} aria-current="page"{% endif %}>
-  <span class="ic" aria-hidden="true">{{ icon }}</span>{{ label }}{% if count is not none %}<span class="count" aria-label="{{ count }} open {{ plural(count, "pull request") }}">{{ count }}</span>{% endif %}
+  <span class="ic" aria-hidden="true">{{ icon }}</span>{{ label }}{% if count is not none %}<span class="count" aria-label="{{ count }} {{ plural(count, count_label) }}{{ ' owed' if key == 'reviews' else '' }}">{{ count }}</span>{% endif %}
 </a>
 {%- endmacro %}
+{% set in_work = nav in ("work", "pulls", "issues", "reviews") %}
 <div class="app">
   <aside class="side" id="page-sidebar">
     <a class="brand" href="{{ with_query('/', p=scope_key) }}"><svg viewBox="0 0 32 32" aria-hidden="true"><rect x="3" y="3" width="26" height="26" rx="7" fill="var(--blue)"/><path d="M10 21V11h6a4 4 0 0 1 0 8h-6" stroke="#fff" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>PM Dash</a>
     <nav class="nav" aria-label="Pages">
-      {{ page_link("today", "/", "☀︎", "Today") }}
+      {{ page_link("today", "/today", "☀︎", "Today") }}
       <div class="sec">My work</div>
-      {{ page_link("pulls", "/pulls", "⇄", "Pull requests", pr_count) }}
+      <a class="work-top" href="{{ with_query('/', p=scope_key) }}"{% if in_work %} aria-current="true"{% endif %}>My work</a>
+      <div class="nav-work">
+        {{ page_link("work", "/", "▦", "Overview") }}
+        {{ page_link("pulls", "/work/pulls", "⇄", "Pull requests", work_counts.pulls, "open pull request") }}
+        {{ page_link("issues", "/work/issues", "◎", "Issues", work_counts.issues, "open issue") }}
+        {{ page_link("reviews", "/work/reviews", "✎", "Reviews", work_counts.reviews, "review") }}
+      </div>
       {{ page_link("timeline", "/timeline", "▤", "Timeline") }}
+      {{ page_link("graph", "/graph", "⤧", "Graph") }}
       <div class="sec">PM work</div>
       {{ page_link("units", "/units", "◫", "Units") }}
       {{ page_link("people", "/people", "◍", "People") }}
@@ -34,7 +42,7 @@
   <div class="content">
     <header class="top" id="page-toolbar">
       <div class="wrap">
-        {% set path = {"today": "Today", "pulls": "My work / Pull requests", "timeline": "Timeline", "units": "PM work / Units", "people": "PM work / People", "changes": "Today / Changes", "runs": "Settings / Schedules / Run", "project": "Settings / Project / Onboarding", "new": "Add project"} %}
+        {% set path = {"today": "Today", "work": "My work / Overview", "pulls": "My work / Pull requests", "issues": "My work / Issues", "reviews": "My work / Reviews", "timeline": "Timeline", "graph": "Graph", "units": "PM work / Units", "people": "PM work / People", "changes": "Today / Changes", "runs": "Settings / Schedules / Run", "project": "Settings / Project / Onboarding", "new": "Add project"} %}
         <span class="crumb">{{ "Settings / " ~ settings_tab|capitalize if settings_tab else path.get(nav, "PM Dash") }}{% if nav == "runs" %} {{ selected.id }}{% endif %}</span>
         <span class="spacer"></span>
         <div class="pwrap">
@@ -65,6 +73,13 @@
     <div class="flash err" role="alert" id="net-error" hidden><div class="wrap"></div></div>
     <div id="save-status" class="save-status" role="status" aria-live="polite"></div>
     <main class="wrap">
+      {% if in_work %}
+      <nav class="seg work-subnav" aria-label="My work">
+        {% for key, url, label in (("work", "/", "Overview"), ("pulls", "/work/pulls", "Pull requests"), ("issues", "/work/issues", "Issues"), ("reviews", "/work/reviews", "Reviews")) %}
+        {{ page_link(key, url, "", label, work_counts.get(key), {"pulls": "open pull request", "issues": "open issue", "reviews": "review"}.get(key, "")) }}
+        {% endfor %}
+      </nav>
+      {% endif %}
       <div class="view">
       {% block main %}{% endblock %}
       </div>

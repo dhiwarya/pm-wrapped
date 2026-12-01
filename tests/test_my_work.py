@@ -334,3 +334,22 @@ def test_graph_layout_is_deterministic_and_svg_escapes():
     assert "&lt;unsafe &amp; title&gt;" in svg and "javascript:" not in svg
     assert all(edge["kind"] in svg for edge in edges)
     assert svg == render_svg(reversed(nodes), reversed(edges))
+
+
+@pytest.mark.parametrize(("repo", "number", "visible"), [
+    ("repo", 11, "repo#11"),
+    ("widget-with-a-very-long-repository-name", 1234567890123456789, "widg…#1234567890123456789"),
+])
+def test_graph_node_keeps_item_number_and_full_accessible_label(repo, number, visible):
+    repository = f"fixture-owner/{repo}"
+    title = "A long title with <markup> & more text"
+    node = {"id": 1, "kind": "PR", "repository": repository, "number": number, "title": title,
+            "url": f"https://github.com/{repository}/pull/{number}"}
+
+    root = ElementTree.fromstring(render_svg([node], []))
+    link = root.find("{*}a")
+    group = link.find("{*}g")
+    first_line, title_line = group.findall("{*}text")
+    assert first_line.text == visible
+    assert title_line.text == title[:29] + "…"
+    assert link.attrib["aria-label"] == group.findtext("{*}title") == f"{repository}#{number} · {title}"

@@ -20,7 +20,7 @@ def add_project(client, key="ALPHA", name="Alpha launch"):
 
 # ------------------------------------------------------------------ guard
 
-PAGES = ("/", "/pulls", "/timeline", "/units", "/people", "/settings/project", "/settings/agent",
+PAGES = ("/", "/today", "/work/pulls", "/work/issues", "/work/reviews", "/graph", "/timeline", "/units", "/people", "/settings/project", "/settings/agent",
          "/settings/schedules", "/settings/general", "/projects/new", "/changes")
 
 
@@ -77,7 +77,7 @@ def test_redirect_targets_stay_on_site():
 # ------------------------------------------------------------------ pages and actions
 
 def test_empty_today(client):
-    r = client.get("/")
+    r = client.get("/today")
     assert "0 projects." in r.text and "Add your first project." in r.text
     assert "Nothing needs your call." in r.text
 
@@ -91,7 +91,7 @@ def test_project_flow_shows_days_left_on_today(client, conn):
     assert "Gate added" in r.text
     gid = hand.list_gates(conn, hand.get_project(conn, "ALPHA")["id"])[0]["id"]
 
-    today = client.get("/").text
+    today = client.get("/today").text
     assert "1 project." in today
     assert 'data-count="3"' in today and "working days to<br>Beta to pilot users" in today
     assert "You have not set a value yet." in today
@@ -101,18 +101,18 @@ def test_project_flow_shows_days_left_on_today(client, conn):
     iid = hand.list_items(conn, [gid])[gid][0]["id"]
     r = post(client, f"/p/ALPHA/items/{iid}/state", {"state": "MET", "evidence_url": "https://example.com/x"})
     assert "Marked met." in r.text
-    assert "1 of 2 met" in client.get("/").text
+    assert "1 of 2 met" in client.get("/today").text
 
-    r = post(client, f"/p/ALPHA/gates/{gid}/health", {"value": "AT_RISK", "note": "pilot list late", "back": "/"})
-    assert str(r.url).startswith(f"{ORIGIN}/?") or str(r.url) == f"{ORIGIN}/"
-    today = client.get("/").text
+    r = post(client, f"/p/ALPHA/gates/{gid}/health", {"value": "AT_RISK", "note": "pilot list late", "back": "/today"})
+    assert r.url.path == "/today"
+    today = client.get("/today").text
     assert "t-butter" in today and "At risk" in today and "pilot list late" in today
 
 
 def test_status_is_never_colour_alone(client, conn):
     add_project(client)
     post(client, "/p/ALPHA/gates", {"key": "G1", "name": "Beta", "date": "2026-11-27"})
-    html = client.get("/").text + client.get("/p/ALPHA?tab=gates").text
+    html = client.get("/today").text + client.get("/p/ALPHA?tab=gates").text
     for sticker in re.findall(r'<span class="sticker[^"]*">(.*?)</span>', html, re.S):
         icon, word = re.match(r'<i aria-hidden="true">(.*?)</i>(.*)', sticker.strip(), re.S).groups()
         assert icon.strip() and word.strip(), sticker
@@ -121,7 +121,7 @@ def test_status_is_never_colour_alone(client, conn):
 def test_past_gate_shows_days_past(client):
     add_project(client)
     post(client, "/p/ALPHA/gates", {"key": "G0", "name": "Kickoff", "date": "2026-11-20"})
-    today = client.get("/").text
+    today = client.get("/today").text
     assert 'data-count="2"' in today and "working days past" in today and "record the outcome" in today
 
 
@@ -144,11 +144,11 @@ def test_tasks_tab_shows_late_tasks(client):
 def test_archive_hides_project_and_settings_restores_it(client):
     add_project(client)
     post(client, "/p/ALPHA/state", {"state": "ARCHIVED"})
-    assert "Alpha launch" not in client.get("/").text
+    assert "Alpha launch" not in client.get("/today").text
     settings = client.get("/settings/general").text
     assert "Alpha launch" in settings
     post(client, "/p/ALPHA/state", {"state": "ACTIVE", "back": "/settings/general"})
-    assert "Alpha launch" in client.get("/").text
+    assert "Alpha launch" in client.get("/today").text
 
 
 def test_delete_project_needs_key(client):
@@ -183,14 +183,15 @@ def test_no_font_is_loaded_by_stylesheet(client):
 
 
 def test_sidebar_marks_current_page(client):
-    for path in ("/", "/pulls", "/timeline", "/units", "/people", "/settings/project"):
+    for path in ("/", "/today", "/work/pulls", "/work/issues", "/work/reviews", "/timeline", "/graph", "/units",
+                 "/people", "/settings/project"):
         sidebar = client.get(path).text.split('<aside class="side"', 1)[1].split('</aside>', 1)[0]
         assert re.findall(r'<a href="([^"]*)" aria-current="page">', sidebar) == [path]
         assert "My work" in sidebar and "PM work" in sidebar
         assert 'href="/changes"' not in sidebar and 'href="/runs"' not in sidebar
 
 
-def test_project_scope_filters_today_and_pull_requests(client, conn):
+def test_project_scope_filters_today(client, conn):
     run_id = records.start_run(conn, "HAND", "", True, NOW)
     snap = records.insert(conn, "snapshot", {"run_id": run_id, "created_at": records.stamp(NOW)})
     for number, (key, name) in enumerate((("ALPHA", "Alpha launch"), ("BETA", "Beta rollout")), 1):
@@ -204,17 +205,16 @@ def test_project_scope_filters_today_and_pull_requests(client, conn):
     records.end_run(conn, run_id, "OK")
     records.publish(conn, snap)
 
-    for path, first, second in (("/", "<h2><a href=\"/p/ALPHA\">Alpha launch</a></h2>", "<h2><a href=\"/p/BETA\">Beta rollout</a></h2>"),
-                                ("/pulls", "Mock PR ALPHA", "Mock PR BETA")):
-        all_projects = client.get(path).text
-        unknown = client.get(path + "?p=UNKNOWN").text
-        scoped = client.get(path + "?p=ALPHA").text
-        assert first in all_projects and second in all_projects
-        assert first in unknown and second in unknown
-        assert first in scoped and second not in scoped
-        assert 'data-project-scope="ALPHA"' in scoped and 'aria-label="1 open pull request"' in scoped
-        assert 'data-project-scope=""' in unknown
-    today = client.get("/?p=BETA").text
+    first, second = ('<h2><a href="/p/ALPHA">Alpha launch</a></h2>', '<h2><a href="/p/BETA">Beta rollout</a></h2>')
+    all_projects = client.get("/today").text
+    unknown = client.get("/today?p=UNKNOWN").text
+    scoped = client.get("/today?p=ALPHA").text
+    assert first in all_projects and second in all_projects
+    assert first in unknown and second in unknown
+    assert first in scoped and second not in scoped
+    assert 'data-project-scope="ALPHA"' in scoped
+    assert 'data-project-scope=""' in unknown
+    today = client.get("/today?p=BETA").text
     assert "Since yesterday" in today and "Mock change BETA" in today and "Mock change ALPHA" not in today
 
 
@@ -244,7 +244,7 @@ def test_today_includes_the_digest_and_links_to_the_story_and_earlier_days(clien
     hand.create_project(conn, "ALPHA", "Alpha launch")
     for day in (NOW - timedelta(days=1), NOW):
         assert feed(config, "digest", now=day, trigger="hand").result == "OK"
-    today = client.get("/").text.split('id="since-yesterday"', 1)[1]
+    today = client.get("/today").text.split('id="since-yesterday"', 1)[1]
     assert "PMD digest · 2026-11-24" in today and 'href="/story/2026-11-24"' in today
     assert 'href="/changes/2026-11-23"' in today
     earlier = client.get("/changes/2026-11-23")

@@ -26,7 +26,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .. import __version__
 from ..config import Config
-from ..data import db, hand, retention, views
+from ..data import db, hand, retention, views, work
 from ..data.hand import InputError
 from ..rules import schedule
 from ..run.lock import Busy, exclusive_run_inputs
@@ -124,30 +124,33 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
             conn.close()
 
     def render(request: Request, name: str, ctx: dict, *, nav: str = "", status: int = 200,
-               conn: sqlite3.Connection | None = None) -> HTMLResponse:
+               conn: sqlite3.Connection | None = None, scope_path: str | None = None) -> HTMLResponse:
         own = conn is None
         conn = conn or db.connect(config.db_path)
         try:
             now_ = app.state.now()
             head = ctx.get("head") or present.header(conn, now_)
-            scope = scoped_project(conn, request)
+            scope = ctx.get("scope") or scoped_project(conn, request)
             options = present.project_menu(conn, now_)
-            snap_id = head["snapshot"]["id"] if head["snapshot"] else None
-            pr_count = sum(scope is None or pr["project_id"] == scope["id"] for pr in views.open_pulls(conn, snap_id))
+            counts = ctx.get("work_counts") or present.work_lists(conn, scope["key"] if scope else None)["work_counts"]
+            manual_scope = (scope is not None and "reason" in ctx and not ctx["reason"]
+                            and not present.work_sources(conn, scope["key"]))
             feeds = ctx.get("feeds") or views.feed_status(conn)
             freshness = present.freshness(feeds, present.zone(conn))
         finally:
             if own:
                 conn.close()
+        menu_path = scope_path or request.url.path
+        menu_url = "/settings/project" if scope_path is None and menu_path.startswith("/p/") else menu_path + "?" + request.url.query
         ctx = {
             "head": head,
             "nav": nav,
             "scope": scope,
             "scope_key": scope["key"] if scope else "",
             "project_options": options,
-            "scope_url": with_query("/settings/project" if request.url.path.startswith("/p/")
-                                    else request.url.path + "?" + request.url.query, p="", project=""),
-            "pr_count": pr_count,
+            "scope_url": with_query(menu_url, p="", project=""),
+            "work_counts": counts,
+            "manual_scope": manual_scope,
             "freshness": freshness,
             "msg": request.query_params.get("msg", "")[:300],
             "err": request.query_params.get("err", "")[:300],
@@ -187,6 +190,12 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
     # ------------------------------------------------------------ views
 
     @app.get("/", response_class=HTMLResponse)
+    def work_overview(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
+        scope = scoped_project(conn, request)
+        ctx = present.work_overview(conn, app.state.now(), scope)
+        return render(request, "work_overview.html", ctx, nav="work", conn=conn)
+
+    @app.get("/today", response_class=HTMLResponse)
     def today_view(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
         now = app.state.now()
         scope = scoped_project(conn, request)
@@ -194,13 +203,50 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
         ctx.update(changes_context(conn, scope=scope))
         return render(request, "today.html", ctx, nav="today", conn=conn)
 
-    @app.get("/pulls", response_class=HTMLResponse)
-    def pulls_view(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
-        head = present.header(conn, app.state.now())
-        token_file = config.data_dir / "secrets" / "github-token"
-        configured = token_file.is_file() and token_file.stat().st_size > 0
-        return render(request, "pulls.html", {"pulls": present.pull_queue(conn, head, scoped_project(conn, request)), "head": head,
-                      "has_token": configured}, nav="pulls", conn=conn)
+    @app.get("/pulls")
+    def pulls_redirect(request: Request):
+        return RedirectResponse("/work/pulls" + ("?" + request.url.query if request.url.query else ""), status_code=303)
+
+    @app.get("/work/pulls", response_class=HTMLResponse)
+    @app.get("/work/issues", response_class=HTMLResponse)
+    def work_list(request: Request, f: str = "open", repo: str = "", conn: sqlite3.Connection = Depends(get_conn)):
+        page = request.url.path.rsplit("/", 1)[-1]
+        scope = scoped_project(conn, request)
+        lists = present.work_lists(conn, scope["key"] if scope else None)
+        sources = present.work_sources(conn, scope["key"] if scope else None)
+        ctx = present.work_list(conn, app.state.now(), lists[page], page, f, repo, sources)
+        return render(request, "work_list.html", {**ctx, "work_counts": lists["work_counts"]}, nav=page, conn=conn)
+
+    @app.get("/work/reviews", response_class=HTMLResponse)
+    def work_reviews(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
+        scope = scoped_project(conn, request)
+        ctx = present.work_reviews(conn, app.state.now(), scope["key"] if scope else None)
+        return render(request, "work_reviews.html", ctx, nav="reviews", conn=conn)
+
+    @app.get("/work/pulls/{source_key}/{number:int}", response_class=HTMLResponse)
+    @app.get("/work/issues/{source_key}/{number:int}", response_class=HTMLResponse)
+    def work_detail(request: Request, source_key: str, number: int, conn: sqlite3.Connection = Depends(get_conn)):
+        page = request.url.path.split("/", 3)[2]
+        scope = scoped_project(conn, request)
+        kind = "PR" if page == "pulls" else "ISSUE"
+        detail = work.work_item_detail(conn, source_key, kind, number, project_key=scope["key"] if scope else None)
+        if detail["item"] is None:
+            raise StarletteHTTPException(status_code=404)
+        ctx = present.work_detail(conn, app.state.now(), detail)
+        return render(request, "work_detail.html", ctx, nav=page, conn=conn, scope_path=f"/work/{page}")
+
+    @app.get("/graph", response_class=HTMLResponse)
+    @app.get("/p/{key}/graph", response_class=HTMLResponse)
+    def graph_view(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
+        key = request.path_params.get("key")
+        project = project_or_404(conn, key) if key is not None else None
+        if project and project["state"] != "ACTIVE":
+            raise StarletteHTTPException(status_code=404)
+        scope = scoped_project(conn, request) or project
+        query = request.query_params
+        ctx = present.work_graph(conn, scope["key"] if scope else None, query.get("scope"),
+                                 query.get("open"), query.get("gates"), query.get("view"))
+        return render(request, "work_graph.html", {**ctx, "scope": scope}, nav="graph", conn=conn, scope_path="/graph")
 
     def changes_context(conn, day=None, scope=None):
         digest = views.digest(conn, day)
@@ -487,7 +533,7 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
 
     @app.post("/health/confirm-selected")
     async def confirm_selected(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
-        return await act(request, "/", lambda f: selection.confirm(conn, f))
+        return await act(request, "/today", lambda f: selection.confirm(conn, f))
 
     @app.post("/p/{key}/gates/{gid}/items/mark-selected")
     async def mark_selected(request: Request, key: str, gid: int, conn: sqlite3.Connection = Depends(get_conn)):
@@ -662,6 +708,14 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
     @app.post("/run")
     async def run_now(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
         return await act(request, "/settings/schedules", lambda _: start_run(conn, ["tick", "--trigger", "hand"]))
+
+    @app.post("/work/check")
+    async def check_work(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
+        def do(_):
+            start_run(conn, ["tick", "--trigger", "hand"])
+            return "Pull request and issue reads started."
+
+        return await act(request, "/", do)
 
     @app.post("/feeds/{name}/run")
     async def feed_now(request: Request, name: str, conn: sqlite3.Connection = Depends(get_conn)):

@@ -417,7 +417,7 @@ def graph_data(conn, project_key=None, scope="mine", open_only=True, show_gates=
         key = item["source_id"], item["kind"], item["number"]
         nodes[key] = {"id": key, "kind": item["kind"], "repository": item["repository"], "number": item["number"],
                       "title": item["title"], "state": item["state"], "open": item["github_state"] == "OPEN",
-                      "url": item["url"], "href": _work_href(item), "owner": True, "project_key": item["project_key"],
+                      "url": item["url"], "href": work_href(item), "owner": True, "project_key": item["project_key"],
                       "colour": item["colour"], "changed_at": item["changed_at"]}
     mine = scope.casefold() == "mine"
     seeds = {key for key, node in nodes.items() if (not mine or node["owner"])
@@ -454,7 +454,7 @@ def graph_data(conn, project_key=None, scope="mine", open_only=True, show_gates=
             "reason": reason if mine else ""}
 
 
-def _work_href(item):
+def work_href(item):
     page = "pulls" if item["kind"] == "PR" else "issues"
     return f"/work/{page}/{quote(item['source_key'], safe='')}/{item['number']}?p={quote(item['project_key'], safe='')}"
 

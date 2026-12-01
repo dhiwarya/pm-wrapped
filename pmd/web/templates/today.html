@@ -17,7 +17,7 @@
 </div></section>
 {% if pulls is defined and pulls.sources %}
 <section class="tile t-surface pr-summary">
-  <div class="row"><h2>Pull requests</h2><a class="btn" href="/pulls">View all PRs</a></div>
+  <div class="row"><h2>Pull requests</h2><a class="btn" href="{{ with_query('/work/pulls', p=scope_key) }}">My pull requests</a></div>
   {% set attention = pulls.groups['Needs attention'] %}{% set ready = pulls.groups['Ready to merge'] %}
   {% for label, items in [('Needs attention', attention), ('Ready to merge', ready)] if items %}
     <h3>{{ label }} · {{ items|length }}</h3>
@@ -26,7 +26,7 @@
     {% endfor %}</div>
   {% endfor %}
   {% if not attention and not ready and not pulls.unread and not head.stale %}<p>No PRs are flagged for attention or ready to merge.</p>{% endif %}
-  {% if pulls.unread or head.stale %}<p>Some GitHub data needs a refresh. <a href="/pulls">See repository status</a></p>{% endif %}
+  {% if pulls.unread or head.stale %}<p>Some GitHub data needs a refresh. <a href="{{ with_query('/settings/schedules', p=scope_key) }}">See read status</a></p>{% endif %}
 </section>
 {% endif %}
 {% if not blocks %}
@@ -70,7 +70,7 @@
 
     <div class="tile {{ g.status.tile }} health s4">
       {% if g.proposal %}
-        {{ proposal_health(p.key, g, "/") }}
+        {{ proposal_health(p.key, g, "/today") }}
       {% elif g.confirmation %}
         <div class="eyebrow">Health, set by you</div>
         <div class="row">{{ sticker(g.status, big=True) }}</div>
@@ -110,7 +110,7 @@
     </div>
     {% endif %}
   </div>
-  {{ health_dialog(p.key, g, "/") }}
+  {{ health_dialog(p.key, g, "/today") }}
   {% else %}
   <div class="bento">
     <div class="tile {{ b.tile }} days s12">
@@ -128,7 +128,7 @@
   {% endif %}
 </article>
 {% endfor %}
-{% if blocks|selectattr("next")|map(attribute="next")|selectattr("needs_call")|rejectattr("proposal.value", "equalto", "UNKNOWN")|list %}{{ toolbar("health", "/health/confirm-selected", "/", "Confirm selected gates", "health", sticky=true) }}{% endif %}
+{% if blocks|selectattr("next")|map(attribute="next")|selectattr("needs_call")|rejectattr("proposal.value", "equalto", "UNKNOWN")|list %}{{ toolbar("health", "/health/confirm-selected", "/today", "Confirm selected gates", "health", sticky=true) }}{% endif %}
 <section class="since-yesterday" aria-labelledby="since-yesterday">
   <h2 class="subh" id="since-yesterday">Since yesterday</h2>
   {% include "_changes.html" %}

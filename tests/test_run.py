@@ -13,6 +13,7 @@ from pmd.data import hand
 from pmd.run.controller import feed, run
 from pmd.run.lock import exclusive
 from pmd.sources.github import ReadOnlyGitHub
+from pmd.web import present
 
 from .fixtures import commit, make_aidlc_repo, saved_pulls
 
@@ -177,11 +178,13 @@ def test_github_answers_become_prs_reviews_and_blockers(config, conn, linked, cl
     assert methods == {"GET"}  # acceptance point 4
     assert credential not in json.dumps([dict(r) for r in conn.execute("SELECT * FROM request_log")])
     assert prs[14]["approved_head"] and prs[14]["head_sha"] == "current-sha"
-    for page in ("/", "/pulls"):
-        html = client.get(page).text
-        assert "Ready to merge · 1" in html and "Needs attention · 2" in html
-        assert "Fix the failing checks." in html and 'href="https://github.com/acme/widgets/pull/14"' in html
-    assert "runbook 1.003" not in client.get("/pulls").text
+    html = client.get("/today").text
+    assert "Ready to merge · 1" in html and "Needs attention · 2" in html
+    assert "Fix the failing checks." in html and 'href="https://github.com/acme/widgets/pull/14"' in html
+    assert "runbook 1.003" not in html.split('<section class="tile t-surface pr-summary">', 1)[1].split("</section>", 1)[0]
+
+    def pull_queue():
+        return present.pull_queue(conn, present.header(conn, WED))
 
     assert feed(config, "digest", trigger="SCHEDULE", now=WED).result == "OK"
     digest = client.get("/changes").text
@@ -189,20 +192,20 @@ def test_github_answers_become_prs_reviews_and_blockers(config, conn, linked, cl
     assert "Needs attention · acme/widgets#12" in digest
     credential = None
     assert run(config, now=WED, github_factory=factory).result == "PARTIAL"
-    queue = client.get("/pulls").text
-    assert "Unverified · 3" in queue and "Ready to merge" not in queue and "Awaiting GitHub data" in queue
+    queue = pull_queue()
+    assert len(queue["groups"]["Unverified"]) == 3 and not queue["groups"]["Ready to merge"] and queue["unread"]
     credential = "invented-value"
     deny_checks = True
     outcome = run(config, now=WED, github_factory=factory)
     assert outcome.result == "PARTIAL"
-    queue = client.get("/pulls").text
-    assert "GitHub denied access to CI results." in queue and "Ready to merge" not in queue
-    assert "Unverified · 1" in queue and "Needs attention · 2" in queue
+    groups = pull_queue()["groups"]
+    assert [row["reason"] for row in groups["Unverified"]] == ["GitHub denied access to CI results."]
+    assert not groups["Ready to merge"] and len(groups["Needs attention"]) == 2
     deny_checks = False
     head_sha = "newer-commit"
     assert run(config, now=WED, github_factory=factory).result == "OK"
-    queue = client.get("/pulls").text
-    assert "Needs attention · 3" in queue and "Get approval for the latest commit." in queue
+    attention = pull_queue()["groups"]["Needs attention"]
+    assert len(attention) == 3 and "Get approval for the latest commit." in {row["reason"] for row in attention}
 
 
 def test_new_commits_are_read_on_the_next_run(config, conn, linked):

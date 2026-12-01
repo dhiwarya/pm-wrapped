@@ -1,0 +1,107 @@
+{% extends "base.html" %}
+{% from "_work.html" import path_to_close, work_badges %}
+{% set pull = item.kind == "PR" %}
+{% block title %}{{ item.ref }} · pm·dash{% endblock %}
+{% block main %}
+<div class="crumbs"><a href="{{ with_query('/work/' ~ nav, p=scope_key) }}">{{ "Pull requests" if pull else "Issues" }}</a> › {{ item.ref }}</div>
+<div class="vhead work-item-head">
+  <h1>{{ item.title }} <span class="soft">{{ item.ref }}</span></h1><span class="spacer"></span>
+  {% if item.url %}<a class="btn" href="{{ item.url }}">Open on GitHub</a>{% endif %}
+</div>
+<div class="tagrow work-item-tags">
+  {{ work_badges(item) }}<span class="tag">Turn · {{ item.turn_label }}</span><span class="tag">Agent {{ item.agent_mode }}</span>
+</div>
+<div class="bento">
+  {% for escalation in escalations %}
+  <section class="tile t-pink esc s12" id="escalation-{{ escalation.id }}">
+    <div class="eyebrow">⚑ Open escalation · {{ escalation.kind|lower|replace("_", " ") }}</div>
+    <h2>{{ escalation.question }}</h2>
+    {% if escalation.context %}<h3>Context</h3><pre class="esc-ctx">{{ json_pretty(escalation.context) if escalation.context is mapping or escalation.context is sequence and escalation.context is not string else escalation.context }}</pre>{% endif %}
+    {% if escalation.prepared %}<h3>Prepared text</h3><pre class="esc-ctx">{{ escalation.prepared }}</pre>{% endif %}
+    {% if escalation.options %}
+    <h3>Options</h3>
+    <ul>
+      {% for option in escalation.options %}
+      <li>{{ option.label or option.text or option.choice or json_pretty(option) if option is mapping else option }}{% if loop.index0 == escalation.recommended %} · Recommended{% endif %}</li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+  </section>
+  {% endfor %}
+  <section class="tile s7">
+    <h2 class="eyebrow">Activity · newest first</h2>
+    <ul class="hist">
+      {% for entry in activity %}
+      <li>
+        <time class="when" datetime="{{ entry.at }}">{{ entry.when }}</time>
+        <div>
+          <b>{{ entry.label }}</b>{% if entry.actor_raw %} · {{ entry.actor_raw }}{% endif %}
+          {% if entry.body %}<div class="work-event-text">{{ entry.body }}</div>{% endif %}
+          <div class="row">
+            <span class="own{% if entry.badge == 'agent' %} ag{% endif %}">{{ entry.badge }}</span>
+            {% if entry.result_label %}<span class="tag">{{ entry.result_label }}</span>{% endif %}
+            {% if entry.url %}<a class="src" href="{{ entry.url }}">Source</a>{% endif %}
+            {% if entry.commit_url %}<a class="src" href="{{ entry.commit_url }}">Commit {{ entry.pushed_sha[:7] }}</a>{% endif %}
+            {% for reply in entry.replies %}<a class="src" href="{{ reply }}">Reply</a>{% endfor %}
+            {% if entry.path %}<code>{{ entry.path }}{% if entry.line %}:{{ entry.line }}{% endif %}</code>{% endif %}
+            {% if entry.files_changed or entry.lines_changed %}<span class="d">{{ entry.files_changed }} files · {{ entry.lines_changed }} lines</span>{% endif %}
+            {% if entry.check_result %}<span class="d">{{ entry.check_result }}</span>{% endif %}
+            {% if entry.provider %}<span class="d">{{ entry.provider }} · ${{ "%.2f"|format(entry.model_cost) }} · {{ entry.model_seconds }}s</span>{% endif %}
+          </div>
+        </div>
+      </li>
+      {% else %}<li class="work-empty">No activity recorded.</li>{% endfor %}
+    </ul>
+  </section>
+  <div class="s5 detail">
+    <section class="tile">
+      <h2 class="eyebrow">Details</h2>
+      <dl class="kv">
+        <dt>Project</dt><dd>{{ item.project }}</dd>
+        <dt>Repository</dt><dd>{{ item.repository }}</dd>
+        {% if pull %}
+        <dt>Branch</dt><dd><code>{{ item.head or "?" }} → {{ item.base or "?" }}</code></dd>
+        <dt>Author</dt><dd>{{ item.author_raw or "Unknown" }}</dd>
+        <dt>Review</dt><dd>{{ item.review }}{% if item.reviewers %} · {{ item.reviewers }}{% endif %}</dd>
+        <dt>Checks</dt><dd>{{ item.checks }}</dd>
+        <dt>Merge state</dt><dd>{{ item.merge }}</dd>
+        <dt>Size</dt><dd>
+          {% if item.details.get("changed_files") is not none %}{{ item.details.changed_files }} {{ plural(item.details.changed_files, "file") }}{% endif %}
+          {% if item.details.get("additions") is not none %} +{{ item.details.additions }}{% endif %}
+          {% if item.details.get("deletions") is not none %} −{{ item.details.deletions }}{% endif %}
+          {% if item.details.get("changed_files") is none and item.details.get("additions") is none and item.details.get("deletions") is none %}Unknown{% endif %}
+        </dd>
+        {% else %}
+        <dt>Opened by</dt><dd>{{ item.author_raw or "Unknown" }}</dd>
+        <dt>Assignee</dt><dd>{{ item.details.get("assignees", ())|join(", ") or "None" }}</dd>
+        <dt>Labels</dt><dd>{% for label in item.details.labels %}<span class="tag">{{ label }}</span> {% else %}None{% endfor %}</dd>
+        <dt>Path to close</dt><dd>{{ path_to_close(item) }}</dd>
+        <dt>Closing PR</dt><dd>
+          {% if item.closing_ref %}
+            {% if closing_url %}<a href="{{ closing_url }}">{{ item.closing_ref }}</a>{% else %}{{ item.closing_ref }}{% endif %}
+            {% if item.details.closing_pr.title %} · {{ item.details.closing_pr.title }}{% endif %}
+          {% else %}None yet{% endif %}
+        </dd>
+        {% endif %}
+        <dt>Agent mode</dt><dd>{{ item.agent_mode }}</dd>
+        <dt>Updated</dt><dd>{{ item.updated }}</dd>
+      </dl>
+    </section>
+    <section class="tile">
+      <div class="row"><h2 class="eyebrow">Links</h2><span class="spacer"></span><a class="src" href="{{ with_query('/graph', p=item.project_key, open='0' if item.github_state != 'OPEN' else '') }}">Open in graph ›</a></div>
+      {% if links %}
+      <ul class="clist">
+        {% for link in links %}
+        <li>
+          <span>{{ link.kind }} {% if link.url %}<a href="{{ link.url }}">{{ link.label }}</a>{% else %}{{ link.label }}{% endif %}</span>
+          <span class="own">{{ link.source.read_by }}</span>
+          {% if link.source.url %}<a class="src" href="{{ link.source.url }}">{{ link.source.label }}</a>
+          {% elif link.source.label %}<span class="d">{{ link.source.label }}</span>{% endif %}
+        </li>
+        {% endfor %}
+      </ul>
+      {% else %}<p class="work-empty">No links found.</p>{% endif %}
+    </section>
+  </div>
+</div>
+{% endblock %}

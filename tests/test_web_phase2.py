@@ -81,7 +81,7 @@ def test_add_from_a_repository_review_and_run(live, conn):
     assert live.spawned[-1] == ["baseline", "--project", "WIDGETS"]
     assert "Run started" in r.text and r.url.path == "/settings/schedules"
     assert "OK" in r.text and "facts" in r.text
-    today = live.get("/").text
+    today = live.get("/today").text
     assert "Holding things back" in today and "Task late" in today and "linked" in today and "AI-DLC" in today
     assert "Snapshot today 09:" in today
     units = live.get("/units").text

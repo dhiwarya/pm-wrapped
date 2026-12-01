@@ -9,13 +9,16 @@ from urllib.parse import urlsplit
 
 NODE_WIDTH = 216
 NODE_HEIGHT = 58
+ITEM_LABEL_LIMIT = 25  # Fits between the node's margins at 12px monospace.
 COLUMN_STEP = 390
 ROW_STEP = 104
 PADDING = 24
 LEFT_TARGET = {"CLOSES", "DEPENDS_ON", "STACKED_ON"}
 COLUMN_PRIORITY = {"CLOSES": 0, "PARENT_OF": 1, "DEPENDS_ON": 2, "STACKED_ON": 2}
-STATE_ICON = {"MERGED": "✓", "CLOSED": "■", "CONFLICT": "!", "NEEDS_YOU": "!",
-              "PR_OPEN": "↗", "READY_TO_MERGE": "✓", "WAITING_REVIEW": "◷", "CHECKS_FAILING": "!"}
+STATE_ICON = {"OPEN": "○", "IDLE": "○", "MERGED": "●", "CLOSED": "●", "CONFLICT": "⚡", "NEEDS_YOU": "⚑",
+              "PR_OPEN": "⇄", "READY_TO_MERGE": "✓", "WAITING_REVIEW": "⧗", "CHECKS_FAILING": "✕",
+              "AGENT_WORKING": "⟳", "NEW_INPUT": "✎", "DRAFT": "◌", "NEW": "○", "IN_WORK": "⟳",
+              "NOT_FOR_AGENT": "◌"}
 
 
 class Layout(NamedTuple):
@@ -147,9 +150,10 @@ def _safe_url(value):
     return ""
 
 
-def _anchor(url, markup):
+def _anchor(url, markup, *, label=""):
     href = _safe_url(url)
-    return f'<a href="{href}">{markup}</a>' if href else markup
+    name = f' aria-label="{escape(label, quote=True)}"' if label else ""
+    return f'<a href="{href}"{name}>{markup}</a>' if href else markup
 
 
 def _short(text, limit):
@@ -162,7 +166,7 @@ def render_svg(nodes, links, drawing=None):
     drawing = drawing or layout(nodes, links)
     positions, width, height = drawing
     marks = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" class="work-graph" role="img" aria-label="Work graph" '
+        f'<svg xmlns="http://www.w3.org/2000/svg" class="work-graph" role="group" aria-label="Work graph" '
         f'width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
         '<defs><marker id="work-graph-arrow" viewBox="0 0 9 8" refX="9" refY="4" markerWidth="9" markerHeight="8" '
         'orient="auto"><path d="M0 0 L9 4 L0 8 Z" fill="context-stroke"/></marker></defs>',
@@ -202,17 +206,25 @@ def render_svg(nodes, links, drawing=None):
         colour = f' graph-project-{escape(node["colour"].lower(), quote=True)}' if node.get("colour") and owner else ""
         css = f'graph-node graph-node-{escape(kind.lower(), quote=True)}{owner}{colour}'
         radius = {"ISSUE": NODE_HEIGHT // 2, "GATE": 4}.get(kind, 9)
-        number = f"#{node['number']}" if kind in ("PR", "ISSUE") else ""
-        repo = f"{node.get('repository', '')}{number}"
+        repo = node.get("repository", "")
+        if kind in ("PR", "ISSUE"):
+            number = f"#{node['number']}"
+            full_ref = repo + number
+            first_line = _short(repo.rsplit("/", 1)[-1], max(1, ITEM_LABEL_LIMIT - len(number))) + number
+        else:
+            full_ref = (node.get("url") or "") if kind == "OUTSIDE" else repo
+            first_line = _short(full_ref, 30)
         title = node.get("title") or ""
+        accessible_label = " · ".join(part for part in (full_ref, title) if part)
         status = node.get("state") or ""
-        lines = [node.get("url", "")] if kind == "OUTSIDE" else [
-            repo, title, f"{STATE_ICON.get(status, '·')} {status.replace('_', ' ').capitalize()}" if status else ""]
+        state_word = "Open" if status == "IDLE" else status.replace("_", " ").capitalize()
+        lines = [first_line] if kind == "OUTSIDE" else [
+            first_line, _short(title, 30), _short(f"{STATE_ICON.get(status, '·')} {state_word}", 30) if status else ""]
         attrs = (' stroke-dasharray="5 4"' if kind == "OUTSIDE" else "") + (' stroke-width="3"' if owner else "")
-        fill = "var(--graph-gate-fill, #f6df85)" if kind == "GATE" else "var(--graph-node-fill, Canvas)"
-        markup = (f'<g class="{css}" transform="translate({x} {y})"><title>{escape(title or lines[0])}</title>'
-                  f'<rect width="{NODE_WIDTH}" height="{NODE_HEIGHT}" rx="{radius}" fill="{fill}" stroke="currentColor"{attrs}/>')
-        markup += "".join(f'<text class="graph-node-line-{i}" x="14" y="{16 + i * 16}">{escape(_short(line or "", 30))}</text>'
+        markup = (f'<g class="{css}" role="group" transform="translate({x} {y})"><title>{escape(accessible_label)}</title>'
+                  f'<rect width="{NODE_WIDTH}" height="{NODE_HEIGHT}" rx="{radius}" '
+                  f'fill="var(--graph-node-fill, Canvas)" stroke="currentColor"{attrs}/>')
+        markup += "".join(f'<text class="graph-node-line-{i}" x="14" y="{16 + i * 16}">{escape(line)}</text>'
                           for i, line in enumerate(lines) if line)
-        marks.append(_anchor(node.get("href") or node.get("url"), markup + "</g>"))
+        marks.append(_anchor(node.get("href") or node.get("url"), markup + "</g>", label=accessible_label))
     return "\n".join([*marks, "</svg>"])

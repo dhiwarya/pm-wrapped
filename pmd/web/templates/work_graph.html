@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+{% from "_work.html" import work_reason %}
+{% block title %}Graph · pm·dash{% endblock %}
+{% block main %}
+<div class="vhead"><h1>Graph</h1><p>How your PRs and issues connect.</p></div>
+{{ work_reason(reason, scope, manual_scope) }}
+<div class="filters">
+  <form class="row" method="get" action="{{ with_query('/graph', p=scope_key) }}">
+    {% if scope_key %}<input type="hidden" name="p" value="{{ scope_key }}">{% endif %}
+    {% if table %}<input type="hidden" name="view" value="table">{% endif %}
+    <label>Show
+      <select name="scope">
+        <option value="mine"{% if mine %} selected{% endif %}>My items and one link out</option>
+        <option value="all"{% if not mine %} selected{% endif %}>Everyone</option>
+      </select>
+    </label>
+    <input type="hidden" name="open" value="0">
+    <label class="chk"><input type="checkbox" name="open" value="1"{% if open_only %} checked{% endif %}> Open only</label>
+    <label class="chk"><input type="checkbox" name="gates" value="1"{% if show_gates %} checked{% endif %}> Show gates</label>
+    <button class="btn" type="submit">Apply</button>
+  </form>
+  <span class="spacer"></span>
+  <a class="btn" href="{{ with_query('/graph', p=scope_key, scope='mine' if mine else 'all', open='1' if open_only else '0', gates='1' if show_gates else '0', view='' if table else 'table') }}">{{ "Graph view" if table else "Table view" }}</a>
+</div>
+<div class="tile t-night">
+  <div class="chartlg graph-legend">
+    <span><b class="graph-legend-owner"></b>Your item, project colour</span>
+    <span><b class="graph-legend-other"></b>Someone else's</span>
+    <span><b class="graph-legend-outside"></b>Outside the tracked repositories</span>
+    {% if show_gates %}<span><b class="graph-legend-gate"></b>Gate</span>{% endif %}
+    <span>Rectangles are pull requests · round ends are issues</span>
+    <span>Arrows show the direction of each link · M marks model-read links</span>
+  </div>
+  {% if table %}
+  <div class="scroll">
+    <table class="tbl">
+      <thead><tr><th scope="col">From</th><th scope="col">Kind</th><th scope="col">To</th><th scope="col">Read by</th><th scope="col">Source</th></tr></thead>
+      <tbody>
+      {% for link in links %}
+      <tr>
+        {% for node in (link.start, link.end) %}
+          {% if not loop.first %}<td>{{ link.kind }}</td>{% endif %}
+          <td>{% if node.href %}<a href="{{ node.href }}">{{ node.label }}</a>{% else %}{{ node.label }}{% endif %}</td>
+        {% endfor %}
+        <td>{{ link.citation.read_by }}</td>
+        <td>{% if link.citation.url %}<a class="src" href="{{ link.citation.url }}">{{ link.citation.label }}</a>{% else %}{{ link.citation.label or "Unavailable" }}{% endif %}</td>
+      </tr>
+      {% else %}<tr><td colspan="5">No links match these filters.</td></tr>{% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% elif limit %}
+  <p class="work-empty">This graph has {{ node_count }} nodes. Apply a filter to show 150 nodes or fewer.</p>
+  {% elif svg %}
+  <div class="scroll">{{ svg|safe }}</div>
+  {% else %}<p class="work-empty">No items match these filters.</p>{% endif %}
+</div>
+{% endblock %}

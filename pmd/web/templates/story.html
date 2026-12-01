@@ -7,7 +7,7 @@
   <header class="story-toolbar">
     <h1 id="story-title">{{ short_date(digest.day) }} story</h1>
     <button type="button" class="btn" data-story-pause aria-pressed="false">Pause</button>
-    <a class="btn" href="{{ with_query('/', p=scope_key) }}" aria-label="Close story" data-story-close>Close</a>
+    <a class="btn" href="{{ with_query('/today', p=scope_key) }}" aria-label="Close story" data-story-close>Close</a>
   </header>
   <div class="story-progress" aria-hidden="true">{% for card in cards %}<span data-story-bar><i></i></span>{% endfor %}</div>
   <div class="story-feedback" role="status"></div>
@@ -29,7 +29,7 @@
       <button type="button" class="pill ghost" data-story-next>Decide later</button>
     </div>
     {% endif %}
-    {% if card.kind == 'CLOSING' %}<a class="pill" href="/">Open the dashboard</a>{% endif %}
+    {% if card.kind == 'CLOSING' %}<a class="pill" href="{{ with_query('/today', p=scope_key) }}">Open the dashboard</a>{% endif %}
   </section>
   {% endfor %}
   <footer class="story-toolbar"><button type="button" class="btn" data-story-prev>Previous</button><button type="button" class="btn" data-story-next>Next</button></footer>

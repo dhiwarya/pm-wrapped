@@ -5,6 +5,6 @@
   <div class="eyebrow">404</div>
   <h2>Nothing here.</h2>
   <p>The project or page does not exist, or it was deleted.</p>
-  <a class="pill" href="/">Back to Today</a>
+  <a class="pill" href="{{ with_query('/today', p=scope_key) }}">Back to Today</a>
 </section>
 {% endblock %}
