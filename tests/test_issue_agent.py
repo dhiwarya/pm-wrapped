@@ -7,11 +7,12 @@ from datetime import timedelta
 import httpx
 import pytest
 
-from pmd.data import hand
+from pmd.data import hand, work
 from pmd.model import cli, editor
 from pmd.run import controller
+from pmd.sources.git import GitError
 from pmd.sources.github import ReadOnlyGitHub
-from pmd.work import loop
+from pmd.work import loop, queue
 from pmd.work.actions import plan
 from pmd.work.tree import WorkTree
 
@@ -153,6 +154,58 @@ def test_new_issue_in_off_source_gets_no_plan(conn, issue_feed):
     poll(0)
     assert conn.execute("SELECT state FROM work_item WHERE kind = 'ISSUE'").fetchone()[0] == "NEW"
     assert not conn.execute("SELECT 1 FROM agent_action").fetchone() and not requests
+
+
+@pytest.mark.parametrize("prior_tries", (0, 2))
+def test_plan_approval_can_run_at_the_limit_and_automatic_retries_stay_limited(
+        conn, client, tmp_path, monkeypatch, issue_feed, prior_tries):
+    hand.set_setting(conn, "agent_provider", "claude")
+    source, requests, remote, poll = issue_feed
+    hand.save_source_agent(conn, source, {"mode": "AUTO", "confirm": "1"})
+    remote["path"] = tmp_path
+    work_calls = []
+
+    def prepare_issue(tree, base):
+        tree.path.mkdir(parents=True, exist_ok=True)
+        tree.item.update(base=base, head_sha="1" * 40)
+        return tree.item["head_sha"]
+
+    def model(prompt, schema, *, cwd, tools, **kwargs):
+        if tools == "Read,Glob,Grep":
+            return cli.CliResult({
+                "outcome": "CHANGED", "summary": "Adjust example", "inputs": [], "conflicts": [], "doubts": [],
+                "plan": {"steps": ["Write the new value"], "files": ["example.txt"], "check": "Read the file", "size": "S"},
+            })
+        inputs = json.loads((cwd / ".pmd-input" / "action.json").read_text())
+        work_calls.append(inputs["plan"]["steps"])
+        raise GitError("The example model call was interrupted.")
+
+    monkeypatch.setattr(WorkTree, "prepare_issue", prepare_issue)
+    monkeypatch.setattr(WorkTree, "visible_files", lambda self: {"example.txt"})
+    monkeypatch.setattr(WorkTree, "changed_paths", lambda self: set())
+    monkeypatch.setattr(WorkTree, "head", lambda self: self.item["head_sha"])
+    monkeypatch.setattr(cli, "call", model)
+    poll(0)
+    escalation = conn.execute("SELECT id, work_item_id, kind FROM escalation").fetchone()
+    assert escalation["kind"] == "PLAN"
+    item = work.agent_item(conn, escalation["work_item_id"])
+    conn.executemany("""
+        INSERT INTO agent_action (work_item_id, kind, started_at, ended_at, result, model_asked)
+        VALUES (?, 'WORK_ISSUE', ?, ?, 'FAILED', 1)
+    """, [(item["id"], work.stamp(NOW), work.stamp(NOW))] * prior_tries)
+    assert "Answer saved." in post(client, f"/work/escalations/{escalation['id']}/answer", {"choice": "Approve"}).text
+    poll(15)
+    assert work_calls == [["Write the new value"]]
+    assert queue.attempts(conn, item, "WORK_ISSUE", NOW) == prior_tries + 1
+
+    if prior_tries == 0:
+        poll(30)
+        assert work_calls == [["Write the new value"]] * 2
+    poll(45)
+    assert len(work_calls) == (2 if prior_tries == 0 else 1)
+    assert queue.attempts(conn, item, "WORK_ISSUE", NOW) == max(2, prior_tries + 1)
+    assert tuple(conn.execute("SELECT kind, rule FROM escalation WHERE state = 'OPEN'").fetchone()) == ("CHECKS", "R-W8")
+    assert not requests
 
 
 def test_close_answer_posts_marked_comment_and_leaves_issue_open(conn, client, issue_feed):

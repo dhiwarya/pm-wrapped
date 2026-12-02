@@ -25,6 +25,7 @@ from ..adapters.wbs import is_wbs_path
 from ..rules.pulls import assess
 from ..rules.gates import need_call_count, split_next_gate, task_days_late
 from ..rules.workdays import working_days_left, working_days_past
+from ..work import queue
 from ..work.state import controls
 
 # Design §6-9 R-V2: icon + word for every status, and the tile colour of the value.
@@ -773,7 +774,7 @@ ESCALATION_REASONS = {
     "R-W6 case 6": "A reviewer's input needs your call.",
     "R-W6 case 8": "The issue plan needs your call.",
     "R-W6 case 9": "Today's agent budget is used up.",
-    "R-W8": "Today's attempt limit is reached.",
+    "R-W8": "The agent stops after {tries} a day on the same task. If you answer, it tries again at its next run.",
     "R-W3": "The prepared change can no longer be applied as it was.",
     "R-W11": "The prepared change can no longer be applied as it was.",
     "Credential scan": "The change looks like it contains a credential.",
@@ -817,7 +818,7 @@ def outside_team_reason(inputs, item, trusted):
     return f"{people} are not on the project team."
 
 
-def work_escalation(row, events, item, trusted, artifact):
+def work_escalation(conn, row, events, item, trusted, artifact):
     context = json.loads(row["context"])
     options = work.escalation_options(row)
     kind, rule, prepared = row["kind"], row["rule"], row["prepared"]
@@ -837,6 +838,7 @@ def work_escalation(row, events, item, trusted, artifact):
             choices.append(dict(value=option, label=option, recommended=recommended))
 
     inputs = work_escalation_inputs(context, events)
+    kind_label = ESCALATION_KIND_LABELS.get(kind, kind.replace("_", " ").capitalize())
     reason = ESCALATION_REASONS.get(rule, "")
     team_href = ""
     if rule == "R-W6 case 4":
@@ -844,6 +846,11 @@ def work_escalation(row, events, item, trusted, artifact):
         project_key = item.get("project_key")
         project_query = f"p={url_quote(project_key, safe='')}&" if project_key else ""
         team_href = f"/settings/project?{project_query}tab=sources#project-team"
+    elif rule == "R-W8":
+        if kind == "UNSURE":
+            kind_label = "Attempt limit"
+        tries = "one try" if queue.attempt_limit(conn) == 1 else "two tries"
+        reason = reason.format(tries=tries)
 
     has_diff = bool(row["action_id"] and prepared.endswith("/diff.patch") and artifact(row["action_id"], "diff.patch"))
     has_log = bool(row["action_id"] and prepared.endswith("/check.log") and artifact(row["action_id"], "check.log"))
@@ -852,7 +859,7 @@ def work_escalation(row, events, item, trusted, artifact):
                 source_urls=list(dict.fromkeys(url for value in urls if isinstance(value, str) and (url := https_url(value)))),
                 editable=kind in ("PLAN", "CLOSE", "QUESTION"),
                 prepared="" if prepared.endswith(("/diff.patch", "/check.log")) else prepared,
-                kind_label=ESCALATION_KIND_LABELS.get(kind, kind.replace("_", " ").capitalize()),
+                kind_label=kind_label,
                 reason=reason, team_href=team_href, choices=choices, instruction=instruction,
                 also_asked=[question for case in context.get("cases", ()) if (question := case.get("question")) and question.strip()],
                 inputs=inputs, head_short=context.get("head_sha", "")[:7])
@@ -908,7 +915,7 @@ def work_detail(conn, now, detail, artifact):
     events = {str(event["id"]): event for event in detail["events"]}
     escalation_rows = detail["open_escalations"]
     trusted = work.trusted_logins(conn, item["project_id"]) if any(row["rule"] == "R-W6 case 4" for row in escalation_rows) else set()
-    escalations = [work_escalation(row, events, item, trusted, artifact) for row in escalation_rows]
+    escalations = [work_escalation(conn, row, events, item, trusted, artifact) for row in escalation_rows]
     return {"item": item, "links": links, "activity": activity, "escalations": escalations, "closing_url": closing_url,
             "item_control": control}
 

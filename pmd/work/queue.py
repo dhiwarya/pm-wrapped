@@ -54,8 +54,13 @@ def budget(conn, daily, spent):
 
 def attempts(conn, item, kind, now):
     return conn.execute("""
-        SELECT count(*) FROM agent_action WHERE work_item_id = ? AND kind = ?
-          AND started_at >= ? AND started_at < ? AND check_result <> 'NOT_STARTED'
+        SELECT count(*) FROM agent_action a WHERE a.work_item_id = ? AND a.kind = ?
+          AND a.started_at >= ? AND a.started_at < ? AND a.model_asked = 1
+          AND NOT EXISTS (
+            -- A try stops counting once the agent has run the owner's answer to its escalation.
+            SELECT 1 FROM escalation e JOIN agent_action r ON r.answers_escalation_id = e.id
+            WHERE e.action_id = a.id
+          )
     """, (item["id"], kind, *day_bounds(now))).fetchone()[0]
 
 

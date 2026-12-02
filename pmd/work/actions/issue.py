@@ -78,7 +78,7 @@ def issue_input(tick, item, raw):
     )
 
 
-def act(tick, item, raw, kind, *, response=None, approval=None, owner_text=""):
+def act(tick, item, raw, kind, *, response=None, approval=None, owner_text="", owner_answer=False):
     response = response or approval
     selection = work.agent_model(tick.conn)
     action_id = tick.action(item, kind, answer=response, selection=selection)
@@ -86,7 +86,8 @@ def act(tick, item, raw, kind, *, response=None, approval=None, owner_text=""):
     attempt = IssueAttempt(tick, action_id, dict(item), [], kind, selection=selection)
     try:
         stopped = decide.blocked_before_action(kind=kind, fork=False, stacked=False, events=(),
-                                               attempts=tick.attempts(item, kind) - 1, budget=tick.budget(),
+                                               attempts=0 if owner_answer else tick.attempts(item, kind),
+                                               budget=tick.budget(),
                                                max_attempts=tick.attempt_limit(), provider=attempt.selection["provider"])
         if stopped:
             escalation, rule, reason = stopped
@@ -232,7 +233,7 @@ def answer(tick, item, raw, escalation):
     text = (escalation["text"] or escalation["choice"].partition(":")[2]).strip()
     action = tick._action_row(escalation["action_id"])
     if kind == "PLAN" and choice in ("approve", "change the plan"):
-        act(tick, item, raw, "WORK_ISSUE", approval=dict(escalation, text=text))
+        act(tick, item, raw, "WORK_ISSUE", approval=dict(escalation, text=text), owner_answer=True)
     elif kind == "APPROVE_PUSH" and choice == "push" and action:
         deliver(tick, item, action, approval=escalation)
     elif kind == "CLOSE" and choice == "post it":
@@ -250,9 +251,10 @@ def answer(tick, item, raw, escalation):
             tick.finish(action["id"], "ABANDONED", "The owner requested a revision.")
         approved = queue.approved_plan(tick.conn, item)
         if action and action["kind"] == "WORK_ISSUE" and approved:
-            act(tick, item, raw, "WORK_ISSUE", response=escalation, approval=approved, owner_text=text)
+            act(tick, item, raw, "WORK_ISSUE", response=escalation, approval=approved, owner_text=text,
+                owner_answer=True)
         else:
-            act(tick, item, raw, "PLAN_ISSUE", response=escalation, owner_text=text)
+            act(tick, item, raw, "PLAN_ISSUE", response=escalation, owner_text=text, owner_answer=True)
     else:
         tick._close(escalation)
         tick.escalate(item, escalation["action_id"], "RULE", "This answer cannot be applied to the issue.",

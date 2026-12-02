@@ -199,6 +199,27 @@ def test_unsure_escalation_shows_choices_instruction_and_details(client, conn, s
     assert "head_sha" not in page
 
 
+@pytest.mark.parametrize(("kind", "limit", "label", "tries"), [
+    ("UNSURE", "2", "Attempt limit", "two tries"),
+    ("UNSURE", "1", "Attempt limit", "one try"),
+    ("CHECKS", "2", "Checks still fail", "two tries"),
+])
+def test_attempt_limit_escalation_card(client, conn, saved_work, kind, limit, label, tries):
+    hand.set_setting(conn, "agent_attempts_per_day", limit)
+    item_id = conn.execute("SELECT work_item_id FROM work_event").fetchone()[0]
+    escalation_id = conn.execute("""
+        INSERT INTO escalation (work_item_id, kind, rule, question, recommended, created_at)
+        VALUES (?, ?, 'R-W8', 'Today''s attempt limit was reached.', 0, ?) RETURNING id
+    """, (item_id, kind, WHEN)).fetchone()[0]
+
+    response = client.get(PR + "?p=WIDGET")
+    assert response.status_code == 200
+    card = unescape(response.text.split(f'id="escalation-{escalation_id}"', 1)[1].split("</section>", 1)[0])
+    assert f'<div class="section-title">⚑ {label}</div>' in card
+    assert f"The agent stops after {tries} a day on the same task. If you answer, it tries again at its next run." in card
+    assert "Today's attempt limit is reached." not in card
+
+
 def test_outside_team_escalation_links_to_team_and_input(client, conn, saved_work):
     item_id, event_id = conn.execute("SELECT work_item_id, id FROM work_event").fetchone()
     escalation_id = conn.execute(

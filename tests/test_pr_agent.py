@@ -14,6 +14,7 @@ import pytest
 from pmd.cli import doctor_checks
 from pmd.data import hand, work
 from pmd.model import cli, codex_editor, editor
+from pmd.sources.git import GitError
 from pmd.work import queue
 from pmd.work.actions import issue
 from pmd.sources.github import ReadOnlyGitHub
@@ -173,6 +174,15 @@ def agent(config, conn):
 @pytest.fixture
 def remote_agent(agent, tmp_path):
     agent.local_remote(tmp_path)
+    return agent
+
+
+@pytest.fixture
+def review_attempt_agent(agent, monkeypatch):
+    agent.review()
+    monkeypatch.setattr(WorkTree, "prepare", lambda self: None)
+    monkeypatch.setattr(WorkTree, "pr_files", lambda self: {"item.txt"})
+    monkeypatch.setattr(WorkTree, "pr_diff", lambda self: "")
     return agent
 
 
@@ -457,6 +467,114 @@ def test_failing_checks_get_two_daily_attempts(remote_agent):
     assert agent.posts == []
 
 
+def test_failures_before_model_call_do_not_count(review_attempt_agent, monkeypatch):
+    agent = review_attempt_agent
+    item = work.agent_item(agent.conn, agent.item_id)
+
+    def expired_deadline(self):
+        raise GitError("The work action timed out.")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(WorkTree, "seconds_left", expired_deadline)
+        for minutes in (0, 15):
+            agent.tick(model_that_must_not_run, minutes=minutes)
+            action = agent.action()
+            assert action["result"] == "FAILED"
+            assert action["summary"] == "The work action timed out."
+            assert queue.attempts(agent.conn, item, "APPLY_INPUT", NOW) == 0
+
+    def interrupted_model(*args, **kwargs):
+        assert agent.action()["model_asked"] == 1
+        raise GitError("The example model call was interrupted.")
+
+    agent.tick(interrupted_model, minutes=30)
+    assert agent.action()["summary"] == "The example model call was interrupted."
+    assert agent.action()["model_seconds"] == 0
+    assert queue.attempts(agent.conn, item, "APPLY_INPUT", NOW) == 1
+
+
+@pytest.mark.parametrize("prior_tries", (0, 1))
+def test_answered_unsure_stops_counting_and_answer_call_counts(review_attempt_agent, prior_tries):
+    agent = review_attempt_agent
+    item = work.agent_item(agent.conn, agent.item_id)
+    kind = "APPLY_INPUT"
+    calls = []
+
+    def retryable_failure(task, inputs, **kwargs):
+        calls.append(inputs.get("owner_answer"))
+        return cli.CliResult(None, error="An example failure.")
+
+    if prior_tries:
+        agent.tick(retryable_failure)
+    agent.tick(lambda *a, **kw: report(outcome="UNSURE"), minutes=15)
+    assert agent.escalation()["kind"] == "UNSURE"
+    assert queue.attempts(agent.conn, item, kind, NOW) == prior_tries + 1
+
+    answer = "Keep the example value."
+    agent.answer("Do it this way: …", answer)
+    assert queue.attempts(agent.conn, item, kind, NOW) == prior_tries + 1
+    agent.tick(retryable_failure, minutes=30)
+    assert calls == [None] * prior_tries + [answer]
+    assert agent.escalation()["state"] == "ANSWERED"
+    assert queue.attempts(agent.conn, item, kind, NOW) == prior_tries + 1
+
+    if prior_tries == 0:
+        agent.tick(retryable_failure, minutes=45)
+        assert calls == [answer, None]
+    else:
+        agent.tick(model_that_must_not_run, minutes=45)
+        assert agent.escalation()["rule"] == "R-W8"
+    assert queue.attempts(agent.conn, item, kind, NOW) == 2
+
+
+def test_dropped_answer_counts_until_the_agent_runs_an_answer(agent):
+    item = work.agent_item(agent.conn, agent.item_id)
+    tick = loop.WorkTick(agent.conn, agent.config, None, NOW, agent.factory)
+    action = tick.action(item, "APPLY_INPUT")
+    agent.conn.execute("UPDATE agent_action SET result = 'ESCALATED', model_asked = 1 WHERE id = ?", (action,))
+    escalation = agent.conn.execute("""
+        INSERT INTO escalation (work_item_id, action_id, kind, question, recommended, state, created_at)
+        VALUES (?, ?, 'APPROVE_PUSH', 'Push the example change?', 0, 'ANSWERED', ?) RETURNING id
+    """, (item["id"], action, work.stamp(NOW))).fetchone()[0]
+    agent.conn.execute("INSERT INTO escalation_answer (escalation_id, choice, at) VALUES (?, 'Drop it', ?)",
+                       (escalation, work.stamp(NOW)))
+    assert queue.attempts(agent.conn, item, "APPLY_INPUT", NOW) == 1
+    tick.action(item, "APPLY_INPUT", answer={"id": escalation})
+    assert queue.attempts(agent.conn, item, "APPLY_INPUT", NOW) == 0
+
+
+@pytest.mark.parametrize("at_budget_limit", (False, True))
+def test_owner_answer_bypasses_attempt_limit_and_keeps_budget_check(review_attempt_agent, at_budget_limit):
+    agent = review_attempt_agent
+    item = work.agent_item(agent.conn, agent.item_id)
+    calls = []
+
+    def model(task, inputs, **kwargs):
+        calls.append(inputs.get("owner_answer"))
+        return cli.CliResult(None, cost=0.1, error="An example failure.")
+
+    agent.tick(model)
+    agent.tick(model, minutes=15)
+    agent.tick(model_that_must_not_run, minutes=30)
+    assert agent.escalation()["rule"] == "R-W8"
+    assert agent.action()["check_result"] == "NOT_STARTED"
+    assert queue.attempts(agent.conn, item, "APPLY_INPUT", NOW) == 2
+
+    answer = "Keep the example value."
+    agent.answer("Do it this way: …", answer)
+    if at_budget_limit:
+        hand.set_setting(agent.conn, "agent_provider", "claude")
+        hand.set_setting(agent.conn, "agent_daily_budget_usd", "0.20")
+        agent.tick(model_that_must_not_run, minutes=45)
+        assert agent.escalation()["rule"] == "R-W6 case 9"
+        assert calls == [None, None]
+    else:
+        agent.tick(model, minutes=45)
+        assert calls == [None, None, answer]
+        assert agent.escalation()["state"] == "ANSWERED"
+        assert queue.attempts(agent.conn, item, "APPLY_INPUT", NOW) == 3
+
+
 def test_question_sends_only_after_answer(remote_agent):
     agent = remote_agent
     event_id = agent.review(body="Why this value?")
@@ -718,7 +836,7 @@ def test_exhausted_check_attempts_stop_before_the_model(agent):
     item = work.agent_item(agent.conn, agent.item_id)
     for _ in range(2):
         action = tick.action(item, "FIX_CHECKS")
-        agent.conn.execute("UPDATE agent_action SET result = 'FAILED' WHERE id = ?", (action,))
+        agent.conn.execute("UPDATE agent_action SET result = 'FAILED', model_asked = 1 WHERE id = ?", (action,))
     agent.tick(model_that_must_not_run)
     assert agent.escalation()["kind"] == "CHECKS"
     assert agent.action()["check_result"] == "NOT_STARTED"
@@ -825,6 +943,7 @@ def test_agent_queue_held_reasons(agent, case, reason):
             action = tick.action(item, "APPLY_INPUT")
             tick.start_artifacts(action)
             tick.finish(action, "FAILED", "Example failure")
+            conn.execute("UPDATE agent_action SET model_asked = 1 WHERE id = ?", (action,))
     elif case == "stacked":
         work.upsert_item(conn, dict(item, number=11, merge_state="CONFLICT"))
         conn.execute("""

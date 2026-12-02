@@ -240,7 +240,8 @@ class WorkTick:
         try:
             stopped = decide.blocked_before_action(
                 kind=kind, fork=not decide.pull_repository(payload["pr"], item["repository"]),
-                stacked=self._stacked(item), events=events, attempts=self.attempts(item, kind) - 1, budget=self.budget(),
+                stacked=self._stacked(item), events=events,
+                attempts=0 if answer is not None else self.attempts(item, kind), budget=self.budget(),
                 max_attempts=self.attempt_limit(), provider=selection["provider"],
             )
             if stopped:
@@ -647,8 +648,10 @@ class Attempt:
         self.tick.step(self.id, f"Asking {name} (attempt {attempt} of {attempts})")
         options = (dict(provider=self.selection["provider"], model_name=self.selection["model"],
                         effort=self.selection["effort"]) if self.tick.model is None else {})
+        timeout = self.tree.seconds_left()
+        self.tick.conn.execute("UPDATE agent_action SET model_asked = 1 WHERE id = ?", (self.id,))
         result = self.model_call(inputs, config=self.tick.config, cwd=self.tree.path,
-                                 timeout=self.tree.seconds_left(), budget_usd=budget, **options)
+                                 timeout=timeout, budget_usd=budget, **options)
         cost = result.cost if result.provider == "claude" and math.isfinite(result.cost) and result.cost >= 0 else 0
         model = self.selection["model"] if result.provider == self.selection["provider"] else ""
         self.tick.conn.execute("""
