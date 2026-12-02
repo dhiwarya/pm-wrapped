@@ -9,15 +9,15 @@ from ...data.db import transaction
 from ...model import editor
 from ...sources.git import GitError
 from ...sources.github import GitHubError, GitHubNotFound, login, owner_issue, owner_pull
-from .. import decide
-from ..loop import Attempt, RetryCheck, _cents, _json_file, _merge_status
+from .. import decide, queue
+from ..loop import Attempt, RetryCheck, _json_file, _merge_status
 from ..tree import BranchRefused, HeadMoved
 from ..writer import GitHubWriter, PostError, WriteRefused, write_item
 from . import plan
 
 
 def run(tick, observed):
-    candidates = []
+    payloads = {}
     for (source_id, number), raw in observed.items():
         row = tick.conn.execute("SELECT id FROM work_item WHERE source_id = ? AND kind = 'ISSUE' AND number = ?",
                                 (source_id, number)).fetchone()
@@ -27,15 +27,16 @@ def run(tick, observed):
         owners, _ = work.owner_logins(tick.conn, item["project_id"])
         if raw.get("state") != "open" or not owner_issue(raw, owners):
             continue
-        details = json.loads(item["details"])
         control = work.agent_control(tick.conn, item)
-        if details.get("closing_pr") or control["paused"] or control["owner_takes"]:
+        if json.loads(item["details"]).get("closing_pr") or control["paused"] or control["owner_takes"]:
             continue
-        choice = next_action(tick, item)
-        if choice:
-            priority, kind, record = choice
-            candidates.append((priority, item["id"], kind, item, raw, record))
-    for _, _, kind, item, raw, record in sorted(candidates):
+        recover(tick, item)
+        payloads[item["id"]] = raw
+    for candidate in queue.candidates(tick.conn, tick.now, item_ids=payloads):
+        if not candidate.take_slot:
+            continue
+        item, kind, record = candidate.item, candidate.kind, candidate.record
+        raw = payloads[item["id"]]
         control = work.agent_control(tick.conn, item)
         if control["paused"] or control["owner_takes"]:
             continue
@@ -50,52 +51,16 @@ def run(tick, observed):
         work.refresh_issue_turn(tick.conn, item["id"], at=tick.at)
 
 
-def next_action(tick, item):
+def recover(tick, item):
     for row in tick.conn.execute("""
-        SELECT id FROM agent_action WHERE work_item_id = ? AND result IS NULL AND kind IN ('PLAN_ISSUE', 'WORK_ISSUE')
+        SELECT id, prepared_sha FROM agent_action
+        WHERE work_item_id = ? AND result IS NULL AND kind IN ('PLAN_ISSUE', 'WORK_ISSUE')
     """, (item["id"],)).fetchall():
         tick.start_artifacts(row["id"])
-        tick.finish(row["id"], "FAILED", "The previous issue action ended before recording a result.")
-    if answers := tick._answers(item):
-        return 0, "ANSWER", answers[0]
-    if item["state"] == "NOT_FOR_AGENT":
-        return None
-    if tick.conn.execute("""
-        SELECT 1 FROM escalation WHERE work_item_id = ? AND
-          (state = 'OPEN' OR json_extract(context, '$.wait_day') = ?)
-    """, (item["id"], tick.day.isoformat())).fetchone():
-        return None
-    latest = tick.conn.execute("""
-        SELECT * FROM agent_action WHERE work_item_id = ? AND kind = 'WORK_ISSUE' ORDER BY id DESC LIMIT 1
-    """, (item["id"],)).fetchone()
-    if latest and latest["result"] == "PREPARED":
-        return 1, "DELIVER", dict(latest)
-    if latest and latest["result"] == "PUSHED":
-        return None
-    approved = approved_plan(tick, item)
-    limit_answered = latest and tick.conn.execute("""
-        SELECT 1 FROM escalation WHERE action_id = ? AND kind = 'LIMIT' AND state = 'ANSWERED'
-    """, (latest["id"],)).fetchone()
-    if approved and (not latest or latest["result"] == "FAILED" or limit_answered):
-        return 2, "WORK_ISSUE", approved
-    if item["state"] == "NEW":
-        return 3, "PLAN_ISSUE", None
-    return None
-
-
-def approved_plan(tick, item):
-    row = tick.conn.execute("""
-        SELECT e.*, a.choice, a.text FROM escalation e JOIN escalation_answer a ON a.escalation_id = e.id
-        WHERE e.work_item_id = ? AND e.kind = 'PLAN' AND e.state = 'ANSWERED'
-        ORDER BY e.id DESC LIMIT 1
-    """, (item["id"],)).fetchone()
-    return dict(row) if row and work.answer_choice("PLAN", row["choice"]) in {"approve", "change the plan"} else None
-
-
-def trusted_authors(tick, item):
-    owners, _ = work.owner_logins(tick.conn, item["project_id"])
-    team = {actor for actor, (_, trusted) in work._team(tick.conn, item["project_id"]).items() if trusted}
-    return team | owners
+        if row["prepared_sha"]:
+            tick.finish(row["id"], "PREPARED", tick._action_row(row["id"])["summary"])
+        else:
+            tick.finish(row["id"], "FAILED", "The previous issue action ended before recording a result.")
 
 
 def issue_input(tick, item, raw):
@@ -115,20 +80,21 @@ def issue_input(tick, item, raw):
 
 def act(tick, item, raw, kind, *, response=None, approval=None, owner_text=""):
     response = response or approval
-    action_id = tick.action(item, kind, answer=response)
+    selection = work.agent_model(tick.conn)
+    action_id = tick.action(item, kind, answer=response, selection=selection)
     tick.start_artifacts(action_id)
-    attempt = IssueAttempt(tick, action_id, dict(item), [], kind)
+    attempt = IssueAttempt(tick, action_id, dict(item), [], kind, selection=selection)
     try:
         stopped = decide.blocked_before_action(kind=kind, fork=False, stacked=False, events=(),
                                                attempts=tick.attempts(item, kind) - 1, budget=tick.budget(),
-                                               max_attempts=tick.attempt_limit())
+                                               max_attempts=tick.attempt_limit(), provider=attempt.selection["provider"])
         if stopped:
             escalation, rule, reason = stopped
             tick.finish(action_id, "ESCALATED", reason, check_result="NOT_STARTED")
             tick.escalate(item, action_id, escalation, reason, rule=rule)
             return
         write_item(tick.conn, item["id"])
-        if login(raw.get("user")) not in trusted_authors(tick, item):
+        if login(raw.get("user")) not in queue.trusted_authors(tick.conn, item):
             attempt.escalate("RULE", "The issue was opened by someone outside the project team.", "R-W6 case 4")
             return
         inputs = issue_input(tick, item, raw)
@@ -187,8 +153,8 @@ class IssueAttempt(Attempt):
             try:
                 self.validate(report, approval)
             except RetryCheck as exc:
-                budget = min(_cents(budget - charged), self.tick.budget())
-                if number == 1 and budget >= 0.01:
+                budget = min(queue.cents(budget - charged), self.tick.budget())
+                if number == 1 and self.can_retry(budget):
                     inputs["retry"] = str(exc)
                     continue
                 if exc.check == "markers":
@@ -198,6 +164,7 @@ class IssueAttempt(Attempt):
             return
 
     def propose(self, report):
+        self.tick.step(self.id, "Checking the result")
         item = self.item
         context = {"url": item["url"]}
         if self.tree.changed_paths() or self.tree.head() != item["head_sha"]:
@@ -242,6 +209,8 @@ class IssueAttempt(Attempt):
             tick.conn.execute("""
                 UPDATE agent_action SET prepared_sha = ?, answers_escalation_id = ? WHERE id = ?
             """, (sha, answer["id"], self.id))
+            if current["mode"] == "ASK":
+                tick.step(self.id, "Waiting for your approval")
             tick.finish(self.id, "PREPARED", report.summary)
             if current["mode"] == "ASK":
                 tick.escalate(self.item, self.id, "APPROVE_PUSH", "Push the checked change and open a draft PR?",
@@ -279,7 +248,7 @@ def answer(tick, item, raw, escalation):
         text = text or escalation["choice"]
         if action and action["result"] == "PREPARED":
             tick.finish(action["id"], "ABANDONED", "The owner requested a revision.")
-        approved = approved_plan(tick, item)
+        approved = queue.approved_plan(tick.conn, item)
         if action and action["kind"] == "WORK_ISSUE" and approved:
             act(tick, item, raw, "WORK_ISSUE", response=escalation, approval=approved, owner_text=text)
         else:
@@ -303,7 +272,7 @@ def _fresh_issue(tick, item, gh):
     if (raw.get("number") != item["number"] or raw.get("state") != "open" or "pull_request" in raw
             or not owner_issue(raw, owners)):
         raise BranchRefused("GitHub did not confirm that this issue is open and assigned to the owner.")
-    if login(raw.get("user")) not in trusted_authors(tick, item):
+    if login(raw.get("user")) not in queue.trusted_authors(tick.conn, item):
         raise BranchRefused("The issue author is no longer on the project team.")
     return item
 
@@ -330,6 +299,10 @@ def deliver(tick, item, action, *, approval=None):
     else:
         if approval:
             tick._close(approval)
+    finally:
+        tick.conn.execute("""
+            UPDATE agent_action SET result = 'PREPARED', ended_at = ?, step = ? WHERE id = ? AND result IS NULL
+        """, (action["ended_at"], action["step"], action["id"]))
 
 
 def _deliver(tick, item, action, checked, tree, gh, approval):
@@ -337,7 +310,14 @@ def _deliver(tick, item, action, checked, tree, gh, approval):
     branch, base, sha = action["branch"], checked["base"], action["prepared_sha"]
     repo = item["repository"]
     _fresh_issue(tick, item, gh)
+
+    def pushing():
+        tick.conn.execute("UPDATE agent_action SET result = NULL, ended_at = NULL, step = 'Pushing' WHERE id = ?",
+                          (action["id"],))
+
     if not action["pushed_sha"]:
+        if tick.credential_block(item, action["id"], tree.credential_diff(sha), prepared=True):
+            return
         changes, patch = tree.diff(sha)
         if (plan.rule(issue_plan, item) or decide.protected_paths(changes, item)
                 or decide.diff_rule(changes, set(issue_plan.files), max_files=item["max_files"], max_lines=item["max_lines"])
@@ -348,8 +328,10 @@ def _deliver(tick, item, action, checked, tree, gh, approval):
             tick.escalate(item, action["id"], "APPROVE_PUSH", "Push the checked change and open a draft PR?",
                           prepared=str(tick.folder(action["id"]) / "diff.patch"))
             return
-        tree.push_issue(tick.conn, gh, action, approval_id=approval["id"] if approval else None)
+        tree.push_issue(tick.conn, gh, action, approval_id=approval["id"] if approval else None, on_delivery=pushing)
         tick.conn.execute("UPDATE agent_action SET pushed_sha = ? WHERE id = ?", (sha, action["id"]))
+    else:
+        pushing()
     if tree.remote_head() != sha:
         raise HeadMoved("The issue branch moved before opening its draft pull request.")
     fresh = _fresh_issue(tick, item, gh)

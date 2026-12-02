@@ -316,6 +316,7 @@ summary.read-capsule::-webkit-details-marker { display: none; }
 .selection-lens { position: absolute; inset: 5px auto 5px 0; z-index: -1; border-radius: var(--capsule); width: var(--lens-width); transform: translateX(var(--lens-x)); background: var(--lens-bg); transition: transform var(--speed), width var(--speed); pointer-events: none; }
 .seg > :is(a,label):focus-visible, .seg > label:has(:focus-visible) { outline: 2px solid var(--blue); outline-offset: 2px; }
 .seg > label { cursor: pointer; }
+.seg.agent-provider { margin: 0; }
 
 /* Cards, grouped rows and actions */
 .card, .group { background: var(--card); border-radius: var(--radius); }
@@ -339,6 +340,8 @@ ul.group, ol.group { margin-block: 0; }
   pointer-events: none;
 }
 .list-rows > li { display: flex; align-items: center; justify-content: space-between; gap: 8px 14px; flex-wrap: wrap; }
+.agent-list .read-progress { min-width: min(280px, 70vw); }
+[data-agent-item]:not(:has(a)) { display: none; }
 .group > :first-child > .row, .group > .row:first-child { border-start-start-radius: inherit; border-start-end-radius: inherit; }
 .group > :last-child > .row, .group > .row:last-child { border-end-start-radius: inherit; border-end-end-radius: inherit; }
 .group > li, .group > details, .people-settings li details { border-radius: inherit; }

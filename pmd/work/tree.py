@@ -42,6 +42,15 @@ def clean_environment():
     return env
 
 
+def systemd_environment(env):
+    """The environment for calling ``systemd-run --user`` itself: it needs the user manager's bus.
+
+    The unit's own environment is still cleared with ``env -i``.
+    """
+    return {**env, **{key: os.environ[key] for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
+                      if key in os.environ}}
+
+
 class WorkTree:
     def __init__(self, config, item, *, remote_path: Path | None = None, deadline=None):
         self.config = config
@@ -268,6 +277,11 @@ class WorkTree:
         patch = self._run("diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-renames", *revision, "--").stdout
         return changes, patch
 
+    def credential_diff(self, end=None):
+        revision = [self.item["head_sha"], end] if end else ["--cached", self.item["head_sha"]]
+        return self._run("diff", "--text", "--no-ext-diff", "--no-textconv", "--no-renames",
+                         "--src-prefix=a/", "--dst-prefix=b/", "--unified=0", *revision, "--").stdout
+
     def _identity(self):
         name, email = self.config.git_name.strip(), self.config.git_email.strip()
         if not name or not email or any(char in name + email for char in "\r\n<>\0"):
@@ -294,7 +308,7 @@ class WorkTree:
                 return sha
         return ""
 
-    def push_issue(self, conn, gh, action, *, approval_id=None):
+    def push_issue(self, conn, gh, action, *, approval_id=None, on_delivery=None):
         item = write_item(conn, self.item["id"])
         branch, base, sha = self.item["head"], self.item["base"], action["prepared_sha"]
         prefix = item["branch_prefix"]
@@ -314,6 +328,8 @@ class WorkTree:
         if (not SHA.fullmatch(sha) or self.head() != sha or not action["check_result"].startswith("PASSED")
                 or self._run("rev-parse", "HEAD^").stdout.decode().strip() != action["start_sha"]):
             raise BranchRefused("The issue work tree does not hold the checked commit.")
+        if on_delivery:
+            on_delivery()
         remote = self.remote_head()
         if remote == sha:
             return

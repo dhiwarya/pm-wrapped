@@ -1,0 +1,12 @@
+<span data-agent-item="{{ item_id }}">
+  {% for action in queue.working if action.item.id == item_id %}
+  {% if loop.first %}<a class="chip neutral" href="/work/agent">{{ action.step or action.kind_label }}</a>{% endif %}
+  {% else %}
+    {% for entry in queue.queued if entry.item.id == item_id %}
+    <a class="chip neutral" href="/work/agent">Agent queue · #{{ entry.position }}{% if entry.next_tick and queue.status.tick_label %} · next tick {{ queue.status.tick_label }}{% elif not entry.next_tick %} · later{% endif %}</a>
+    {% endfor %}
+    {% for entry in queue.held if entry.item.id == item_id %}
+    <a class="chip neutral" href="{{ entry.escalation_href or '/work/agent' }}">{{ entry.reason }}</a>
+    {% endfor %}
+  {% endfor %}
+</span>

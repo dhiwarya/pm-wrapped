@@ -1,4 +1,4 @@
-"""Claude's file-only WK-4 call and its structured report."""
+"""The agent editor's WK-4 call and its structured report."""
 
 import json
 from pathlib import Path
@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from . import cli
+from . import cli, codex_editor
 
 
 class ReportPart(BaseModel):
@@ -63,7 +63,8 @@ def parse(data):
     return report
 
 
-def call(task: str, inputs: dict, *, config, cwd: Path, timeout: int, budget_usd: float, read_only=False) -> cli.CliResult:
+def call(task: str, inputs: dict, *, config, cwd: Path, timeout: int, budget_usd: float, read_only=False,
+         provider="codex", model_name=None, effort=None) -> cli.CliResult:
     instructions = (
         "Inspect the repository with read tools. Return a plan, or report NO_CHANGE with a draft closing comment "
         "in summary. Leave inputs, conflicts, and doubts empty unless reporting doubt. Leave every file unchanged."
@@ -81,10 +82,13 @@ def call(task: str, inputs: dict, *, config, cwd: Path, timeout: int, budget_usd
     folder = cwd / ".pmd-input"
     target = folder / "action.json"
     if folder.is_symlink() or target.is_symlink():
-        return cli.CliResult(None, error="The action input path is a symbolic link.")
+        return cli.CliResult(None, error="The action input path is a symbolic link.", provider=provider)
     folder.mkdir(mode=0o700, exist_ok=True)
     target.write_text(json.dumps(inputs, indent=2), encoding="utf-8")
+    if provider == "codex":
+        return codex_editor.call(prompt, SCHEMA, config=config, cwd=cwd, timeout=timeout, read_only=read_only,
+                                 model="gpt-6.2-sol" if model_name is None else model_name, effort=effort or "high")
     tools = "Read,Glob,Grep" if read_only else "Read,Glob,Grep,Edit,Write"
-    return cli.call(prompt, SCHEMA, cwd=cwd, tools=tools, model=config.claude_model,
-                    effort=config.claude_effort, budget_usd=budget_usd, timeout=timeout,
+    return cli.call(prompt, SCHEMA, cwd=cwd, tools=tools, model=config.claude_model if model_name is None else model_name,
+                    effort=effort or config.claude_effort, budget_usd=budget_usd, timeout=timeout,
                     token_file=config.data_dir / "secrets" / "claude-token")

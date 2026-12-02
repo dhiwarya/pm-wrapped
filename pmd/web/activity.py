@@ -27,7 +27,7 @@ def count_text(label, done, total):
     return ""
 
 
-def payload(conn, now, **options):
+def payload(conn, now, *, agent=None, **options):
     data = views.activity(conn, now, **options)
     for run in data["running"]:
         run["href"] = (f"/p/{run['scope']}/onboarding/{run['id']}" if run["kind"] == "onboarding"
@@ -54,4 +54,16 @@ def payload(conn, now, **options):
             done, total = step["done"], step["total"]
             step["percent"] = views.progress_percent(done, total)
             step["count"] = count_text(step["label"], done, total)
+    if agent is not None:
+        data["agent_count"] = len(agent["working"]) + len(agent["queued"])
+        for action in agent["working"]:
+            item = action["item"]
+            ref = present.work_ref(item["repository"], item["number"])
+            label = f"Agent · {ref} · {action['step'] or action['kind_label']}"
+            data["running"].append(dict(
+                kind="agent", id=action["id"], parent_run_id=None, feed="AGENT", trigger="",
+                scope=item["project_key"], href="/work/agent", step=label, short_step=label,
+                count="", elapsed=duration(action["elapsed_seconds"]) + " elapsed", estimate="", percent=None,
+                item_id=item["id"], provider=action["provider"], model=action["model"],
+            ))
     return data

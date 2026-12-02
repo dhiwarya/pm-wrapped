@@ -9,7 +9,7 @@ import time
 
 from ...model import editor
 from ...sources.github import GitHubPermissionError
-from ..tree import clean_environment
+from ..tree import clean_environment, systemd_environment
 
 TASK = "Fix the failing checks within the PR's own files. Use the check output and explain the correction."
 FAILURES = {"failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale"}
@@ -85,7 +85,7 @@ def check(tree, item):
                        "-p", f"RuntimeMaxSec={tree.seconds_left()}s", f"--working-directory={tree.path}",
                        "/usr/bin/env", "-i", *(f"{key}={value}" for key, value in env.items()),
                        "/bin/sh", "-c", 'printf "PMD_CHECK_COMMAND_STARTED\\n"; exec /bin/sh -c "$1"', "check", command]
-            code, log = _run(service, tree, env)
+            code, log = _run(service, tree, systemd_environment(env))
             if STARTED in log or code == 0 or time.monotonic() >= tree.deadline:
                 return code == 0, TOKEN.sub(b"[redacted]", log.replace(STARTED, b"", 1)), network_note
         network_note = "network not isolated"

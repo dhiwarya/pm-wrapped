@@ -108,6 +108,8 @@ async def team_input(form):
 
 
 templates.env.globals["with_query"] = with_query
+templates.env.globals["work_ref"] = present.work_ref
+templates.env.globals["duration"] = activity.duration
 SETTINGS_TABS = ("project", "agent", "schedules", "general")
 CLOCK_TIME = r"(?:[01][0-9]|2[0-3]):[0-5][0-9]"
 
@@ -152,7 +154,10 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
                             and not present.work_sources(conn, scope["key"]))
             feeds = ctx.get("feeds") or views.feed_status(conn)
             freshness = present.freshness(feeds, present.zone(conn), head["snapshot"])
-            status_data = activity.payload(conn, now_, run_id=ctx["selected"]["id"] if nav == "runs" else None)
+            agent = ctx.get("agent_queue") or work.agent_queue(conn, now_, data_dir=config.data_dir,
+                                                               project_key=scope["key"] if scope else None)
+            counts = {**counts, "agent": len(agent["working"]) + len(agent["queued"])}
+            status_data = activity.payload(conn, now_, agent=agent, run_id=ctx["selected"]["id"] if nav == "runs" else None)
         finally:
             if own:
                 conn.close()
@@ -215,9 +220,19 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
     # ------------------------------------------------------------ views
 
     @app.get("/activity.json")
-    def activity_status(run_id: int | None = None, after_id: int | None = None, conn: sqlite3.Connection = Depends(get_conn)):
-        return JSONResponse(activity.payload(conn, app.state.now(), run_id=run_id, after_id=after_id),
-                            headers={"Cache-Control": "no-store"})
+    def activity_status(request: Request, run_id: int | None = None, after_id: int | None = None,
+                        agent_page: bool = False, item_id: int | None = None, conn: sqlite3.Connection = Depends(get_conn)):
+        scope = scoped_project(conn, request)
+        now_ = app.state.now()
+        agent = work.agent_queue(conn, now_, data_dir=config.data_dir, project_key=scope["key"] if scope else None)
+        data = activity.payload(conn, now_, agent=agent, run_id=run_id, after_id=after_id)
+        if agent_page:
+            data["agent_html"] = templates.env.get_template("_agent_queue.html").render(
+                queue=agent, scope_key=scope["key"] if scope else "",
+            )
+        if item_id is not None:
+            data["agent_item_html"] = templates.env.get_template("_agent_chip.html").render(queue=agent, item_id=item_id)
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
     @app.get("/", response_class=HTMLResponse)
     def work_overview(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
@@ -255,6 +270,12 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
         ctx = present.work_reviews(conn, app.state.now(), scope["key"] if scope else None)
         return render(request, "work_reviews.html", ctx, nav="reviews", conn=conn)
 
+    @app.get("/work/agent", response_class=HTMLResponse)
+    def agent_queue_page(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
+        scope = scoped_project(conn, request)
+        queue = work.agent_queue(conn, app.state.now(), data_dir=config.data_dir, project_key=scope["key"] if scope else None)
+        return render(request, "work_agent.html", {"agent_queue": queue}, nav="agent", conn=conn)
+
     @app.get("/work/pulls/{source_key}/{number:int}", response_class=HTMLResponse)
     @app.get("/work/issues/{source_key}/{number:int}", response_class=HTMLResponse)
     def work_detail(request: Request, source_key: str, number: int, conn: sqlite3.Connection = Depends(get_conn)):
@@ -264,7 +285,9 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
         detail = work.work_item_detail(conn, source_key, kind, number, project_key=scope["key"] if scope else None)
         if detail["item"] is None:
             raise StarletteHTTPException(status_code=404)
-        ctx = present.work_detail(conn, app.state.now(), detail, artifact_path)
+        now_ = app.state.now()
+        ctx = present.work_detail(conn, now_, detail, artifact_path)
+        ctx["agent_queue"] = work.agent_queue(conn, now_, data_dir=config.data_dir, project_key=scope["key"] if scope else None)
         return render(request, "work_detail.html", ctx, nav=page, conn=conn, scope_path=f"/work/{page}")
 
     def artifact_path(action_id, name):
@@ -274,11 +297,14 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
 
     @app.get("/work/actions/{action_id:int}/diff", response_class=PlainTextResponse)
     @app.get("/work/actions/{action_id:int}/check-log", response_class=PlainTextResponse)
+    @app.get("/work/actions/{action_id:int}/log", response_class=PlainTextResponse)
     def work_artifact(request: Request, action_id: int, conn: sqlite3.Connection = Depends(get_conn)):
         row = conn.execute("SELECT work_item_id FROM agent_action WHERE id = ?", (action_id,)).fetchone()
         if not row or not work.visible_item(conn, row["work_item_id"]):
             return PlainTextResponse("Action not found.", status_code=404)
-        name = "diff.patch" if request.url.path.endswith("/diff") else "check.log"
+        name = {"diff": "diff.patch", "check-log": "check.log", "log": "action.log"}[
+            request.url.path.rsplit("/", 1)[-1]
+        ]
         path = artifact_path(action_id, name)
         try:
             if path:
@@ -476,7 +502,7 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
             ctx.update(schedules_context(conn, request))
         elif settings_tab == "agent":
             scope = scoped_project(conn, request)
-            ctx.update(present.agent_settings(conn, config.data_dir, scope["key"] if scope else None))
+            ctx.update(present.agent_settings(conn, config, scope["key"] if scope else None))
         return render(request, "settings.html", ctx, nav="settings", conn=conn)
 
     @app.post("/settings/agent/sources/{source_id:int}")
@@ -484,6 +510,14 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
         def save(form):
             hand.save_source_agent(conn, source_id, form)
             return "Agent source settings saved."
+
+        return await act(request, "/settings/agent", save)
+
+    @app.post("/settings/agent/model")
+    async def agent_model_save(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
+        def save(form):
+            hand.save_agent_model(conn, form)
+            return "Agent model saved."
 
         return await act(request, "/settings/agent", save)
 

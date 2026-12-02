@@ -1,5 +1,26 @@
 {% from "_ui.html" import sticker %}
 <div class="layout-grid">
+  <section class="settings-section s12">
+    <h2 class="section-title">Model</h2>
+    <form class="group settings-form" method="post" action="/settings/agent/model" data-agent-model>
+      <div class="row setting-row">
+        <span id="agent-provider-label">Provider</span>
+        <div class="seg glass agent-provider" role="group" aria-labelledby="agent-provider-label">
+          {% for value, label in (("codex", "Codex"), ("claude", "Claude")) %}
+          <label><input class="sr" type="radio" name="agent_provider" value="{{ value }}" data-suggest-model="{{ model_suggestions[value] }}"{% if agent_model.provider == value %} checked{% endif %}><span>{{ label }}</span></label>
+          {% endfor %}
+        </div>
+      </div>
+      <label class="row setting-row"><span>Model</span><input id="agent-model" name="agent_model" value="{{ agent_model.model }}" list="agent-model-options" maxlength="64" pattern="[A-Za-z0-9._:\-]{1,64}" placeholder="CLI default"></label>
+      <datalist id="agent-model-options">{% for value in model_options %}<option value="{{ value }}">{% endfor %}</datalist>
+      <label class="row setting-row"><span>Effort</span><select name="agent_effort">
+        {% for value in ("low", "medium", "high", "xhigh") %}<option{% if value == agent_model.effort %} selected{% endif %}>{{ value }}</option>{% endfor %}
+      </select></label>
+      <div class="row setting-row"><span>CLI status</span><span>{{ agent_cli_status }}{% if agent_isolation_error %}<br>{{ agent_isolation_error }}{% endif %}</span></div>
+      <div class="row-end"><button type="submit" class="btn primary">Save model</button></div>
+    </form>
+    <p class="hint">Codex runs use your Codex plan; the USD budgets limit Claude only. Codex edits run isolated from PM Dash's secrets.</p>
+  </section>
   <h2 class="subh s12">Agent mode per source</h2>
   {% for source in agent_sources %}
   <section class="settings-section s12">

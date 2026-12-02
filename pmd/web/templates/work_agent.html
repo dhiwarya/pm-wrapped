@@ -1,0 +1,7 @@
+{% extends "base.html" %}
+{% block title %}Agent · pm·dash{% endblock %}
+{% block main %}
+<div class="vhead"><h1>Agent</h1></div>
+{% set queue = agent_queue %}
+{% include "_agent_queue.html" %}
+{% endblock %}

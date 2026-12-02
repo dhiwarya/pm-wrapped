@@ -12,6 +12,7 @@ from pmd.adapters import links, object_ref
 from pmd.data import hand, run as records, work
 from pmd.graph.layout import layout, render_svg
 from pmd.run import controller, digest
+from pmd.work import queue
 from pmd.work.actions import issue
 from pmd.work.loop import WorkTick
 from pmd.work.state import State, controls, issue_state, pr_state
@@ -142,7 +143,7 @@ def test_project_owners_apply_to_feeds_pages_and_agents(conn, client, source, mo
         assert expected in html and unexpected not in html
 
     conn.executemany("INSERT INTO source_agent(source_id, mode) VALUES (?, 'AUTO')", [(first_source,), (second_source,)])
-    tick = SimpleNamespace(conn=conn)
+    tick = SimpleNamespace(conn=conn, now=WED)
     observed = {(sid, entry["pr"]["number"]): entry for sid in (first_source, second_source) for entry in mock["pulls"][:2]}
     assert {(item["source_id"], item["number"]) for item, _ in WorkTick.observed_items(tick, observed)} == {
         (first_source, 12), (second_source, 13)}
@@ -150,7 +151,12 @@ def test_project_owners_apply_to_feeds_pages_and_agents(conn, client, source, mo
     with pytest.raises(WriteRefused, match="outside the owner's work items"):
         write_item(conn, assigned_pr["id"])
     considered = []
-    monkeypatch.setattr(issue, "next_action", lambda tick, item: considered.append((item["source_id"], item["number"])))
+    def consider(conn, now, *, item_ids):
+        considered.extend((item["source_id"], item["number"]) for item_id in item_ids
+                          if (item := work.agent_item(conn, item_id)))
+        return []
+
+    monkeypatch.setattr(queue, "candidates", consider)
     raw_issues = answers[ROOT + "/issues"][0]
     issue.run(tick, {(sid, raw["number"]): raw for sid in (first_source, second_source) for raw in raw_issues})
     assert considered == []  # First issue has an open closing PR. Second project's issues are only authored.

@@ -11,6 +11,7 @@
 </div>
 <div class="tagrow work-item-tags">
   {{ work_badges(item) }}<span class="chip neutral"><i aria-hidden="true">◌</i>Turn · {{ item.turn_label }}</span><span class="chip neutral"><i aria-hidden="true">◌</i>Agent {{ item.agent_mode }}</span>
+  {% with queue=agent_queue, item_id=item.id %}{% include "_agent_chip.html" %}{% endwith %}
   {% if item.github_state == "OPEN" %}
   <form method="post" action="/work/items/{{ item.id }}/control" class="tagrow">
     <button type="submit" class="btn" name="control" value="{{ 'RESUMED' if item_control.paused else 'PAUSED' }}">{{ 'Resume' if item_control.paused else 'Pause' }}</button>
@@ -70,7 +71,7 @@
             {% if entry.check_result %}<span class="d">{{ entry.check_result }}</span>{% endif %}
             {% if entry.has_diff %}<a class="src" href="/work/actions/{{ entry.id }}/diff">Show diff</a>{% endif %}
             {% if entry.has_log %}<a class="src" href="/work/actions/{{ entry.id }}/check-log">Show check log</a>{% endif %}
-            {% if entry.provider %}<span class="d">{{ entry.provider }} · ${{ "%.2f"|format(entry.model_cost) }} · {{ entry.model_seconds }}s</span>{% endif %}
+            {% if entry.provider %}<span class="d">{{ entry.provider }} · {{ entry.model or "CLI default" }} · ${{ "%.2f"|format(entry.model_cost) }} · {{ entry.model_seconds }}s</span>{% endif %}
             {% if entry.dismissible and item.github_state == "OPEN" %}
             <form method="post" action="/work/items/{{ item.id }}/control">
               <input type="hidden" name="event_id" value="{{ entry.id }}">

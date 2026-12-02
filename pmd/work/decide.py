@@ -20,6 +20,16 @@ LOCK_FILES = {"package-lock.json", "npm-shrinkwrap.json", "go.sum", "gemfile.loc
               "bun.lockb", "pnpm-lock.yaml", "deno.lock", "podfile.lock"}
 
 
+CREDENTIAL = re.compile(
+    rb"(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}|"
+    rb"sk-(?:(?:proj|ant)-)?[A-Za-z0-9_-]{16,}|"
+    rb'"(?:access_token|refresh_token|id_token)"\s*:\s*"[^"\r\n]{20,}"|'
+    rb"eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|"
+    rb"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----"
+)
+HUNK = re.compile(rb"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
 def repository_ok(repo):
     return bool(REPOSITORY.fullmatch(repo) and not {".", ".."}.intersection(repo.split("/")))
 
@@ -54,17 +64,47 @@ def pending_inputs(events, *, owners, dismissed, deleted):
             and event["body"].strip() and not event.get("agent_reply")]
 
 
-def blocked_before_action(*, kind, fork, stacked, events, attempts, budget, max_attempts=2):
+def blocked_before_action(*, kind, fork, stacked, events, attempts, budget, max_attempts=2, provider="claude"):
     if fork:
         return "RULE", "R-W1 fork", "The pull request is from another repository."
     if stacked:
         return None
     if any(not event["trusted"] for event in events):
         return "RULE", "R-W6 case 4", "An input came from outside the project team."
-    if budget < 0.01:
+    if provider == "claude" and budget < 0.01:
         return "LIMIT", "R-W6 case 9", "The remaining action budget is below one cent."
     if attempts >= max_attempts:
         return ("CHECKS" if kind in ("FIX_CHECKS", "WORK_ISSUE") else "UNSURE"), "R-W8", "Today's attempt limit was reached."
+    return None
+
+
+def _patch_path(header):
+    if header.startswith(b'"') and header.endswith(b'"'):
+        escapes = {b"a": b"\a", b"b": b"\b", b"t": b"\t", b"n": b"\n", b"v": b"\v", b"f": b"\f", b"r": b"\r"}
+
+        def unquote(match):
+            value = match[1]
+            return bytes([int(value, 8)]) if len(value) == 3 else escapes.get(value, value)
+
+        header = re.sub(rb"\\([0-7]{3}|.)", unquote, header[1:-1])
+    return header.removeprefix(b"b/")
+
+
+def credential_in_diff(patch):
+    """Return the path and new-file line of the first matching addition."""
+    path, number = b"", None
+    for line in patch.split(b"\n"):
+        if line.startswith(b"diff --git "):
+            path, number = b"", None
+        elif number is None and line.startswith(b"+++ "):
+            path = _patch_path(line[4:].removesuffix(b"\t"))
+        elif match := HUNK.match(line):
+            number = int(match[1])
+        elif path and number is not None and line[:1] in (b" ", b"+"):
+            if line.startswith(b"+") and CREDENTIAL.search(line[1:]):
+                name = CREDENTIAL.sub(b"[redacted]", path).decode("utf-8", "backslashreplace")
+                return re.sub(r"[\x00-\x1f\x7f]", lambda char: f"\\x{ord(char[0]):02x}", name), number
+            number += 1
     return None
 
 

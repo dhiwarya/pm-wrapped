@@ -244,6 +244,10 @@
 
   document.addEventListener("change", event => {
     const field = event.target;
+    if (field.matches("[data-suggest-model]") && field.checked) {
+      field.form.elements.agent_model.value = field.dataset.suggestModel;
+      moveLens(field.closest(".seg"), field.closest("label"));
+    }
     if (field.form?.hasAttribute("data-auto-submit")) {
       clearTimeout(graphSubmit);
       if (field.type === "radio") moveLens(field.closest(".seg"), field.closest("label"));
@@ -424,7 +428,7 @@
       const run = activityRuns.find(r => feed === "WORK" ? workRead(r) :
         r.feed === feed && (!control.dataset.readScope || !r.scope || r.scope === control.dataset.readScope));
       const button = form.querySelector("[data-read-button]");
-      button.disabled = pending || startingReads.size > 0 || activityRuns.length > 0;
+      button.disabled = pending || startingReads.size > 0 || activityRuns.some(run => run.kind !== "agent");
       const label = pending ? "Starting…" : run ? button.dataset.readingLabel : button.dataset.readButton;
       setText(form, "[data-read-button]", label);
       const history = control.querySelector("[data-read-history]");
@@ -458,7 +462,8 @@
       setReadBar(link, run.percent);
     }
     if (runs.length < 2) multiple.open = false;
-    setText(multiple, "[data-read-number]", runs.length + " reads running");
+    const kind = runs.some(run => run.kind === "agent") ? "activities" : "reads";
+    setText(multiple, "[data-read-number]", runs.length + " " + kind + " running");
     const list = multiple.querySelector("[data-read-list]");
     const items = new Map(Array.from(list.children, el => [el.dataset.runKey, el]));
     (runs.length < 2 ? [] : runs).forEach((run, index) => {
@@ -536,6 +541,13 @@
     if (!document.hidden) activityTimer = setTimeout(pollActivity, delay);
   }
 
+  function updateAgentFragment(element, html) {
+    if (!element?.isConnected || typeof html !== "string") return;
+    const template = document.createElement("template");
+    template.innerHTML = html.trim();
+    if (template.content.firstElementChild) window.morphdom(element, template.content.firstElementChild);
+  }
+
   async function pollActivity() {
     if (document.hidden || activityRequest) return;
     const controller = new AbortController();
@@ -543,6 +555,11 @@
     const deadline = setTimeout(() => controller.abort(), 8000);
     const params = new URLSearchParams();
     const detail = document.querySelector("[data-activity-detail]");
+    const agentPage = document.querySelector("[data-agent-queue]");
+    const agentItem = document.querySelector("[data-agent-item]");
+    if (document.body.dataset.projectScope) params.set("p", document.body.dataset.projectScope);
+    if (agentPage) params.set("agent_page", "1");
+    if (agentItem) params.set("item_id", agentItem.dataset.agentItem);
     if (detail) params.set("run_id", detail.dataset.activityDetail);
     if (startingReads.size) params.set("after_id", Math.min(...Array.from(startingReads.values(), read => read.after)));
     try {
@@ -567,6 +584,12 @@
       const roots = activityRuns.filter(run => run.parent_run_id == null);
       updateActivityToolbar(roots);
       updateActivityControls();
+      updateAgentFragment(agentPage, data.agent_html);
+      updateAgentFragment(agentItem, data.agent_item_html);
+      for (const badge of $$("[data-agent-count]")) {
+        badge.textContent = data.agent_count;
+        badge.setAttribute("aria-label", data.agent_count + (data.agent_count === 1 ? " agent action" : " agent actions"));
+      }
       const finished = data.visible_finished || data.latest_finished;
       const finishedKey = readKey(finished);
       if (finishedKey && finishedKey !== latestFinished) showReadCompletion(finished.result, roots.length);

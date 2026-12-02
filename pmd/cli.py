@@ -61,12 +61,20 @@ def doctor_checks(config: Config) -> list[tuple[bool, str]]:
     results.append((True, "systemd-run available" if shutil.which("systemd-run")
                     else "systemd-run unavailable: check commands will run without network isolation"))
     try:
-        from .data import db
+        from .data import db, work
+        from .model import codex_editor
 
         conn = db.open_store(config.db_path)
         version = conn.execute("SELECT max(version) FROM schema_version").fetchone()[0]
         enabled = conn.execute("SELECT 1 FROM source_agent WHERE mode IN ('ASK', 'AUTO') LIMIT 1").fetchone()
+        model = work.agent_model(conn)
         conn.close()
+        cli_status, isolation_error = codex_editor.status(config, model["provider"])
+        results.append((True, f"Agent model: {model['provider']} · {model['model'] or 'CLI default'} · {model['effort']}"))
+        results.append((True, cli_status))
+        if isolation_error:
+            # The web service uses doctor checks too, and Settings can switch the provider.
+            results.append((True, isolation_error))
         if enabled:
             results.append((bool(config.git_name.strip() and config.git_email.strip()),
                             "git_name and git_email are required for the work agent"))

@@ -143,6 +143,17 @@ def save_source_agent(conn, source_id, fields):
         """, (source_id, mode, command, json.dumps(paths), prefix, lines, files, int(network)))
 
 
+def save_agent_model(conn, fields):
+    provider = _choice(fields.get("agent_provider"), ("codex", "claude"), "Agent provider")
+    effort = _choice(fields.get("agent_effort"), ("low", "medium", "high", "xhigh"), "Agent effort")
+    model = str(fields.get("agent_model", ""))
+    if model and not re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", model):
+        raise InputError("Use up to 64 letters, numbers, dots, underscores, colons or hyphens for the model.")
+    with transaction(conn):
+        for key, value in (("agent_provider", provider), ("agent_model", model), ("agent_effort", effort)):
+            _put_setting(conn, key, value)
+
+
 def save_agent_limits(conn, fields):
     budgets = {}
     for key, label in (("agent_daily_budget_usd", "Daily budget"), ("agent_action_budget_usd", "Action budget")):

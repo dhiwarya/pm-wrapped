@@ -707,7 +707,9 @@ def work_overview(conn, now, scope):
             "gates": work_gate_tags(conn, now, projects), "work_counts": lists["work_counts"]}
 
 
-def agent_settings(conn, data_dir, project_key):
+def agent_settings(conn, config, project_key):
+    from ..model import codex_editor
+
     sources = conn.execute("""
         SELECT s.id, s.github_repo, p.name AS project, coalesce(a.mode, 'OFF') AS mode,
                coalesce(a.check_command, '') AS check_command, coalesce(a.protected_paths, '[]') AS protected_paths,
@@ -718,9 +720,15 @@ def agent_settings(conn, data_dir, project_key):
         ORDER BY p.name, s.github_repo
     """, (project_key, project_key))
     keys = ("agent_daily_budget_usd", "agent_action_budget_usd", "agent_actions_per_tick", "agent_attempts_per_day")
+    model = work.agent_model(conn)
+    cli_status, isolation_error = codex_editor.status(config, model["provider"])
+    suggestions = dict(codex=work.AGENT_MODEL_DEFAULTS["model"], claude=config.claude_model or "")
     return {"agent_sources": [dict(row, protected_paths="\n".join(json.loads(row["protected_paths"]))) for row in sources],
             "agent_limits": {key: hand.get_setting(conn, key, "2") for key in keys},
-            "write_token_status": work.write_token_status(data_dir)}
+            "agent_model": model, "model_suggestions": suggestions, "agent_cli_status": cli_status,
+            "agent_isolation_error": isolation_error,
+            "model_options": sorted({model["model"], *suggestions.values(), config.codex_model or ""} - {""}),
+            "write_token_status": work.write_token_status(config.data_dir)}
 
 
 def work_reviews(conn, now, project_key):

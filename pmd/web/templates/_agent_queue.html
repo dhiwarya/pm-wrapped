@@ -1,0 +1,97 @@
+{% from "_activity.html" import bar %}
+{% macro item_link(item) -%}
+<a href="{{ item.href }}"><b>{{ work_ref(item.repository, item.number) }}</b> · {{ item.title }}</a>
+{%- endmacro %}
+{% macro model(provider, name) -%}
+{{ provider|capitalize }} · {{ name or "CLI default" }}
+{%- endmacro %}
+<div class="layout-grid" data-agent-queue>
+  {% set status = queue.status %}
+  <section class="card s12" aria-label="Agent status">
+    <div class="row">
+      <span class="chip neutral">{{ model(status.provider, status.model) }}</span>
+      <span class="chip neutral">Write token · {{ status.write_token }}</span>
+      {% if status.paused %}<span class="chip warn">Paused</span>{% endif %}
+      <a class="src" href="{{ with_query('/settings/agent', p=scope_key) }}">Agent settings</a>
+    </div>
+    <p>Next tick · {% if status.next_tick %}<time datetime="{{ status.next_tick }}">{{ status.tick_display }}</time>{% else %}{{ status.tick_display }}{% endif %} · {{ status.actions_per_tick }} {{ plural(status.actions_per_tick, "slot") }} per tick</p>
+    <p>Today · {{ status.action_count }} {{ plural(status.action_count, "action") }} · Claude ${{ "%.2f"|format(status.claude_spend) }} of ${{ "%.2f"|format(status.daily_budget) }}</p>
+    {% if status.sources %}
+    <ul class="group list-rows">
+      {% for source in status.sources %}
+      <li><span>{{ source.repository }}</span><span class="chip neutral">{{ source.mode }}{% for off in queue.off if off.id == source.id %} · {{ off.count }} {{ plural(off.count, "item") }}{% endfor %}</span></li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+  </section>
+  <section class="s12">
+    <h2 class="section-title">Working now</h2>
+    {% if queue.working %}
+    <ul class="group list-rows agent-list">
+      {% for action in queue.working %}
+      <li><div>
+        {{ item_link(action.item) }}
+        <div class="soft">{{ action.kind_label }}{% if action.provider %} · {{ model(action.provider, action.model) }}{% endif %}</div>
+        <div class="read-progress"><strong>{{ action.step or action.kind_label }}</strong>{{ bar() }}
+          <div class="read-meta">{{ duration(action.elapsed_seconds) }} elapsed</div>
+        </div>
+      </div></li>
+      {% endfor %}
+    </ul>
+    {% else %}<p class="card">The agent is idle.</p>{% endif %}
+  </section>
+  <section class="s12">
+    <h2 class="section-title">Up next</h2>
+    {% if queue.queued %}
+    <ol class="group list-rows agent-list">
+      {% for entry in queue.queued %}
+      <li value="{{ entry.position }}"><div><span class="soft">{{ entry.position }}.</span> {{ item_link(entry.item) }}<div class="soft">{{ entry.kind_label }}</div></div>
+        <span class="chip neutral">{% if entry.next_tick %}Next tick{% if status.tick_label %} · {{ status.tick_label }}{% endif %}{% else %}Later{% endif %}</span>
+      </li>
+      {% endfor %}
+    </ol>
+    {% else %}
+    <p class="card">{% if status.sources and status.sources|length == queue.off|length %}The agent is OFF for every repository. Turn it on in <a href="{{ with_query('/settings/agent', p=scope_key) }}">Settings → Agent</a>.{% elif status.write_token == "Missing" %}The write token is missing.{% elif status.paused %}The agent is paused.{% else %}No actions are queued.{% endif %}</p>
+    {% endif %}
+  </section>
+  <section class="s12">
+    <h2 class="section-title">Held</h2>
+    {% if queue.held %}
+    <ul class="group list-rows agent-list">
+      {% for entry in queue.held %}
+      <li><div>{{ item_link(entry.item) }}<div class="soft">{{ entry.kind_label }}</div></div>
+        {% if entry.escalation_href %}<a class="chip warn" href="{{ entry.escalation_href }}">{{ entry.reason }}</a>
+        {% else %}<span class="chip warn">{{ entry.reason }}</span>{% endif %}
+      </li>
+      {% endfor %}
+    </ul>
+    {% else %}<p class="card">No items are held.</p>{% endif %}
+  </section>
+  <section class="s12">
+    <h2 class="section-title">Needs you</h2>
+    {% if queue.needs_you %}
+    <ul class="group list-rows agent-list">
+      {% for entry in queue.needs_you %}
+      <li><div>{{ item_link(entry.item) }}<div><a href="{{ entry.href }}">{{ entry.question }}</a></div></div>
+        {% if entry.answered_at %}<span class="chip neutral">Answer saved</span>{% endif %}
+      </li>
+      {% endfor %}
+    </ul>
+    {% else %}<p class="card">No open escalations.</p>{% endif %}
+  </section>
+  <section class="s12">
+    <h2 class="section-title">Recent</h2>
+    {% if queue.recent %}
+    <ul class="group list-rows agent-list">
+      {% for action in queue.recent %}
+      <li><div>
+        {{ item_link(action.item) }}
+        <div>{{ action.kind_label }} · {{ action.result|replace("_", " ")|capitalize }} · {{ duration(action.elapsed_seconds) }}{% if action.provider %} · {{ model(action.provider, action.model) }} · ${{ "%.2f"|format(action.model_cost) }}{% endif %}</div>
+        {% if action.summary %}<div class="soft work-event-text">{{ action.summary }}</div>{% endif %}
+        <a class="src" href="{{ action.diff_href }}">Diff</a> <a class="src" href="{{ action.log_href }}">Log</a>
+      </div></li>
+      {% endfor %}
+    </ul>
+    {% else %}<p class="card">No finished actions yet.</p>{% endif %}
+  </section>
+</div>

@@ -218,16 +218,16 @@ def _team(conn, project_id):
     )}
 
 
-def agent_item(conn, item_id):
+def agent_item(conn, item_id, *, include_off=False):
     row = conn.execute("""
-        SELECT w.*, s.key AS source_key, s.github_repo AS repository, s.project_id,
-               a.mode, a.check_command, a.check_network, a.protected_paths, a.branch_prefix,
+        SELECT w.*, s.key AS source_key, s.github_repo AS repository, s.project_id, p.key AS project_key,
+               coalesce(a.mode, 'OFF') AS mode, a.check_command, a.check_network, a.protected_paths, a.branch_prefix,
                coalesce(a.max_lines, 200) AS max_lines, coalesce(a.max_files, 10) AS max_files
         FROM work_item w JOIN source s ON s.id = w.source_id
-        JOIN project p ON p.id = s.project_id JOIN source_agent a ON a.source_id = s.id
+        JOIN project p ON p.id = s.project_id LEFT JOIN source_agent a ON a.source_id = s.id
         WHERE w.id = ? AND w.github_state = 'OPEN' AND s.enabled AND p.state = 'ACTIVE'
-          AND a.mode IN ('ASK', 'AUTO') AND s.github_repo <> ''
-    """, (item_id,)).fetchone()
+          AND (? OR a.mode IN ('ASK', 'AUTO')) AND s.github_repo <> ''
+    """, (item_id, include_off)).fetchone()
     return dict(row) if row else None
 
 
@@ -236,9 +236,19 @@ def setting(conn, key, default=None):
     return row[0] if row else default
 
 
+AGENT_MODEL_DEFAULTS = {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"}
+
+
+def agent_model(conn):
+    return {key: setting(conn, f"agent_{key}", value) for key, value in AGENT_MODEL_DEFAULTS.items()}
+
+
+def agent_paused(conn):
+    return setting(conn, "agent_paused", "0").lower() in ("1", "true", "on", "yes")
+
+
 def agent_control(conn, item):
-    return state.controls(_controls(conn, item), paused=setting(conn, "agent_paused", "0").lower() in
-                          ("1", "true", "on", "yes"))
+    return state.controls(_controls(conn, item), paused=agent_paused(conn))
 
 
 def agent_events(conn, item):
@@ -511,6 +521,12 @@ def _item_list(conn, project_key, predicate):
 def visible_item(conn, item_id):
     return next((item for item in _items(conn, None)
                  if item["id"] == item_id and item["kind"] in ("PR", "ISSUE")), None)
+
+
+def agent_queue(conn, now, *, data_dir=None, project_key=None):
+    from ..work.queue import snapshot
+
+    return snapshot(conn, now, data_dir=data_dir, project_key=project_key)
 
 
 def my_prs(conn, project_key=None):

@@ -93,6 +93,8 @@ def issue_feed(config, conn, monkeypatch):
 
 @pytest.mark.parametrize("mode", ("AUTO", "ASK"))
 def test_issue_plan_then_approved_work_opens_draft(conn, client, tmp_path, monkeypatch, issue_feed, mode):
+    hand.set_setting(conn, "agent_provider", "claude")
+    hand.set_setting(conn, "agent_model", "")
     source, requests, remote, poll = issue_feed
     hand.save_source_agent(conn, source, {"mode": mode, "confirm": "1", "check_command": "test -s example.txt"})
     seed = make_repo(tmp_path / "issue-seed", {"example.txt": "old\n"})
@@ -188,4 +190,5 @@ def test_planner_supplies_read_tools_to_restricted_cli(config, tmp_path, monkeyp
         return cli.CliResult({"outcome": "NO_CHANGE"})
 
     monkeypatch.setattr(cli, "call", call)
-    assert plan.act(None, {}, config=config, cwd=tmp_path, timeout=10, budget_usd=1).data == {"outcome": "NO_CHANGE"}
+    assert plan.act(None, {}, config=config, cwd=tmp_path, timeout=10, budget_usd=1,
+                    provider="claude", model_name=None, effort=None).data == {"outcome": "NO_CHANGE"}

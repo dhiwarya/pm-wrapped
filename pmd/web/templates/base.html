@@ -15,10 +15,10 @@
 {% from "_activity.html" import bar, capsule_link, popover_item %}
 {% macro page_link(key, href, icon, label, count=none, count_label="") -%}
 <a href="{{ with_query(href, p=scope_key) }}"{% if nav == key or (key == "settings" and nav in ("project", "runs")) %} aria-current="page"{% endif %}>
-  <span class="ic" aria-hidden="true">{{ icon }}</span>{{ label }}{% if count is not none %}<span class="count" aria-label="{{ count }} {{ plural(count, count_label) }}{{ ' owed' if key == 'reviews' else '' }}">{{ count }}</span>{% endif %}
+  <span class="ic" aria-hidden="true">{{ icon }}</span>{{ label }}{% if count is not none %}<span class="count"{% if key == 'agent' %} data-agent-count{% endif %} aria-label="{{ count }} {{ plural(count, count_label) }}{{ ' owed' if key == 'reviews' else '' }}">{{ count }}</span>{% endif %}
 </a>
 {%- endmacro %}
-{% set in_work = nav in ("work", "pulls", "issues", "reviews") %}
+{% set in_work = nav in ("work", "pulls", "issues", "reviews", "agent") %}
 {% set in_pm = nav in ("units", "people") %}
 <div class="app">
   <aside class="side glass" id="page-sidebar">
@@ -32,6 +32,7 @@
         {{ page_link("pulls", "/work/pulls", "⇄", "Pull requests", work_counts.pulls, "open pull request") }}
         {{ page_link("issues", "/work/issues", "◎", "Issues", work_counts.issues, "open issue") }}
         {{ page_link("reviews", "/work/reviews", "✎", "Reviews", work_counts.reviews, "review") }}
+        {{ page_link("agent", "/work/agent", "⟳", "Agent", work_counts.agent, "agent action") }}
       </div>
       {{ page_link("timeline", "/timeline", "▤", "Timeline") }}
       {{ page_link("graph", "/graph", "⤧", "Graph") }}
@@ -44,7 +45,7 @@
   <div class="content">
     <header class="top" id="page-toolbar">
       <div class="wrap">
-        {% set path = {"today": "Today", "work": "My work / Overview", "pulls": "My work / Pull requests", "issues": "My work / Issues", "reviews": "My work / Reviews", "timeline": "Timeline", "graph": "Graph", "units": "PM work / Units", "people": "PM work / People", "changes": "Today / Changes", "runs": "Settings / Schedules / Run", "project": "Settings / Project / Onboarding", "new": "Add project"} %}
+        {% set path = {"today": "Today", "work": "My work / Overview", "pulls": "My work / Pull requests", "issues": "My work / Issues", "reviews": "My work / Reviews", "agent": "My work / Agent", "timeline": "Timeline", "graph": "Graph", "units": "PM work / Units", "people": "PM work / People", "changes": "Today / Changes", "runs": "Settings / Schedules / Run", "project": "Settings / Project / Onboarding", "new": "Add project"} %}
         <span class="crumb">{{ "Settings / " ~ settings_tab|capitalize if settings_tab else path.get(nav, "PM Dash") }}{% if nav == "runs" %} {{ selected.id }}{% endif %}</span>
         <div class="pwrap">
           <button type="button" class="btn pbtn glass" id="project-picker" aria-expanded="false" aria-controls="project-menu"><i class="project-dot {{ COLOUR_TILE[scope.colour] if scope else 'all' }}" aria-hidden="true"></i><span class="project-name">{{ scope.name if scope else "All projects" }}</span><span class="pchev" aria-hidden="true">⌄</span></button>
@@ -74,8 +75,8 @@
             {{ capsule_link(toolbar_runs[0] if toolbar_runs else none) }}
           </div>
           <details class="read-multiple pop" data-read-multiple{% if toolbar_runs|length < 2 %} hidden{% endif %}>
-            <summary class="glass read-capsule"><i class="read-spinner" aria-hidden="true"></i><span class="read-capsule-label" data-read-number>{{ toolbar_runs|length }} reads running</span>{{ bar() }}</summary>
-            <ul class="glass read-popover" data-read-list aria-label="Running reads">
+            <summary class="glass read-capsule"><i class="read-spinner" aria-hidden="true"></i><span class="read-capsule-label" data-read-number>{{ toolbar_runs|length }} {{ "activities" if toolbar_runs|selectattr("kind", "equalto", "agent")|list else "reads" }} running</span>{{ bar() }}</summary>
+            <ul class="glass read-popover" data-read-list aria-label="Running activity">
               {% for run in toolbar_runs if toolbar_runs|length > 1 %}{{ popover_item(run) }}{% endfor %}
             </ul>
           </details>
@@ -100,8 +101,8 @@
       </div>
       {% if in_work %}
       <nav class="seg glass work-subnav" aria-label="My work">
-        {% for key, url, label in (("work", "/", "Overview"), ("pulls", "/work/pulls", "Pull requests"), ("issues", "/work/issues", "Issues"), ("reviews", "/work/reviews", "Reviews")) %}
-        {{ page_link(key, url, "", label, work_counts.get(key), {"pulls": "open pull request", "issues": "open issue", "reviews": "review"}.get(key, "")) }}
+        {% for key, url, label in (("work", "/", "Overview"), ("pulls", "/work/pulls", "Pull requests"), ("issues", "/work/issues", "Issues"), ("reviews", "/work/reviews", "Reviews"), ("agent", "/work/agent", "Agent")) %}
+        {{ page_link(key, url, "", label, work_counts.get(key), {"pulls": "open pull request", "issues": "open issue", "reviews": "review", "agent": "agent action"}.get(key, "")) }}
         {% endfor %}
       </nav>
       {% endif %}

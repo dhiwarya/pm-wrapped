@@ -13,7 +13,9 @@ import pytest
 
 from pmd.cli import doctor_checks
 from pmd.data import hand, work
-from pmd.model import cli, editor
+from pmd.model import cli, codex_editor, editor
+from pmd.work import queue
+from pmd.work.actions import issue
 from pmd.sources.github import ReadOnlyGitHub
 from pmd.work import decide, loop
 from pmd.work.actions import checks
@@ -425,6 +427,7 @@ def test_reported_usage_limit_is_an_escalation(remote_agent):
 
 
 def test_budget_from_recorded_cost_prevents_model(agent):
+    hand.set_setting(agent.conn, "agent_provider", "claude")
     agent.review()
     tick = loop.WorkTick(agent.conn, agent.config, None, NOW, agent.factory)
     action = tick.action(work.agent_item(agent.conn, agent.item_id), "APPLY_INPUT")
@@ -499,7 +502,7 @@ def test_editor_invokes_restricted_claude_with_only_file_tools(agent, tmp_path, 
     monkeypatch.setenv("GITHUB_TOKEN", WRITE_PLACEHOLDER)
     monkeypatch.setattr(cli.subprocess, "run", run)
     result = editor.call("Edit the fixture", {"text": "fixture"}, config=agent.config,
-                         cwd=tmp_path, timeout=17, budget_usd=1.25)
+                         cwd=tmp_path, timeout=17, budget_usd=1.25, provider="claude", model_name=None, effort=None)
     assert editor.parse(result.data)
     assert json.loads((tmp_path / ".pmd-input" / "action.json").read_text()) == {"text": "fixture"}
     assert command[command.index("--tools") + 1] == "Read,Glob,Grep,Edit,Write"
@@ -523,11 +526,14 @@ def test_doctor_reports_agent_configuration(agent, monkeypatch):
 @pytest.mark.parametrize(("case", "expected"), [
     ("clean", "PREPARED"), ("markers", "UNSURE"), ("protected", "RULE"), ("size", "RULE"),
     ("outcome", "UNSURE"), ("form", "UNSURE"), ("reserved", "FAILED"), ("paused", "FAILED"),
+    ("credential-codex", "RULE"), ("credential-claude", "RULE"),
 ])
 def test_validation_gates_before_commit(agent, tmp_path, case, expected):
     """Exercise WK-5 independently of subprocesses and remote-ref handling."""
     event_id = agent.review()
     agent.mode("ASK")
+    if case.startswith("credential-"):
+        hand.set_setting(agent.conn, "agent_provider", case.split("-")[1])
     item = work.agent_item(agent.conn, agent.item_id)
     events = [event for event in work.agent_events(agent.conn, item) if event["id"] == event_id]
     tick = loop.WorkTick(agent.conn, agent.config, None, NOW, agent.factory)
@@ -555,6 +561,11 @@ def test_validation_gates_before_commit(agent, tmp_path, case, expected):
 
         def diff(self, end=None):
             return {"item.txt": 2000 if case == "size" else 2}, b"fixture diff\n"
+
+        def credential_diff(self, end=None):
+            if case.startswith("credential-"):
+                return b"diff --git a/item.txt b/item.txt\n--- a/item.txt\n+++ b/item.txt\n@@ -2 +2 @@\n-old\n+" + b"sk-" + b"x" * 32
+            return self.diff(end)[1]
 
         def unmodified_merge_paths(self, entries):
             return set()
@@ -589,6 +600,11 @@ def test_validation_gates_before_commit(agent, tmp_path, case, expected):
     action = agent.action()
     if action["result"] == "ESCALATED":
         assert agent.escalation()["kind"] == expected
+        if case.startswith("credential-"):
+            assert agent.escalation()["question"] == (
+                "The change contains something that looks like a credential in item.txt:2. Nothing was committed."
+            )
+            assert not action["prepared_sha"] and (tick.folder(action_id) / "diff.patch").read_bytes() == b""
     else:
         assert action["result"] == expected
     assert ("commit" in calls) == (case == "clean")
@@ -706,3 +722,199 @@ def test_exhausted_check_attempts_stop_before_the_model(agent):
     agent.tick(model_that_must_not_run)
     assert agent.escalation()["kind"] == "CHECKS"
     assert agent.action()["check_result"] == "NOT_STARTED"
+
+
+@pytest.mark.parametrize("selection", ("codex", "claude"))
+def test_queue_and_model_use_provider_for_budget(agent, selection, tmp_path, monkeypatch):
+    agent.review()
+    hand.save_agent_model(agent.conn, {
+        "agent_provider": selection, "agent_model": f"{selection}-example", "agent_effort": "high",
+    })
+    tick = loop.WorkTick(agent.conn, agent.config, None, NOW, agent.factory)
+    item = work.agent_item(agent.conn, agent.item_id)
+    previous = tick.action(item, "FIX_CHECKS")
+    agent.conn.execute("UPDATE agent_action SET result = 'FAILED', model_cost = 10 WHERE id = ?", (previous,))
+
+    class Candidate:
+        path = tmp_path
+
+        def prepare(self):
+            pass
+
+        def pr_files(self):
+            return {"item.txt"}
+
+        def pr_diff(self):
+            return ""
+
+        def seconds_left(self):
+            return 20
+
+    def model(*args, **kwargs):
+        assert selection == "codex" and kwargs["model_name"] == "codex-example"
+        running = work.agent_queue(agent.conn, NOW)["working"]
+        assert running[0]["step"] == "Asking codex-example (attempt 1 of 2)"
+        return cli.CliResult(None, provider="codex", limited=True, error="Codex usage limit reached")
+
+    tick.tree_factory = lambda *args, **kwargs: Candidate()
+    monkeypatch.setattr(editor, "call", model)
+    before = work.agent_queue(agent.conn, NOW)
+    if selection == "codex":
+        assert before["queued"][0]["kind"] == "APPLY_INPUT"
+    else:
+        assert before["held"][0]["reason"] == "USD budget left below 1 cent"
+    tick.run({(agent.sid, 12): agent.payload()})
+    action = agent.action()
+    assert action["result"] == "ESCALATED" and action["provider"] == selection
+    assert action["model"] == f"{selection}-example" and action["model_cost"] == 0
+    escalation = agent.escalation()
+    assert escalation["kind"] == "LIMIT"
+    assert escalation["question"] == ("Codex reported a usage limit." if selection == "codex"
+                                      else "The remaining action budget is below one cent.")
+
+
+def test_codex_without_isolation_finishes_failed(agent, tmp_path, monkeypatch):
+    agent.review()
+
+    class Candidate:
+        path = tmp_path
+
+        def prepare(self):
+            pass
+
+        def pr_files(self):
+            return {"item.txt"}
+
+        def pr_diff(self):
+            return ""
+
+        def seconds_left(self):
+            return 20
+
+    monkeypatch.setattr(codex_editor.shutil, "which", lambda _: None)
+    tick = loop.WorkTick(agent.conn, agent.config, None, NOW, agent.factory, tree_factory=lambda *a, **kw: Candidate())
+    tick.run({(agent.sid, 12): agent.payload()})
+    assert agent.action()["result"] == "FAILED"
+    assert agent.action()["summary"] == codex_editor.ISOLATION_ERROR
+    assert agent.action()["model"] == "gpt-6.2-sol"
+
+
+@pytest.mark.parametrize(("case", "reason"), [
+    ("paused", "Paused"),
+    ("takeover", "You took it over"),
+    ("waiting", "Waiting for your answer"),
+    ("attempts", "Today's attempt limit reached"),
+    ("stacked", "Waiting for a lower stacked PR"),
+    ("fork", "From a fork"),
+    ("outside", "Outside the project team"),
+])
+def test_agent_queue_held_reasons(agent, case, reason):
+    agent.review(actor="fixture-other" if case == "outside" else "fixture-reviewer")
+    conn = agent.conn
+    item = work.agent_item(conn, agent.item_id)
+    tick = loop.WorkTick(conn, agent.config, None, NOW, agent.factory)
+    if case in ("paused", "takeover"):
+        hand.control_work(conn, item, "PAUSED" if case == "paused" else "OWNER_TAKES")
+    elif case == "waiting":
+        action = tick.action(item, "APPLY_INPUT")
+        tick.start_artifacts(action)
+        tick.finish(action, "ESCALATED", "Example question")
+        tick.escalate(item, action, "UNSURE", "Example question")
+    elif case == "attempts":
+        for _ in range(2):
+            action = tick.action(item, "APPLY_INPUT")
+            tick.start_artifacts(action)
+            tick.finish(action, "FAILED", "Example failure")
+    elif case == "stacked":
+        work.upsert_item(conn, dict(item, number=11, merge_state="CONFLICT"))
+        conn.execute("""
+            INSERT INTO work_link(kind, from_source_id, from_kind, from_number, to_source_id, to_kind,
+                                  to_number, seen_at, src_url)
+            VALUES ('STACKED_ON', ?, 'PR', 12, ?, 'PR', 11, ?, ?)
+        """, (agent.sid, agent.sid, STAMP, PR_URL))
+    elif case == "fork":
+        agent.pr["head"]["repo"]["full_name"] = "invented-fork/fixture"
+        agent.observe()
+    row = next(entry for entry in work.agent_queue(conn, NOW)["held"] if entry["item"]["id"] == agent.item_id)
+    assert row["reason"] == reason
+    if case == "waiting":
+        assert row["escalation_href"].endswith(f"#escalation-{agent.escalation()['id']}")
+
+
+def test_agent_queue_and_tick_share_order_and_observed_gate(agent, monkeypatch):
+    agent.review()
+    conn = agent.conn
+    item = work.agent_item(conn, agent.item_id)
+    conflict_id = work.upsert_item(conn, dict(item, number=13, merge_state="CONFLICT"))
+    issue_id = work.upsert_item(conn, dict(item, kind="ISSUE", number=14, state="NEW",
+                                         details=json.dumps({"active": True, "owner_logins": ["fixture-owner"]})))
+    selected = queue.candidates(conn, NOW)
+    expected = [(conflict_id, "RESOLVE_CONFLICT"), (agent.item_id, "APPLY_INPUT"), (issue_id, "PLAN_ISSUE")]
+    assert [(c.item["id"], c.kind) for c in selected] == expected
+    hand.set_setting(conn, "agent_actions_per_tick", "2")
+    data = work.agent_queue(conn, NOW)
+    assert [(c["item"]["id"], c["kind"]) for c in data["queued"]] == expected
+    assert [c["next_tick"] for c in data["queued"]] == [True, True, False]
+
+    tick = loop.WorkTick(conn, agent.config, None, NOW, agent.factory)
+    acted = []
+    monkeypatch.setattr(tick, "act", lambda selected, raw, kind, events: acted.append((selected["id"], kind)))
+    tick.run({(agent.sid, 12): agent.payload(), (agent.sid, 13): agent.payload()})
+    assert acted == expected[:2]
+    raw_issue = {"state": "open", "assignees": [{"login": "fixture-owner"}]}
+    monkeypatch.setattr(issue, "act", lambda tick, item, raw, kind, approval: acted.append((item["id"], kind)))
+    issue.run(tick, {(agent.sid, 14): raw_issue})
+    assert acted == expected[:2]
+    tick = loop.WorkTick(conn, agent.config, None, NOW, agent.factory)
+    monkeypatch.setattr(tick, "act", lambda selected, raw, kind, events: acted.append((selected["id"], kind)))
+    tick.run({(agent.sid, 12): agent.payload()})
+    issue.run(tick, {(agent.sid, 14): raw_issue})
+    assert acted == [*expected[:2], expected[1], expected[2]]
+
+
+def test_agent_queue_page_detail_and_live_activity(agent, client):
+    agent.review()
+    conn = agent.conn
+    item = work.agent_item(conn, agent.item_id)
+    work.upsert_item(conn, dict(item, kind="ISSUE", number=41, state="NEW",
+                               details=json.dumps({"active": True, "owner_logins": ["fixture-owner"]})))
+    page = client.get("/work/agent").text
+    assert "Up next" in page and "fixture#12" in page and "Next tick · 09:15" in page
+    assert "Plan issue" in page and 'data-agent-count aria-label="2 agent actions"' in page
+    assert "Agent queue · #1 · next tick 09:15" in client.get("/work/pulls/fixture/12").text
+    assert "Agent queue · #2 · next tick 09:15" in client.get("/work/issues/fixture/41").text
+    hand.control_work(conn, item, "PAUSED")
+    assert "Paused</a>" in client.get("/work/pulls/fixture/12").text
+
+    tick = loop.WorkTick(conn, agent.config, None, NOW, agent.factory)
+    action = tick.action(item, "APPLY_INPUT")
+    tick.start_artifacts(action)
+    tick.step(action, "Running checks")
+    result = client.get(f"/activity.json?agent_page=1&item_id={item['id']}")
+    entry = next(run for run in result.json()["running"] if run["kind"] == "agent")
+    assert result.headers["Cache-Control"] == "no-store"
+    assert entry["step"] == "Agent · fixture#12 · Running checks" and entry["href"] == "/work/agent"
+    assert entry["model"] == "gpt-6.2-sol"
+    assert "Running checks" in result.json()["agent_html"] and "Running checks" in result.json()["agent_item_html"]
+    tick.finish(action, "NO_CHANGE", "Example completed")
+    recent = client.get("/work/agent").text
+    assert "Example completed" in recent and f"/work/actions/{action}/log" in recent
+    assert "NO_CHANGE Example completed" in client.get(f"/work/actions/{action}/log").text
+
+    (agent.config.data_dir / "secrets" / "github-write-token").unlink()
+    assert "The write token is missing." in client.get("/work/agent").text
+    agent.mode("OFF")
+    assert work.agent_queue(conn, NOW)["off"][0]["count"] == 2
+    assert "The agent is OFF for every repository." in client.get("/work/agent").text
+
+
+def test_next_agent_tick_uses_feed_cadence_work_hours_and_configured_zone(agent):
+    conn = agent.conn
+    hand.set_setting(conn, "time_zone", "Asia/Jakarta")
+    hand.set_setting(conn, "work_hours", "16:30-18:00")
+    hand.set_setting(conn, "feed.issues.enabled", "0")
+    hand.set_setting(conn, "feed.pulls.every_minutes", "45")
+    conn.execute("INSERT INTO run(feed, trigger, result, started_at) VALUES ('PULLS', 'SCHEDULE', 'OK', ?)", (STAMP,))
+    assert queue.next_tick(conn, NOW).isoformat() == "2026-11-24T16:45:00+07:00"
+    hand.set_setting(conn, "feed.pulls.enabled", "0")
+    assert queue.next_tick(conn, NOW) is None
