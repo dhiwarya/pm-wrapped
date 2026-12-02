@@ -12,6 +12,7 @@
 </head>
 <body data-project-scope="{{ scope_key }}" class="{{ COLOUR_TILE[scope.colour] if scope else 't-blue' }}">
 {% from "_ui.html" import sticker %}
+{% from "_activity.html" import bar, capsule_link, popover_item %}
 {% macro page_link(key, href, icon, label, count=none, count_label="") -%}
 <a href="{{ with_query(href, p=scope_key) }}"{% if nav == key or (key == "settings" and nav in ("project", "runs")) %} aria-current="page"{% endif %}>
   <span class="ic" aria-hidden="true">{{ icon }}</span>{{ label }}{% if count is not none %}<span class="count" aria-label="{{ count }} {{ plural(count, count_label) }}{{ ' owed' if key == 'reviews' else '' }}">{{ count }}</span>{% endif %}
@@ -61,11 +62,26 @@
             <a href="{{ with_query('/projects/new', p=scope_key) }}">Add project…</a>
           </nav>
         </div>
-        <a class="freshness glass {{ freshness.cls }}" href="{{ with_query('/settings/schedules', p=scope_key) }}" aria-label="{{ freshness.word }}">
+        <a class="freshness glass {{ freshness.cls }}" data-freshness-idle href="{{ with_query('/settings/schedules', p=scope_key) }}" aria-label="{{ freshness.word }}"{% if reading_work %} hidden{% endif %}>
           <i aria-hidden="true">{{ freshness.icon }}</i>
           <span class="freshness-full{% if freshness.compact %} has-time{% endif %}">{{ freshness.word }}</span>
           {% if freshness.compact %}<span class="freshness-time" aria-hidden="true">{{ freshness.compact }}</span>{% endif %}
         </a>
+        <a class="freshness glass freshness-reading" data-freshness-reading href="{{ with_query('/settings/schedules', p=scope_key) }}"{% if not reading_work %} hidden{% endif %}>Reading…{{ bar() }}</a>
+        {% set finished = activity.visible_finished or activity.latest_finished %}
+        <div id="page-activity" data-last-run-id="{{ activity.last_run_id }}" data-latest-finished="{{ finished.kind ~ ':' ~ finished.id if finished else '' }}">
+          <div class="glass read-single" data-read-single{% if toolbar_runs|length != 1 %} hidden{% endif %}>
+            {{ capsule_link(toolbar_runs[0] if toolbar_runs else none) }}
+          </div>
+          <details class="read-multiple pop" data-read-multiple{% if toolbar_runs|length < 2 %} hidden{% endif %}>
+            <summary class="glass read-capsule"><i class="read-spinner" aria-hidden="true"></i><span class="read-capsule-label" data-read-number>{{ toolbar_runs|length }} reads running</span>{{ bar() }}</summary>
+            <ul class="glass read-popover" data-read-list aria-label="Running reads">
+              {% for run in toolbar_runs if toolbar_runs|length > 1 %}{{ popover_item(run) }}{% endfor %}
+            </ul>
+          </details>
+          <template id="activity-item-template">{{ popover_item(none) }}</template>
+          <span class="glass read-capsule read-complete" data-read-complete role="status" hidden></span>
+        </div>
         <a class="btn settings-button glass" href="{{ with_query('/settings/project', p=scope_key) }}" aria-label="Settings">⚙︎</a>
       </div>
     </header>
@@ -74,6 +90,7 @@
     <div class="flash err" role="alert" id="net-error" hidden><div class="wrap"></div></div>
     <div id="save-status" class="save-status" role="status" aria-live="polite"></div>
     <main class="wrap{% if nav in ('units', 'timeline') %} wide-matrix{% endif %}">
+      <div id="activity-refresh" class="glass read-refresh" role="status" hidden><span data-refresh-message>New data is ready</span><span aria-hidden="true">·</span><a href="{{ request.url.path }}{% if request.url.query %}?{{ request.url.query }}{% endif %}" data-read-refresh>Refresh</a></div>
       <div id="stale-banner" class="stale{% if head.stale.failed %} crit{% endif %}" role="status"{% if not head.stale %} hidden{% endif %}>
         {% if head.stale %}
         {{ sticker(dict(cls="crit" if head.stale.failed else "warn", icon="✕" if head.stale.failed else "▲", word="Failed" if head.stale.failed else "Stale")) }}

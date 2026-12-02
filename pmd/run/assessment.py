@@ -84,7 +84,7 @@ def _identity(fact):
     return tuple(fact[k] for k in ("kind", "subject_type", "subject_key", "quote", "src_path", "src_url") if k in fact)
 
 
-def read(conn, log_conn, run_id, snap, prev, project, sources, work, baseline, budget):
+def read(conn, log_conn, run_id, snap, prev, project, sources, work, baseline, budget, *, progress=lambda *_: None):
     pid = project["id"]
     known = {"project": [project["key"]], "unit": sorted({r["unit"] for table in ("unit_state", "unit_stage_state") for r in R.rows(conn, table, snap, pid)}),
              "task": sorted({r["key"] for r in [*R.rows(conn, "task_state", snap, pid), *R.hand_tasks(conn, pid)]}),
@@ -93,6 +93,7 @@ def read(conn, log_conn, run_id, snap, prev, project, sources, work, baseline, b
              "issue": [f"{r['src_source_id']}#{r['number']}" for r in R.rows(conn, "issue_state", snap, pid)]}
     ok = True
     previous = [r for r in R.previous_rows(conn, "fact", prev, pid) if r["read_by"] == "MODEL"]
+    prepared = []
     for source in sources:
         marker = previous_read(conn, prev, source.id)
         prior_commit = marker["commit_sha"] if marker else ""
@@ -105,15 +106,25 @@ def read(conn, log_conn, run_id, snap, prev, project, sources, work, baseline, b
                 passages.extend(reader.github_inputs(source.github, source.id, "" if baseline else cursors[part], part=part))
             old = list(_old_facts((r for r in previous if r["src_source_id"] == source.id), source, passages))
         except (OSError, ValueError):
-            record(log_conn, run_id, pid, "ST-4", cli.CliResult(None, provider="none"), error="could not prepare the prose input")
             passages, old = [], []
             input_failed = True
         else:
             input_failed = False
+        prepared.append((source, marker, prior_commit, cursors, old, input_failed, list(reader.batches(passages))))
+
+    total = sum(len(batches) for *_, batches in prepared)
+    done = 0
+    progress(done, total)
+    for source, marker, prior_commit, cursors, old, input_failed, batches in prepared:
+        if input_failed:
+            record(log_conn, run_id, pid, "ST-4", cli.CliResult(None, provider="none"), error="could not prepare the prose input")
         retained = {_identity(f): f for f in old}
         complete = not input_failed
-        for batch in reader.batches(passages):
+        for batch in batches:
             answer = budget.call(reader.prompt({**known, "source_id": source.id}, batch), reader.SCHEMA, work)
+            if answer.provider != "none":
+                done += 1
+                progress(done, total)
             facts, dropped, problem = reader.checked(answer.data, batch, known) if answer.data is not None else ([], 0, answer.error or "prose reading failed")
             record(log_conn, run_id, pid, "ST-4", answer, len(facts), dropped, problem)
             for fact in facts:

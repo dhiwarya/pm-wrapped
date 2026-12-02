@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from itertools import count
 from pathlib import Path
 
 import httpx
@@ -113,7 +114,7 @@ class ReadOnlyGitHub:
         return self.get(path, params).json()
 
     def paged(self, path: str, params: dict | None = None, *, stop: Callable[[dict], bool] | None = None,
-              max_pages: int | None = 10) -> list[dict]:
+              max_pages: int | None = 10, on_page: Callable[[], None] | None = None) -> list[dict]:
         items: list[dict] = []
         params = {"per_page": 100, **(params or {})}
         page = 1
@@ -122,6 +123,8 @@ class ReadOnlyGitHub:
             batch = response.json()
             if not isinstance(batch, list):
                 raise GitHubError(f"Unexpected list response for {path}")
+            if on_page is not None:
+                on_page()
             for item in batch:
                 if stop and stop(item):
                     return items
@@ -184,28 +187,41 @@ def _work_comments(gh, repo, number, record, *, pull=False):
     return {**answers, "deleted_inputs": deleted}
 
 
+PULL_STEPS = ("Listing pull requests", "Reading pull requests")
+ISSUE_STEPS = ("Listing issues", "Reading issues")
+
+
 def fetch_pulls(gh: ReadOnlyGitHub, repo: str, dest: Path, *, since: datetime | None,
                  closed_window_days: int = 30, now: datetime | None = None,
-                 owners=(), known_work=None) -> dict:
+                 owners=(), known_work=None, progress=lambda *_: None) -> dict:
     """Save what the run needs as JSON files under ``dest`` (Part 3 §10-2).
 
     Open PRs are listed every run. Closed PRs and issues are listed back to
     ``since`` (or the closed window on a baseline run). Reviews, review requests
     and checks are read for open PRs and for PRs that changed.
+
+    ``progress(label, done, total)`` receives page counts while listing and
+    object counts while reading. The total is unknown while listing.
     """
     dest.mkdir(parents=True, exist_ok=True)
     horizon = since or ((now or datetime.now(UTC)) - timedelta(days=closed_window_days))
     horizon_iso = horizon.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    open_prs = gh.paged(f"/repos/{repo}/pulls", {"state": "open", "sort": "updated", "direction": "desc"}, max_pages=None)
+    listing, reading = PULL_STEPS
+    pages = count(1)
+    progress(listing, 0, None)
+    on_page = lambda: progress(listing, next(pages), None)
+    open_prs = gh.paged(f"/repos/{repo}/pulls", {"state": "open", "sort": "updated", "direction": "desc"},
+                        max_pages=None, on_page=on_page)
     closed_prs = gh.paged(f"/repos/{repo}/pulls", {"state": "closed", "sort": "updated", "direction": "desc"},
-                          stop=lambda p: p.get("updated_at", "") < horizon_iso, max_pages=None)
+                          stop=lambda p: p.get("updated_at", "") < horizon_iso, max_pages=None, on_page=on_page)
     known_work = known_work or {}
     listed = {p["number"]: p for p in closed_prs + open_prs}
     for number in sorted(known_work.keys() - listed.keys()):
         listed[number] = gh.json(f"/repos/{repo}/pulls/{number}")
     pulls = []
     unread_checks = 0
-    for number, pr in listed.items():
+    progress(reading, 0, len(listed))
+    for done, (number, pr) in enumerate(listed.items(), 1):
         if pr["state"] == "open" or number in known_work and "merged_at" not in pr:
             # Only the individual PR endpoint reports mergeability. Use its head
             # for checks, even when the branch moved after the list request.
@@ -240,39 +256,47 @@ def fetch_pulls(gh: ReadOnlyGitHub, repo: str, dest: Path, *, since: datetime | 
                              and latest.get("updated_at") == pr.get("updated_at"))):
                         entry["pr"] = latest
         pulls.append(entry)
+        progress(reading, done, len(listed))
     (dest / "pulls.json").write_text(json.dumps(pulls), encoding="utf-8")
     return {"pulls": len(pulls), "unread_checks": unread_checks}
 
 
 def fetch_issues(gh: ReadOnlyGitHub, repo: str, dest: Path, *, since: datetime | None,
                  closed_window_days: int = 30, now: datetime | None = None,
-                 owners=(), known_work=None) -> dict:
+                 owners=(), known_work=None, progress=lambda *_: None) -> dict:
     dest.mkdir(parents=True, exist_ok=True)
     horizon = since or ((now or datetime.now(UTC)) - timedelta(days=closed_window_days))
     horizon_iso = horizon.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     url = f"/repos/{repo}/issues"
-    updated = gh.paged(url, {"state": "all", "since": horizon_iso, "sort": "updated"}, max_pages=None)
-    open_issues = gh.paged(url, {"state": "open"}, max_pages=None) if since is None else []
+    listing, reading = ISSUE_STEPS
+    pages = count(1)
+    progress(listing, 0, None)
+    on_page = lambda: progress(listing, next(pages), None)
+    updated = gh.paged(url, {"state": "all", "since": horizon_iso, "sort": "updated"},
+                       max_pages=None, on_page=on_page)
+    open_issues = gh.paged(url, {"state": "open"}, max_pages=None, on_page=on_page) if since is None else []
     mine = [i for owner in sorted(owners) for field in ("creator", "assignee") for i in gh.paged(
-        url, {"state": "open", field: owner}, max_pages=None)] if since is not None else []
+        url, {"state": "open", field: owner}, max_pages=None, on_page=on_page)] if since is not None else []
     issues = {i["number"]: i for i in [*open_issues, *updated, *mine] if "pull_request" not in i}
     known_work = known_work or {}
     for number in sorted(known_work.keys() - issues.keys()):
         issues[number] = gh.json(f"{url}/{number}")
-    for number, issue in issues.items():
+    progress(reading, 0, len(issues))
+    for done, (number, issue) in enumerate(issues.items(), 1):
         if issue.get("state") == "open" and owner_issue(issue, owners):
             issue.update(_work_comments(gh, repo, number, known_work.get(number, {})))
             issue["timeline"] = gh.paged(f"{url}/{number}/timeline", max_pages=None)
             issue["sub_issues"] = gh.paged(f"{url}/{number}/sub_issues", max_pages=None)
+        progress(reading, done, len(issues))
     (dest / "issues.json").write_text(json.dumps(list(issues.values())), encoding="utf-8")
     return {"issues": len(issues)}
 
 
 def fetch_repo(gh: ReadOnlyGitHub, repo: str, dest: Path, *, since: datetime | None,
                  closed_window_days: int = 30, now: datetime | None = None,
-               owners=(), known_work=None) -> dict:
+               owners=(), known_work=None, progress=lambda *_: None) -> dict:
     known_work = known_work or {}
-    args = dict(since=since, closed_window_days=closed_window_days, now=now, owners=owners)
+    args = dict(since=since, closed_window_days=closed_window_days, now=now, owners=owners, progress=progress)
     return {**fetch_pulls(gh, repo, dest, **args, known_work=known_work.get("PULLS")),
             **fetch_issues(gh, repo, dest, **args, known_work=known_work.get("ISSUES"))}
 

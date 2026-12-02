@@ -11,6 +11,8 @@ DEFAULTS = {
     "digest": {"at": "07:00"},
 }
 FEEDS = tuple(DEFAULTS)
+FEED_LABELS = dict(pulls="Pull requests", issues="Issues", docs="Documents and WBS",
+                   prose="Prose", health="Gate health", digest="Digest")
 WORK_HOURS = "08:00-20:00"
 PROSE_DAILY_BUDGET = "5.00"
 

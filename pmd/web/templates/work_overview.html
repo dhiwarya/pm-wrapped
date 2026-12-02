@@ -12,7 +12,7 @@
   <p class="scope"><a href="{{ with_query('/settings/project', p=scope_key) }}">Project settings → Overview</a></p>
   {% endif %}
   <div class="tagrow">
-    {{ check_now("/work/check", scope_key) }}
+    {{ check_now("/work/check", scope_key, reading_work, head.running) }}
     <form method="post" action="{{ with_query('/work/agent/pause', p=scope_key) }}">
       <button type="submit" class="btn" name="paused" value="{{ '0' if agent_paused else '1' }}">{{ "Resume agent" if agent_paused else "Pause agent" }}</button>
     </form>

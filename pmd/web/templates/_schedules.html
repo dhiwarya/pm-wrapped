@@ -1,17 +1,22 @@
 {% from "_ui.html" import sticker %}
 {% from "_run_history.html" import run_list %}
-<section class="card schedules-card">
+{% from "_activity.html" import progress, start_error %}
+{% set baseline_run = active_feeds.get("BASELINE") %}
+{% if baseline_run and baseline_project and baseline_run.scope and baseline_run.scope != baseline_project.key %}{% set baseline_run = none %}{% endif %}
+<section class="card schedules-card"{% if baseline_project %} data-read-control="BASELINE" data-read-scope="{{ baseline_project.key }}"{% endif %}>
   <div class="row">
     <h2 class="section-title">Baseline</h2>
     {% if baseline_project %}
-    <form method="post" action="/settings/schedules/baseline" data-confirm="Rebuild the baseline for {{ baseline_project.name }}? {% if baseline %}The last baseline cost ${{ '%.2f'|format(baseline.model_cost) }}.{% else %}No previous baseline cost is recorded.{% endif %}">
+    <form method="post" action="/settings/schedules/baseline" data-read-start="BASELINE" data-read-scope="{{ baseline_project.key }}" data-confirm="Rebuild the baseline for {{ baseline_project.name }}? {% if baseline %}The last baseline cost ${{ '%.2f'|format(baseline.model_cost) }}.{% else %}No previous baseline cost is recorded.{% endif %}">
       <input type="hidden" name="project" value="{{ baseline_project.key }}">
-      <button class="btn" type="submit"{% if head.running %} disabled{% endif %}>Rebuild baseline</button>
+      <button class="btn" type="submit" data-read-button="Rebuild baseline" data-reading-label="Reading…"{% if head.running %} disabled{% endif %}>{{ "Reading…" if baseline_run else "Rebuild baseline" }}</button>
     </form>
     {% endif %}
   </div>
   {% if baseline_project %}
   <h3>{{ baseline_project.name }}</h3>
+  {{ progress(baseline_run, true) }}
+  {{ start_error(scope_key) }}
   {% if baseline %}
   <dl class="kv">
     <dt>Last baseline</dt><dd><a href="/runs/{{ baseline.id }}">{{ baseline_when }}</a> {{ sticker(RUN_RESULT[baseline.result]) }}</dd>
@@ -37,7 +42,8 @@
       <tbody role="rowgroup">
       {% for name, feed in feeds.items() %}
         {% set label, reads = feed_info[name] %}
-        <tr role="row">
+        {% set active = active_feeds.get(name|upper) %}
+        <tr role="row" data-read-control="{{ name|upper }}">
           <th scope="row" role="rowheader">{{ label }}</th>
           <td class="feed-reads" role="cell">{{ reads }}</td>
           <td class="feed-control" role="cell"><span class="feed-label">Schedule</span>
@@ -56,14 +62,22 @@
           </td>
           <td class="feed-control" role="cell"><span class="feed-label">Enabled</span><input form="feed-schedules" class="switch" type="checkbox" name="feed.{{ name }}.enabled" aria-label="Enable {{ label }}" value="1"{% if feed.settings.enabled == "1" %} checked{% endif %}></td>
           <td class="feed-last" role="cell">
+            {{ progress(active, true) }}
+            <div data-read-history{% if active %} hidden{% endif %}>
             {{ sticker(RUN_RESULT[feed.last_run.result if feed.last_run else "NONE"]) }}
             {% if feed.last_run %}
               {% set count = feed_problem_counts.get(feed.last_run.id, 0) %}
               <span class="soft">{{ feed_times[name] }} · {{ count }} {{ plural(count, "problem") }}</span>
               <a class="btn plain" href="/runs/{{ feed.last_run.id }}">Open run</a>
             {% endif %}
+            </div>
           </td>
-          <td role="cell"><form method="post" action="/feeds/{{ name }}/run"><button class="btn" type="submit"{% if head.running %} disabled{% endif %}>Read now</button></form></td>
+          <td role="cell">
+            <form method="post" action="/feeds/{{ name }}/run" data-read-start="{{ name|upper }}" data-read-scope="{{ scope_key }}">
+              <button class="btn" type="submit" data-read-button="Read now" data-reading-label="Reading…"{% if head.running %} disabled{% endif %}>{{ "Reading…" if active else "Read now" }}</button>
+            </form>
+            {{ start_error(scope_key) }}
+          </td>
         </tr>
       {% endfor %}
       </tbody>

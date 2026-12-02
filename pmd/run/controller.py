@@ -18,10 +18,11 @@ from ..model import provider
 from ..rules import compare, schedule
 from ..rules.workdays import working_days_between
 from ..sources import git
-from ..sources.github import GitHubError, ReadOnlyGitHub, fetch_issues, fetch_pulls, fetch_repo, read_token
+from ..sources.github import ISSUE_STEPS, PULL_STEPS, GitHubError, ReadOnlyGitHub, fetch_issues, fetch_pulls, fetch_repo, read_token
 from ..work import state as work_state
 from . import assessment, digest
-from .lock import Busy, exclusive
+from .lock import Busy, exclusive, shared
+from .progress import Progress
 
 GitHubFactory = Callable[[str | None, Callable], ReadOnlyGitHub]
 SOURCE_PARTS = ("DOCS", "PULLS", "ISSUES")
@@ -33,6 +34,9 @@ HEALTH_REFRESH = ("BASELINE", "PULLS", "ISSUES", "DOCS", "PROSE", "HEALTH")
 LINK_REFRESH = ("BASELINE", "PULLS", "ISSUES", "PROSE")
 PR_LINKS = {"PR", "PR_SEARCH"}
 DOC_LINKS = {"TASK", "TASK_PREFIX", "UNIT"}
+DOC_STEPS = ("Fetching repositories", "Reading documents and WBS")
+MODEL_STEP = "Reading with the model"
+HEALTH_STEP = "Assessing gate health"
 
 
 @dataclass
@@ -142,24 +146,45 @@ def tick(config: Config, *, trigger: str, now: datetime | None = None,
             yield "", Outcome(None, "SKIPPED", "no project is active")
             return
         tz = tz_of(conn)
-        for name in schedule.FEEDS:
-            moment = now or datetime.now(UTC)
-            if scheduled and not _due(conn, name.upper(), moment, tz):
-                continue
-            if not scheduled and name not in ("pulls", "issues"):
-                continue
+        run_id = None
+        results = set()
+        result = "FAILED"
+        with shared(config.data_dir / "locks" / "tick.lock", "tick"):
             try:
-                outcome = _execute(config, name.upper(), trigger, None, None, moment, github_factory,
-                                   model_call, check_due=scheduled, work_cycle=work_cycle)
-            except Exception as exc:  # the rest of the due feeds still run
-                outcome = Outcome(None, "FAILED", f"{type(exc).__name__}: {exc}")
-            if outcome.result == "REFUSED" and outcome.message.startswith("A run or onboarding is in progress"):
-                outcome = Outcome(None, "SKIPPED", outcome.message)
-            yield name, outcome
+                for name in schedule.FEEDS:
+                    moment = now or datetime.now(UTC)
+                    if scheduled and not _due(conn, name.upper(), moment, tz):
+                        continue
+                    if not scheduled and name not in ("pulls", "issues"):
+                        continue
+                    if run_id is None:
+                        run_id = R.start_run(conn, trigger.upper(), "", False, moment, feed="TICK")
+                        labels = () if scheduled else (schedule.FEED_LABELS["pulls"], schedule.FEED_LABELS["issues"])
+                        progress = Progress(config.db_path, run_id, labels)
+                    progress.step(schedule.FEED_LABELS[name])
+                    try:
+                        outcome = _execute(config, name.upper(), trigger, None, None, moment, github_factory,
+                                           model_call, check_due=scheduled, work_cycle=work_cycle, parent_run_id=run_id)
+                    except Exception as exc:  # the rest of the due feeds still run
+                        outcome = Outcome(None, "FAILED", f"{type(exc).__name__}: {exc}")
+                    if outcome.result == "REFUSED" and outcome.message.startswith("A run or onboarding is in progress"):
+                        outcome = Outcome(None, "SKIPPED", outcome.message)
+                    results.add(outcome.result)
+                    progress.finish_step({"OK": "DONE", "SKIPPED": "SKIPPED"}.get(outcome.result, "FAILED"))
+                    yield name, outcome
+                if "PARTIAL" in results or "OK" in results and "FAILED" in results:
+                    result = "PARTIAL"
+                elif results & {"FAILED", "REFUSED"}:
+                    result = "FAILED"
+                else:
+                    result = "OK" if "OK" in results else "SKIPPED"
+            finally:
+                if run_id is not None:
+                    R.end_run(conn, run_id, result)
 
 
 def _execute(config, name, trigger, project_key, source_key, now, github_factory, model_call, *, check_due=False,
-             work_cycle=None):
+             work_cycle=None, parent_run_id=None):
     now = now or datetime.now(UTC)
     try:
         with exclusive(config.data_dir / "locks" / f"{name.lower()}.lock", name.lower()):
@@ -168,12 +193,13 @@ def _execute(config, name, trigger, project_key, source_key, now, github_factory
                 if check_due and not _due(conn, name, now, tz_of(conn)):
                     return Outcome(None, "SKIPPED", "the feed is no longer due")
                 return _run(conn, config, name, trigger.upper(), project_key, source_key, now,
-                            github_factory, model_call or provider.call, work_cycle=work_cycle)
+                            github_factory, model_call or provider.call, work_cycle=work_cycle, parent_run_id=parent_run_id)
     except Busy as exc:
         return Outcome(None, "REFUSED", str(exc))
 
 
-def _run(conn, config, name, trigger, project_key, source_key, now, github_factory, model_call, *, work_cycle=None):
+def _run(conn, config, name, trigger, project_key, source_key, now, github_factory, model_call, *,
+         work_cycle=None, parent_run_id=None):
     tz = tz_of(conn)
     local_now = now.astimezone(tz)
     day = local_now.date()
@@ -202,12 +228,15 @@ def _run(conn, config, name, trigger, project_key, source_key, now, github_facto
     old = R.current_snapshot(conn)
     previous = old["id"] if old else None
     checkpoints = _checkpoints(conn, previous)
-    run_id = R.start_run(conn, trigger, project_key or "", name == "BASELINE", now, feed=name)
+    run_id = R.start_run(conn, trigger, project_key or "", name == "BASELINE", now, feed=name, parent_run_id=parent_run_id)
     work = config.data_dir / "runs" / str(run_id)
     problems = []
     published = False
+    progress = None
     try:
-        fetched = _fetch(conn, config, run_id, name, projects, sources, source_key, checkpoints, work, now, github_factory, problems)
+        progress = Progress(config.db_path, run_id, _progress_labels(name, projects, sources, source_key))
+        fetched = _fetch(conn, config, run_id, name, projects, sources, source_key, checkpoints, work, now,
+                         github_factory, problems, progress)
         for (sid, _), read in fetched.items():
             for problem in read.rows.problems:
                 pid = next(pid for pid, group in sources.items() if sid in group)
@@ -217,24 +246,31 @@ def _run(conn, config, name, trigger, project_key, source_key, now, github_facto
             R.end_run(conn, run_id, "FAILED", "no source could be read: " + "; ".join(problems))
             return Outcome(run_id, "FAILED", "no source could be read", problems=problems)
         prose, judgments = {}, {}
+        if name == "HEALTH":
+            progress.step(HEALTH_STEP)
         if name in ("BASELINE", "PROSE", "HEALTH") and any(p["prose_reading"] and sources[p["id"]] for p in projects):
             prose, judgments = _assess(conn, config, run_id, name, projects, sources, source_key,
-                                       fetched, now, local_now, work, model_call, problems)
+                                       fetched, now, local_now, work, model_call, problems, progress)
+        progress.finish_step("FAILED" if name == "HEALTH" and problems else "DONE")
+        if name == "DIGEST":
+            progress.step("Preparing digest")
 
         # Read the base only after taking the lock. The entire published snapshot and run status commit together.
-        with exclusive(config.data_dir / "locks" / "snapshot.lock", "snapshot publication", wait=True), db.transaction(conn):
-            current = R.current_snapshot(conn)
-            prior = current["id"] if current else None
-            snapshot_time = max(now, datetime.fromisoformat(current["created_at"])) if current else now
-            snap = R.new_snapshot(conn, run_id, snapshot_time)
-            _merge(conn, prior, snap, run_id, name, projects, sources, source_key, fetched, prose, local_now,
-                   publish_work=True)
-            if name in HEALTH_REFRESH:
-                _publish_health(conn, prior, snap, projects, local_now, judgments, preserve=name not in ("BASELINE", "HEALTH"))
-            digest_text = _write_changes(conn, run_id, name, snap, current, projects, now, local_now)
-            result = "PARTIAL" if problems else "OK"
-            R.publish(conn, snap)
-            R.end_run(conn, run_id, result, **R.model_totals(conn, run_id))
+        with exclusive(config.data_dir / "locks" / "snapshot.lock", "snapshot publication", wait=True):
+            progress.step("Publishing")
+            with db.transaction(conn):
+                current = R.current_snapshot(conn)
+                prior = current["id"] if current else None
+                snapshot_time = max(now, datetime.fromisoformat(current["created_at"])) if current else now
+                snap = R.new_snapshot(conn, run_id, snapshot_time)
+                _merge(conn, prior, snap, run_id, name, projects, sources, source_key, fetched, prose, local_now,
+                       publish_work=True)
+                if name in HEALTH_REFRESH:
+                    _publish_health(conn, prior, snap, projects, local_now, judgments, preserve=name not in ("BASELINE", "HEALTH"))
+                digest_text = _write_changes(conn, run_id, name, snap, current, projects, now, local_now)
+                result = "PARTIAL" if problems else "OK"
+                R.publish(conn, snap)
+                R.end_run(conn, run_id, result, **R.model_totals(conn, run_id))
         published = True
         if name in ("PULLS", "ISSUES"):
             from ..work.loop import run_tick
@@ -249,6 +285,8 @@ def _run(conn, config, name, trigger, project_key, source_key, now, github_facto
         return Outcome(run_id, result, snapshot_id=snap, problems=problems)
     except Exception as exc:  # a run that dies still shows on Runs
         if not published:
+            if progress is not None:
+                progress.finish_step("FAILED")
             R.end_run(conn, run_id, "FAILED", f"{exc.__class__.__name__}: {exc}", **R.model_totals(conn, run_id))
             return Outcome(run_id, "FAILED", f"{type(exc).__name__}: {exc}", problems=problems)
         raise
@@ -272,13 +310,51 @@ def _source_problem(conn, run_id, p, source, adapter, reason, problems, *, stage
     R.add_problem(conn, run_id=run_id, project_id=p["id"], stage=stage, adapter=adapter, reason=text)
 
 
-def _fetch(conn, config, run_id, name, projects, sources, source_key, checkpoints, work, now, github_factory, problems):
+def _show_source(name, sources):
+    return name == "BASELINE" or sum(bool(s["github_repo"]) for group in sources.values() for s in group.values()) > 1
+
+
+def _progress_labels(name, projects, sources, source_key):
+    labels = list(DOC_STEPS) if name == "DOCS" else []
+    show_source = _show_source(name, sources)
+    for p in projects:
+        for s in sources[p["id"]].values():
+            if source_key and s["key"] != source_key:
+                continue
+            steps = list(DOC_STEPS) if name == "BASELINE" else []
+            if s["github_repo"]:
+                if name in ("BASELINE", "PULLS"):
+                    steps.extend(PULL_STEPS)
+                if name in ("BASELINE", "ISSUES"):
+                    steps.extend(ISSUE_STEPS)
+            if steps:
+                prefix = f"{p['key']} / {s['key']} · " if show_source else ""
+                labels.extend(prefix + step for step in steps)
+    eligible = [p for p in projects if p["prose_reading"] and sources[p["id"]]]
+    if name in ("BASELINE", "PROSE"):
+        for p in eligible:
+            prefix = f"{p['key']} · " if name == "BASELINE" or len(eligible) > 1 else ""
+            labels.append(prefix + MODEL_STEP)
+            if name == "BASELINE":
+                labels.append(prefix + HEALTH_STEP)
+    if name == "HEALTH":
+        labels.append(HEALTH_STEP)
+    if name == "DIGEST":
+        labels.append("Preparing digest")
+    return [*labels, "Publishing"]
+
+
+def _fetch(conn, config, run_id, name, projects, sources, source_key, checkpoints, work, now, github_factory, problems, progress):
     parts = SOURCE_PARTS if name == "BASELINE" else (name,) if name in SOURCE_PARTS else ()
     if not parts:
         return {}
     credentials = config.data_dir / "secrets" / "github-token"
+    if name == "DOCS":
+        return _fetch_documents(conn, config, run_id, projects, sources, checkpoints, work, credentials, problems, progress)
     token = read_token(credentials) if {"PULLS", "ISSUES"} & set(parts) else None
     fetched = {}
+    show_source = _show_source(name, sources)
+
     def log_request(method, host, path, status):
         R.log_request(conn, run_id=run_id, onboarding_id=None, method=method, host=host, path=path, status=status)
         if owners:
@@ -293,9 +369,18 @@ def _fetch(conn, config, run_id, name, projects, sources, source_key, checkpoint
             def problem(adapter, reason):
                 _source_problem(conn, run_id, p, s, adapter, reason, problems)
 
+            prefix = f"{p['key']} / {s['key']} · " if show_source else ""
             if "DOCS" in parts:
-                fetched[sid, "DOCS"] = _fetch_docs(conn, config, run_id, name, p, s, checkpoints.get((sid, "DOCS")),
-                                                     work, credentials, problem)
+                mirror = config.data_dir / "mirrors" / f"{sid}.git"
+                progress.step(prefix + DOC_STEPS[0], 1)
+                read = _fetch_repository(conn, run_id, s, mirror, credentials, problem)
+                progress.advance()
+                progress.finish_step("DONE" if read.commit else "FAILED")
+                if read.commit:
+                    progress.step(prefix + DOC_STEPS[1])
+                    read = _fetch_docs(conn, run_id, name, p, s, checkpoints.get((sid, "DOCS")), work, mirror, read, problem)
+                    progress.finish_step("DONE" if read.read else "FAILED")
+                fetched[sid, "DOCS"] = read
             github_parts = [part for part in parts if part != "DOCS" and s["github_repo"]]
             if not github_parts:
                 continue
@@ -303,6 +388,8 @@ def _fetch(conn, config, run_id, name, projects, sources, source_key, checkpoint
             for part in github_parts:
                 fetched[sid, part] = SourceRead()
             try:
+                listing = (PULL_STEPS if "PULLS" in github_parts else ISSUE_STEPS)[0]
+                progress.step(prefix + listing)
                 if not token:
                     raise GitHubError("no GitHub token, so PRs, reviews and issues were not read")
                 cache = config.data_dir / "github-cache" / name.lower() / f"{sid}.json"
@@ -321,7 +408,8 @@ def _fetch(conn, config, run_id, name, projects, sources, source_key, checkpoint
                     fetch = {"BASELINE": fetch_repo, "PULLS": fetch_pulls, "ISSUES": fetch_issues}[name]
                     known = W.poll_records(conn, sid, owners)
                     counts = fetch(client, s["github_repo"], folder, since=since, now=now, owners=owners,
-                                   known_work=known if name == "BASELINE" else known[name])
+                                   known_work=known if name == "BASELINE" else known[name],
+                                   progress=progress.reporter(prefix))
                     client.save_cache(cache)
                 parsed = gh_adapter.extract(folder, source_id=sid, project_id=p["id"], snapshot_id=0,
                                             branch_pattern=p["branch_unit_pattern"], task_key_pattern=p["task_key_pattern"])
@@ -338,7 +426,9 @@ def _fetch(conn, config, run_id, name, projects, sources, source_key, checkpoint
                 if name != "BASELINE" or not fetched[sid, "DOCS"].read:
                     R.add_source_read(conn, run_id=run_id, source_id=sid, branch="", ok=True)
                 R.mark_github_read(conn, run_id, sid)
+                progress.finish_step()
             except (GitHubError, OSError, ValueError) as exc:
+                progress.finish_step("FAILED")
                 for part in github_parts:
                     fetched[sid, part] = SourceRead(unread=True)
                 if name != "BASELINE":
@@ -347,10 +437,33 @@ def _fetch(conn, config, run_id, name, projects, sources, source_key, checkpoint
     return fetched
 
 
-def _fetch_docs(conn, config, run_id, name, p, s, old, work, credentials, problem):
-    pid, sid = p["id"], s["id"]
-    mirror = config.data_dir / "mirrors" / f"{sid}.git"
-    checkout = work / "checkout" / str(pid) / s["key"]
+def _fetch_documents(conn, config, run_id, projects, sources, checkpoints, work, credentials, problems, progress):
+    selected = [(p, s, config.data_dir / "mirrors" / f"{s['id']}.git")
+                for p in projects for s in sources[p["id"]].values()]
+    fetched = {}
+
+    def problem(adapter, reason):
+        _source_problem(conn, run_id, p, s, adapter, reason, problems)
+
+    progress.step(DOC_STEPS[0], len(selected))
+    for p, s, mirror in selected:
+        fetched[s["id"], "DOCS"] = _fetch_repository(conn, run_id, s, mirror, credentials, problem)
+        progress.advance()
+    readable = [(p, s, mirror) for p, s, mirror in selected if fetched[s["id"], "DOCS"].commit]
+    progress.finish_step("DONE" if len(readable) == len(selected) else "FAILED")
+    progress.step(DOC_STEPS[1], len(readable))
+    failed = False
+    for p, s, mirror in readable:
+        key = s["id"], "DOCS"
+        fetched[key] = _fetch_docs(conn, run_id, "DOCS", p, s, checkpoints.get(key), work, mirror, fetched[key], problem)
+        failed |= not fetched[key].read
+        progress.advance()
+    progress.finish_step("FAILED" if failed else "DONE")
+    return fetched
+
+
+def _fetch_repository(conn, run_id, s, mirror, credentials, problem):
+    sid = s["id"]
     read = SourceRead()
     try:
         git.ensure_mirror(s["git_url"], mirror, token_file=credentials)
@@ -367,7 +480,17 @@ def _fetch_docs(conn, config, run_id, name, p, s, old, work, credentials, proble
             R.add_source_read(conn, run_id=run_id, source_id=sid, branch=branch, sha=sha, date=when, ok=True)
         if not read.commit:
             raise git.GitError("no readable branch")
+    except (git.GitError, OSError) as exc:
+        R.add_source_read(conn, run_id=run_id, source_id=sid, branch="", ok=False, error=str(exc))
+        problem("git", str(exc))
+        return SourceRead(unread=True)
+    return read
 
+
+def _fetch_docs(conn, run_id, name, p, s, old, work, mirror, read, problem):
+    pid, sid = p["id"], s["id"]
+    checkout = work / "checkout" / str(pid) / s["key"]
+    try:
         gates = {g["key"] for g in R.gates(conn, pid)}
         dashboard = p["dashboard_json_path"] if p["dashboard_source_id"] == sid else ""
         wbs_path = p["wbs_path"] if p["wbs_source_id"] == sid else ""
@@ -471,7 +594,8 @@ def _prose_inputs(conn, conn_logger, config, run_id, name, project, sources, sel
     return inputs
 
 
-def _assess(conn, config, run_id, name, projects, sources, source_key, fetched, now, local_now, work, model_call, problems):
+def _assess(conn, config, run_id, name, projects, sources, source_key, fetched, now, local_now, work, model_call, problems,
+            progress):
     prose, judgments = {}, {}
     budget = assessment.ModelBudget(conn, config, model_call, name == "BASELINE")
     with closing(db.connect(":memory:")) as draft:
@@ -481,18 +605,22 @@ def _assess(conn, config, run_id, name, projects, sources, source_key, fetched, 
             draft.execute("INSERT INTO snapshot(id, run_id, created_at) VALUES (?, ?, ?)", (previous, run_id, R.stamp(now)))
         snap = R.new_snapshot(draft, run_id, now)
         _merge(draft, previous, snap, run_id, name, projects, sources, source_key, fetched, {}, local_now)
-        for p in projects:
+        eligible = [p for p in projects if p["prose_reading"] and sources[p["id"]]]
+        for p in eligible:
             pid = p["id"]
-            if not p["prose_reading"] or not sources[pid]:
-                continue
+            prefix = f"{p['key']} · " if name == "BASELINE" or len(eligible) > 1 else ""
             holidays = _holidays(draft, pid)
             if name in ("BASELINE", "PROSE"):
+                progress.step(prefix + MODEL_STEP)
+                report = progress.reporter(prefix)
                 inputs = _prose_inputs(draft, conn, config, run_id, name, p, sources, source_key, fetched, previous, snap, work, problems)
                 for source in inputs:
                     draft.execute("DELETE FROM fact WHERE snapshot_id = ? AND src_source_id = ? AND read_by = 'MODEL'", (snap, source.id))
                     draft.execute("DELETE FROM model_source WHERE snapshot_id = ? AND source_id = ?", (snap, source.id))
                     draft.execute("DELETE FROM blocker WHERE snapshot_id = ? AND src_source_id = ? AND kind = 'STATED'", (snap, source.id))
-                if not assessment.read(draft, conn, run_id, snap, previous, p, inputs, work, name == "BASELINE", budget):
+                ok = assessment.read(draft, conn, run_id, snap, previous, p, inputs, work, name == "BASELINE", budget,
+                                     progress=lambda done, total: report(MODEL_STEP, done, total))
+                if not ok:
                     problems.append(f"{p['key']}: some project prose could not be read")
                 assessment.stated_blockers(draft, snap, previous, pid, local_now.date(), holidays, source_ids={s.id for s in inputs})
                 if inputs and name == "BASELINE":
@@ -504,15 +632,21 @@ def _assess(conn, config, run_id, name, projects, sources, source_key, fetched, 
                         del fact["id"]
                     marker = assessment.previous_read(draft, snap, source.id)
                     prose[source.id] = (facts, dict(marker) if marker else None)
+                progress.finish_step("DONE" if ok else "FAILED")
             if name in ("BASELINE", "HEALTH"):
+                if name == "BASELINE":
+                    progress.step(prefix + HEALTH_STEP)
                 proposals, contexts, allowed = assessment.proposals_for(draft, snap, p, local_now.date(), holidays, _unread(draft, snap, pid))
                 work.mkdir(parents=True, exist_ok=True, mode=0o700)
-                if not assessment.judge_with_model(conn, run_id, pid, proposals, contexts, allowed, work, budget):
+                ok = assessment.judge_with_model(conn, run_id, pid, proposals, contexts, allowed, work, budget)
+                if not ok:
                     problems.append(f"{p['key']}: some health proposals use rules only after a model problem")
                 fact_keys = {r["id"]: R.fact_key(r) for r in R.rows(draft, "fact", snap, pid)}
                 for proposal in proposals:
                     if proposal["produced_by"] == "MODEL":
                         judgments[proposal["gate_id"]] = (proposal, fact_keys)
+                if name == "BASELINE":
+                    progress.finish_step("DONE" if ok else "FAILED")
     return prose, judgments
 
 

@@ -10,6 +10,7 @@ import json
 import sqlite3
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
+from statistics import median
 
 from ..adapters.wbs import is_wbs_path
 from ..rules import schedule
@@ -26,7 +27,7 @@ def current_snapshot(conn: sqlite3.Connection) -> sqlite3.Row | None:
 
 
 def last_run(conn: sqlite3.Connection) -> sqlite3.Row | None:
-    return conn.execute("SELECT * FROM run WHERE result <> 'SKIPPED' ORDER BY id DESC LIMIT 1").fetchone()
+    return conn.execute("SELECT * FROM run WHERE result <> 'SKIPPED' AND feed <> 'TICK' ORDER BY id DESC LIMIT 1").fetchone()
 
 
 def running(conn: sqlite3.Connection) -> bool:
@@ -84,6 +85,91 @@ def project_baseline(conn: sqlite3.Connection, project: sqlite3.Row) -> sqlite3.
 
 def run_record(conn, run_id):
     return conn.execute("SELECT * FROM run WHERE id = ?", (run_id,)).fetchone()
+
+
+def run_steps(conn, run_id):
+    return [dict(row) for row in conn.execute("SELECT * FROM run_step WHERE run_id = ? ORDER BY ord", (run_id,))]
+
+
+def _seconds(start, end):
+    return max(0, int((end - datetime.fromisoformat(start)).total_seconds()))
+
+
+def progress_percent(done, total):
+    if done is None or total is None:
+        return None
+    return min(100, done * 100 // total) if total else 100
+
+
+def _active(row, step, now, durations):
+    done, total = step["progress_done"], step["progress_total"]
+    elapsed = _seconds(row["started_at"], now)
+    return {
+        "id": row["id"], "feed": row["feed"], "kind": row["kind"], "trigger": row["trigger"],
+        "scope": row["scope"], "parent_run_id": row["parent_run_id"], "step": step["progress_step"] or "Starting…",
+        "done": done, "total": total, "percent": progress_percent(done, total),
+        "started_at": row["started_at"], "elapsed_seconds": elapsed,
+        "seconds_left": max(0, int(median(durations) - elapsed)) if durations else None,
+    }
+
+
+def activity(conn, now, *, run_id=None, after_id=None):
+    active = conn.execute(
+        "SELECT *, 'run' AS kind FROM run WHERE result = 'RUNNING' ORDER BY id",
+    ).fetchall()
+    children = {r["parent_run_id"]: r for r in active if r["parent_run_id"] is not None}
+    running = []
+    for row in active:
+        history = conn.execute(
+            "SELECT started_at, ended_at FROM run WHERE feed = ? AND scope = ? AND ended_at IS NOT NULL "
+            "AND result <> 'RUNNING' ORDER BY ended_at DESC, id DESC LIMIT 5", (row["feed"], row["scope"]),
+        )
+        durations = [_seconds(start, datetime.fromisoformat(end)) for start, end in history]
+        running.append(_active(row, children.get(row["id"], row), now, durations))
+    for row in conn.execute(
+        "SELECT o.*, 'onboarding' AS kind, 'ONBOARDING' AS feed, 'HAND' AS trigger, p.key AS scope, "
+        "NULL AS parent_run_id, o.progress AS progress_step, NULL AS progress_done, NULL AS progress_total "
+        "FROM onboarding o JOIN project p ON p.id = o.project_id WHERE o.result = 'RUNNING' ORDER BY o.id",
+    ):
+        history = conn.execute(
+            "SELECT started_at, ended_at FROM onboarding WHERE project_id = ? AND ended_at IS NOT NULL "
+            "ORDER BY ended_at DESC, id DESC LIMIT 5", (row["project_id"],),
+        )
+        running.append(_active(row, row, now, [_seconds(start, datetime.fromisoformat(end)) for start, end in history]))
+
+    finished_fields = "id, feed, scope, trigger, parent_run_id, result, ended_at, 'run' AS kind"
+    last = conn.execute(
+        f"SELECT {finished_fields} FROM run WHERE ended_at IS NOT NULL ORDER BY ended_at DESC, id DESC LIMIT 1",
+    ).fetchone()
+    onboard = conn.execute(
+        "SELECT o.id, 'ONBOARDING' AS feed, 'onboarding' AS kind, p.key AS scope, o.result, o.ended_at "
+        "FROM onboarding o JOIN project p ON p.id = o.project_id "
+        "WHERE o.ended_at IS NOT NULL ORDER BY o.ended_at DESC, o.id DESC LIMIT 1",
+    ).fetchone()
+    latest = max((row for row in (last, onboard) if row), key=lambda row: row["ended_at"], default=None)
+    payload = {
+        "running": running, "latest_finished": dict(latest) if latest else None,
+        "last_run_id": conn.execute("SELECT coalesce(max(id), 0) FROM run").fetchone()[0],
+    }
+    if latest is not None and latest["kind"] == "run" and latest["parent_run_id"] is not None:
+        parent = conn.execute(f"SELECT {finished_fields} FROM run WHERE id = ? AND ended_at >= ?",
+                              (latest["parent_run_id"], latest["ended_at"])).fetchone()
+        if parent is not None:
+            payload["visible_finished"] = dict(parent)
+    if after_id is not None:
+        payload["finished_since"] = [dict(row) for row in conn.execute(
+            f"SELECT {finished_fields} FROM run WHERE id > ? AND ended_at IS NOT NULL ORDER BY id DESC LIMIT 20",
+            (after_id,),
+        )]
+    if run_id is not None:
+        row = run_record(conn, run_id)
+        if row is not None:
+            steps = run_steps(conn, run_id)
+            if row["feed"] == "TICK":
+                feeds = conn.execute("SELECT id, feed, progress_done, progress_total FROM run WHERE parent_run_id = ?", (run_id,))
+                payload["detail_feeds"] = {feed["feed"]: dict(feed) for feed in feeds}
+            payload["detail"] = {"result": row["result"], "steps": steps}
+    return payload
 
 
 def kept_snapshot(conn, run_id):

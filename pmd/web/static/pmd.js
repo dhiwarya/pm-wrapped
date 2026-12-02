@@ -341,6 +341,7 @@
     if (success) form.closest("dialog:not([data-story])")?.close();
     window.morphdom(current, next, {
       onBeforeElUpdated(from, to) {
+        if (from.id === "activity-refresh" && !from.hidden) return false;
         if (from.tagName === "DETAILS") to.open = from.open && from !== pop;
         if (from.tagName === "DIALOG") to.open = from.open;
         if (story && from === story) to.hidden = from.hidden;
@@ -368,6 +369,275 @@
     document.title = fresh.title;
   }
 
+  const initialActivity = document.getElementById("page-activity");
+  let lastRunId = Number(initialActivity.dataset.lastRunId);
+  let latestFinished = initialActivity.dataset.latestFinished;
+  let activityTimer, activityRequest, completionTimer;
+  let activityRuns = [];
+  const startingReads = new Map();
+  const readErrors = new Map();
+  const getActivity = () => document.getElementById("page-activity");
+  const workRead = run => ["PULLS", "ISSUES"].includes(run.feed) || (run.feed === "TICK" && run.trigger === "HAND");
+  const readKey = run => run ? `${run.kind}:${run.id}` : "";
+  const startKey = form => `${form.dataset.readStart}:${form.dataset.readScope}`;
+
+  function setText(parent, selector, value) {
+    const el = parent.querySelector(selector);
+    if (el && el.textContent !== value) el.textContent = value;
+  }
+
+  function setReadBar(parent, percent) {
+    const bar = parent.querySelector("[data-read-bar]");
+    bar.toggleAttribute("data-indeterminate", percent == null);
+    if (percent == null) {
+      bar.removeAttribute("aria-valuenow");
+      bar.style.removeProperty("--read-percent");
+    } else {
+      bar.setAttribute("aria-valuenow", percent);
+      bar.style.setProperty("--read-percent", percent + "%");
+    }
+  }
+
+  function updateReadProgress(el, run) {
+    el.hidden = !run;
+    el.dataset.runProgress = run?.id ?? "";
+    el.dataset.runKind = run?.kind ?? "";
+    if (!run) return;
+    const step = el.querySelector("[data-read-step]");
+    if (step?.matches("a")) step.href = run.href;
+    setText(el, "[data-read-step]", run.step);
+    setText(el, "[data-read-count]", run.count);
+    setText(el, "[data-read-elapsed]", run.elapsed);
+    setText(el, "[data-read-estimate]", run.estimate);
+    setReadBar(el, run.percent);
+  }
+
+  function updateActivityControls() {
+    const checking = activityRuns.some(workRead);
+    document.querySelector("[data-freshness-reading]").hidden = !checking;
+    document.querySelector("[data-freshness-idle]").hidden = checking;
+    for (const control of $$("[data-read-control]")) {
+      const feed = control.dataset.readControl;
+      const form = control.querySelector("[data-read-start]");
+      const key = startKey(form);
+      const pending = startingReads.has(key);
+      const run = activityRuns.find(r => feed === "WORK" ? workRead(r) :
+        r.feed === feed && (!control.dataset.readScope || !r.scope || r.scope === control.dataset.readScope));
+      const button = form.querySelector("[data-read-button]");
+      button.disabled = pending || startingReads.size > 0 || activityRuns.length > 0;
+      const label = pending ? "Starting…" : run ? button.dataset.readingLabel : button.dataset.readButton;
+      setText(form, "[data-read-button]", label);
+      const history = control.querySelector("[data-read-history]");
+      if (history) history.hidden = Boolean(run);
+      const progress = control.querySelector("[data-run-progress]");
+      if (progress) updateReadProgress(progress, run);
+      const error = control.querySelector("[data-read-error]");
+      if (error) {
+        if (run) readErrors.delete(key);
+        error.hidden = !readErrors.has(key);
+        setText(error, "[data-read-error-text]", readErrors.get(key) || "The read did not start.");
+      }
+    }
+  }
+
+  function updateActivityToolbar(runs) {
+    const root = getActivity();
+    const single = root.querySelector("[data-read-single]");
+    const multiple = root.querySelector("[data-read-multiple]");
+    single.hidden = runs.length !== 1;
+    multiple.hidden = runs.length < 2;
+    if (runs.length === 1) {
+      const run = runs[0];
+      const link = single.querySelector("[data-read-link]");
+      link.href = run.href;
+      link.dataset.runProgress = run.id;
+      link.dataset.runKind = run.kind;
+      const label = run.short_step + (run.count ? " · " + run.count : "");
+      link.title = label;
+      setText(link, "[data-read-label]", label);
+      setReadBar(link, run.percent);
+    }
+    if (runs.length < 2) multiple.open = false;
+    setText(multiple, "[data-read-number]", runs.length + " reads running");
+    const list = multiple.querySelector("[data-read-list]");
+    const items = new Map(Array.from(list.children, el => [el.dataset.runKey, el]));
+    (runs.length < 2 ? [] : runs).forEach((run, index) => {
+      const key = readKey(run);
+      const item = items.get(key) || root.querySelector("#activity-item-template").content.firstElementChild.cloneNode(true);
+      items.delete(key);
+      item.dataset.runKey = key;
+      updateReadProgress(item.querySelector("[data-run-progress]"), run);
+      setText(item, "[data-read-scope]", run.scope || "All projects");
+      if (list.children[index] !== item) list.insertBefore(item, list.children[index] || null);
+    });
+    for (const item of items.values()) item.remove();
+    if (runs.length) {
+      root.querySelector("[data-read-complete]").hidden = true;
+      clearTimeout(completionTimer);
+    }
+  }
+
+  function updateActivitySteps(detail) {
+    const section = document.querySelector("[data-detail-steps]");
+    const list = section.querySelector("[data-step-list]");
+    const template = section.querySelector("#activity-step-template");
+    const existing = new Map(Array.from(list.children, el => [Number(el.dataset.stepOrder), el]));
+    const icons = {DONE: "✓", RUNNING: "◌", PENDING: "·", SKIPPED: "–", FAILED: "✕"};
+    section.hidden = detail.steps.length === 0;
+    detail.steps.forEach((step, index) => {
+      const row = existing.get(step.ord) || template.content.firstElementChild.cloneNode(true);
+      const active = step.state === "RUNNING";
+      row.dataset.stepOrder = step.ord;
+      row.dataset.state = step.state;
+      setText(row, "[data-step-icon]", icons[step.state]);
+      setText(row, "[data-step-label]", step.label);
+      const link = row.querySelector("[data-step-link]");
+      link.hidden = !step.href;
+      if (step.href) {
+        link.href = step.href;
+        setText(row, "[data-step-link]", step.label);
+      }
+      row.querySelector("[data-step-label]").hidden = Boolean(step.href);
+      setText(row, "[data-step-state]", step.state.toLowerCase());
+      setText(row, "[data-step-duration]", step.duration);
+      setText(row, "[data-step-count]", step.count);
+      row.querySelector("[data-step-count]").hidden = !active;
+      row.querySelector("[data-step-bar]").hidden = !active;
+      if (active) setReadBar(row, step.percent);
+      if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
+    });
+  }
+
+  function showRefresh(message) {
+    const banner = document.getElementById("activity-refresh");
+    if (banner.hasAttribute("data-run-finished")) return;
+    banner.toggleAttribute("data-run-finished", message === "Finished");
+    setText(banner, "[data-refresh-message]", message);
+    banner.hidden = false;
+  }
+
+  function showReadCompletion(result, stillRunning) {
+    const results = {OK: ["good", "✓ Updated"], PARTIAL: ["warn", "▲ Partial"], FAILED: ["crit", "✕ Failed"]};
+    if (!results[result]) return;
+    showRefresh(result === "FAILED" ? "Read failed" : "New data is ready");
+    if (stillRunning) return;
+    const capsule = getActivity().querySelector("[data-read-complete]");
+    const [colour, label] = results[result];
+    capsule.classList.remove("good", "warn", "crit");
+    capsule.classList.add(colour);
+    capsule.textContent = label;
+    capsule.hidden = false;
+    clearTimeout(completionTimer);
+    completionTimer = setTimeout(() => { capsule.hidden = true; }, 6000);
+  }
+
+  function scheduleActivity(delay) {
+    clearTimeout(activityTimer);
+    if (!document.hidden) activityTimer = setTimeout(pollActivity, delay);
+  }
+
+  async function pollActivity() {
+    if (document.hidden || activityRequest) return;
+    const controller = new AbortController();
+    activityRequest = controller;
+    const deadline = setTimeout(() => controller.abort(), 8000);
+    const params = new URLSearchParams();
+    const detail = document.querySelector("[data-activity-detail]");
+    if (detail) params.set("run_id", detail.dataset.activityDetail);
+    if (startingReads.size) params.set("after_id", Math.min(...Array.from(startingReads.values(), read => read.after)));
+    try {
+      const query = params.toString();
+      const response = await fetch("/activity.json" + (query ? "?" + query : ""), {cache: "no-store", signal: controller.signal});
+      if (!response.ok) return;
+      const data = await response.json();
+      if (document.hidden) return;
+      activityRuns = data.running;
+      lastRunId = data.last_run_id;
+      for (const [key, read] of startingReads) {
+        const observed = activityRuns.concat(data.finished_since || []).some(run => run.kind === "run" &&
+          run.id > read.after && run.feed === read.feed && run.scope === read.scope && run.trigger === "HAND");
+        if (observed) {
+          clearTimeout(read.timer);
+          startingReads.delete(key);
+          readErrors.delete(key);
+        } else if (Date.now() >= read.expiresAt) {
+          read.fail("The read did not start.");
+        }
+      }
+      const roots = activityRuns.filter(run => run.parent_run_id == null);
+      updateActivityToolbar(roots);
+      updateActivityControls();
+      const finished = data.visible_finished || data.latest_finished;
+      const finishedKey = readKey(finished);
+      if (finishedKey && finishedKey !== latestFinished) showReadCompletion(finished.result, roots.length);
+      latestFinished = finishedKey;
+      if (detail && data.detail) {
+        const run = activityRuns.find(r => r.kind === "run" && r.id === Number(detail.dataset.activityDetail));
+        updateReadProgress(detail.querySelector("[data-run-progress]"), run);
+        updateActivitySteps(data.detail);
+        if (data.detail.result !== "RUNNING") {
+          detail.hidden = true;
+          delete detail.dataset.activityDetail;
+          showRefresh("Finished");
+        }
+      }
+    } catch {
+      // Keep the last visible progress while the connection recovers.
+    } finally {
+      clearTimeout(deadline);
+      if (activityRequest === controller) {
+        activityRequest = null;
+        scheduleActivity(activityRuns.length || startingReads.size ? 2000 : 20000);
+      }
+    }
+  }
+
+  async function startRead(form, body) {
+    const key = startKey(form);
+    const read = {after: lastRunId, feed: form.dataset.readStart, scope: form.dataset.readScope, expiresAt: Date.now() + 20000};
+    const fail = message => {
+      if (startingReads.get(key) !== read) return;
+      clearTimeout(read.timer);
+      startingReads.delete(key);
+      readErrors.set(key, message);
+      updateActivityControls();
+    };
+    read.fail = fail;
+    read.timer = setTimeout(() => { if (!document.hidden) fail("The read did not start."); }, 20000);
+    startingReads.set(key, read);
+    readErrors.delete(key);
+    for (const button of $$("[data-read-button]")) button.disabled = true;
+    setText(form, "[data-read-button]", "Starting…");
+    for (const error of $$("[data-read-error]", form.closest("[data-read-control]"))) error.hidden = true;
+    scheduleActivity(0);
+    try {
+      const response = await fetch(form.getAttribute("action"), {
+        method: "POST", body, headers: {"X-PMD-Request": "1"}, credentials: "same-origin"
+      });
+      const error = new URL(response.url).searchParams.get("err");
+      if (!response.ok || !response.redirected || error) fail(error || "The read did not start.");
+      scheduleActivity(0);
+    } catch {
+      fail("The read did not start.");
+    }
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      activityRequest?.abort();
+      activityRequest = null;
+    }
+    scheduleActivity(0);
+  });
+  window.addEventListener("focus", () => scheduleActivity(0));
+  document.addEventListener("click", event => {
+    if (event.target.closest("[data-read-refresh]")) {
+      event.preventDefault();
+      location.reload();
+    }
+  });
+  scheduleActivity(0);
+
   document.addEventListener("submit", async function (event) {
     const form = event.target;
     if (!(form instanceof HTMLFormElement) || form.method.toLowerCase() !== "post") return;
@@ -377,6 +647,7 @@
     const confirmation = event.submitter?.dataset.confirm || form.dataset.confirm;
     if (confirmation && !window.confirm(confirmation)) return;
     const data = new FormData(form, event.submitter || undefined);
+    if (form.hasAttribute("data-read-start")) { await startRead(form, data); return; }
     if (form.hasAttribute("data-my-work-settings")) {
       const initialLogin = form.elements.owner_person_id.selectedOptions[0]?.dataset.login;
       if (data.get("github_login") === initialLogin) data.delete("github_login");

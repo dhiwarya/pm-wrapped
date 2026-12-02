@@ -6,7 +6,7 @@
 {% block main %}
 <div class="vhead">
   <div><div class="crumbs"><a href="{{ with_query('/', p=scope_key) }}">My work</a></div><h1>{{ page }}</h1></div><span class="spacer"></span>
-  {{ check_now("/feeds/" ~ nav ~ "/run", scope_key) }}
+  {{ check_now("/feeds/" ~ nav ~ "/run", scope_key, reading_work, head.running, nav|upper) }}
 </div>
 {{ work_reason(reason, scope, manual_scope) }}
 <div class="card stat-strip">

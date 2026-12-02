@@ -110,11 +110,12 @@ def people_index(conn: sqlite3.Connection) -> dict[str, int]:
 
 # ---------------------------------------------------------------- run lifecycle
 
-def start_run(conn: sqlite3.Connection, trigger: str, scope: str, baseline: bool, now: datetime, *, feed: str = "BASELINE") -> int:
+def start_run(conn: sqlite3.Connection, trigger: str, scope: str, baseline: bool, now: datetime, *,
+              feed: str = "BASELINE", parent_run_id: int | None = None) -> int:
     with transaction(conn):
         return int(conn.execute(
-            "INSERT INTO run(trigger, scope, baseline, started_at, feed) VALUES (?, ?, ?, ?, ?)",
-            (trigger, scope, int(baseline), stamp(now), feed),
+            "INSERT INTO run(trigger, scope, baseline, started_at, feed, parent_run_id) VALUES (?, ?, ?, ?, ?, ?)",
+            (trigger, scope, int(baseline), stamp(now), feed, parent_run_id),
         ).lastrowid)
 
 

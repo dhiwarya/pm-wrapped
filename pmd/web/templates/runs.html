@@ -1,10 +1,24 @@
 {% extends "base.html" %}
 {% from "_ui.html" import srclink %}
 {% from "_run_history.html" import run_list, limited_list %}
+{% from "_activity.html" import progress, step_row %}
 {% block title %}Runs · pm·dash{% endblock %}
-{% block head_extra %}{% if head and head.running %}<meta http-equiv="refresh" content="4">{% endif %}{% endblock %}
 {% block main %}
 <div class="vhead"><h1>Run {{ selected.id }}</h1><a href="/settings/schedules">All runs</a></div>
+{% if selected.result == "RUNNING" %}
+<section class="card read-detail" data-activity-detail="{{ selected.id }}" aria-label="Live run progress">
+  {{ progress(activity.running|selectattr("id", "equalto", selected.id)|rejectattr("kind", "equalto", "onboarding")|first|default(none)) }}
+</section>
+{% endif %}
+{% if activity.detail.steps or selected.result == "RUNNING" %}
+<section class="read-steps" data-detail-steps{% if not activity.detail.steps %} hidden{% endif %}>
+  <h2 class="subh">Steps</h2>
+  <ol class="group list-rows" data-step-list>
+    {% for step in activity.detail.steps %}{{ step_row(step) }}{% endfor %}
+  </ol>
+  <template id="activity-step-template">{{ step_row(none) }}</template>
+</section>
+{% endif %}
 {{ run_list(rows, selected=true) }}
 {% if history %}
 <section class="card"><h2>Snapshot {{ history.id }}</h2><h3>Blockers recorded by this run</h3>

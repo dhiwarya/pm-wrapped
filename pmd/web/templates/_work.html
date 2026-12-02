@@ -1,4 +1,5 @@
 {% from "_ui.html" import sticker %}
+{% from "_activity.html" import start_error %}
 
 {% macro work_reason(reason, scope, manual_scope) -%}
 {% if reason %}
@@ -8,10 +9,13 @@
 {% endif %}
 {%- endmacro %}
 
-{% macro check_now(action, scope_key) -%}
-<form method="post" action="{{ with_query(action, p=scope_key) }}">
-  <button type="submit" class="btn">Check now</button>
-</form>
+{% macro check_now(action, scope_key, checking, busy, feed="TICK") -%}
+<div data-read-control="WORK">
+  <form method="post" action="{{ with_query(action, p=scope_key) }}" data-read-start="{{ feed }}" data-read-scope="{{ '' if feed == 'TICK' else scope_key }}">
+    <button type="submit" class="btn" data-read-button="Check now" data-reading-label="Checking…"{% if busy %} disabled{% endif %}>{{ "Checking…" if checking else "Check now" }}</button>
+  </form>
+  {{ start_error(scope_key) }}
+</div>
 {%- endmacro %}
 
 {% macro path_to_close(item) -%}

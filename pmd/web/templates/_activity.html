@@ -1,0 +1,43 @@
+{% macro bar(percent=none) -%}
+<span class="read-bar"{% if percent is none %} data-indeterminate{% else %} style="--read-percent: {{ percent }}%"{% endif %} data-read-bar role="progressbar" aria-label="Step progress"{% if percent is not none %} aria-valuenow="{{ percent }}"{% endif %}><i></i></span>
+{%- endmacro %}
+
+{% macro progress(run, link=false) -%}
+<div class="read-progress" data-run-progress="{{ run.id if run else '' }}"{% if not run %} hidden{% endif %}>
+  {% if link %}<a data-read-step href="{{ run.href if run else '#'}}">{{ run.step if run else '' }}</a>
+  {% else %}<strong data-read-step>{{ run.step if run else '' }}</strong>{% endif %}
+  {{ bar(run.percent if run else none) }}
+  <div class="read-meta"><span data-read-count>{{ run.count if run else '' }}</span><span data-read-elapsed>{{ run.elapsed if run else '' }}</span><span data-read-estimate>{{ run.estimate if run else '' }}</span></div>
+</div>
+{%- endmacro %}
+
+{% macro capsule_link(run) -%}
+{% set label = run.short_step ~ (' · ' ~ run.count if run.count else '') if run else '' %}
+<a class="read-capsule" data-read-link href="{{ run.href if run else '#' }}" data-run-progress="{{ run.id if run else '' }}" title="{{ label }}">
+  <i class="read-spinner" aria-hidden="true"></i>
+  <span class="read-capsule-label" data-read-label>{{ label }}</span>
+  {{ bar(run.percent if run else none) }}
+</a>
+{%- endmacro %}
+
+{% macro popover_item(run) -%}
+<li data-read-item data-run-key="{{ run.kind ~ ':' ~ run.id if run else '' }}">
+  {{ progress(run, true) }}
+  <small class="soft" data-read-scope>{{ run.scope or "All projects" if run else '' }}</small>
+</li>
+{%- endmacro %}
+
+{% macro step_row(step) -%}
+<li class="read-step" data-step-order="{{ step.ord if step else '' }}" data-state="{{ step.state if step else '' }}">
+  <span data-step-icon aria-hidden="true">{{ {"DONE": "✓", "RUNNING": "◌", "PENDING": "·", "SKIPPED": "–", "FAILED": "✕"}[step.state] if step else '' }}</span>
+  <span data-step-label{% if step and step.href %} hidden{% endif %}>{{ step.label if step else '' }}</span>
+  <a data-step-link href="{{ step.href if step and step.href else '#' }}"{% if not step or not step.href %} hidden{% endif %}>{{ step.label if step else '' }}</a>
+  <span class="sr" data-step-state>{{ step.state|title if step else '' }}</span>
+  <span class="soft"><span data-step-duration>{{ step.duration if step else '' }}</span><span data-step-count{% if not step or step.state != "RUNNING" %} hidden{% endif %}>{{ step.count if step else '' }}</span></span>
+  <div data-step-bar{% if not step or step.state != "RUNNING" %} hidden{% endif %}>{{ bar(step.percent if step else none) }}</div>
+</li>
+{%- endmacro %}
+
+{% macro start_error(scope_key) -%}
+<div class="read-start-error soft" data-read-error role="status" hidden><span data-read-error-text>The read did not start.</span> <a href="{{ with_query('/settings/schedules', p=scope_key) }}#feed-history">See the log</a></div>
+{%- endmacro %}

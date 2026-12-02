@@ -32,7 +32,7 @@ from ..data.hand import InputError, TeamImportError
 from ..rules.changes import highlights
 from ..rules import schedule
 from ..run.lock import Busy, exclusive_run_inputs
-from . import people, present, reports, selection
+from . import activity, people, present, reports, selection
 from .guard import GuardMiddleware
 
 HERE = Path(__file__).parent
@@ -152,6 +152,7 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
                             and not present.work_sources(conn, scope["key"]))
             feeds = ctx.get("feeds") or views.feed_status(conn)
             freshness = present.freshness(feeds, present.zone(conn), head["snapshot"])
+            status_data = activity.payload(conn, now_, run_id=ctx["selected"]["id"] if nav == "runs" else None)
         finally:
             if own:
                 conn.close()
@@ -167,6 +168,10 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
             "work_counts": counts,
             "manual_scope": manual_scope,
             "freshness": freshness,
+            "activity": status_data,
+            "toolbar_runs": [r for r in status_data["running"] if r["parent_run_id"] is None],
+            "reading_work": any(activity.reading_work(r) for r in status_data["running"]),
+            "active_feeds": {r["feed"]: r for r in reversed(status_data["running"])},
             "msg": request.query_params.get("msg", "")[:300],
             "err": request.query_params.get("err", "")[:300],
             **ctx,
@@ -208,6 +213,11 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
         return PlainTextResponse(str(exc.detail), status_code=exc.status_code)
 
     # ------------------------------------------------------------ views
+
+    @app.get("/activity.json")
+    def activity_status(run_id: int | None = None, after_id: int | None = None, conn: sqlite3.Connection = Depends(get_conn)):
+        return JSONResponse(activity.payload(conn, app.state.now(), run_id=run_id, after_id=after_id),
+                            headers={"Cache-Control": "no-store"})
 
     @app.get("/", response_class=HTMLResponse)
     def work_overview(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
@@ -888,7 +898,7 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
         if views.running(conn):
             raise InputError("A run or onboarding is in progress. Wait for it to end.")
         app.state.spawn(arguments)
-        return "Run started. This page refreshes until it ends.", "/settings/schedules"
+        return "Run started.", "/settings/schedules"
 
     @app.post("/run")
     async def run_now(request: Request, conn: sqlite3.Connection = Depends(get_conn)):

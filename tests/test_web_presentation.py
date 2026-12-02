@@ -242,7 +242,7 @@ def test_stress_layout_uses_compact_tables_grouped_lists_and_disclosures(client,
     schedules = get("/settings/schedules")
     assert 'class="table feeds group"' in schedules
     feed_body = schedules.split('<tbody role="rowgroup">', 1)[1].split("</tbody>", 1)[0]
-    feed_rows = re.findall(r'<tr role="row">(.*?)</tr>', feed_body, re.S)
+    feed_rows = re.findall(r'<tr role="row"[^>]*>(.*?)</tr>', feed_body, re.S)
     assert len(feed_rows) == len(present.FEED_INFO)
     assert all(len(re.findall(r'<th scope="row"|<td\b', row)) == 6 for row in feed_rows)
     last_run = next(cell for cell in re.findall(r'<td class="feed-last"[^>]*>(.*?)</td>', schedules, re.S)

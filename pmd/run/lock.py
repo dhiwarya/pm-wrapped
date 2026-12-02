@@ -20,26 +20,36 @@ class Busy(RuntimeError):
 
 
 @contextmanager
-def exclusive(path: Path, what: str, *, wait: bool = False):
+def _lock(path: Path, what: str, mode: int, wait: bool):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     handle = open(path, "a+", encoding="utf-8")
     try:
         try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(handle.fileno(), mode if wait else mode | fcntl.LOCK_NB)
         except BlockingIOError:
             handle.seek(0)
             holder = handle.read().strip() or "another process"
             raise Busy(f"A run or onboarding is in progress ({holder}).") from None
-        handle.seek(0)
-        handle.truncate()
-        handle.write(f"{what}, pid {os.getpid()}, since {datetime.now(UTC):%Y-%m-%d %H:%M} UTC")
-        handle.flush()
+        if mode == fcntl.LOCK_EX:
+            handle.seek(0)
+            handle.truncate()
+            handle.write(f"{what}, pid {os.getpid()}, since {datetime.now(UTC):%Y-%m-%d %H:%M} UTC")
+            handle.flush()
         yield
     finally:
         try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         finally:
             handle.close()
+
+
+def exclusive(path: Path, what: str, *, wait: bool = False):
+    return _lock(path, what, fcntl.LOCK_EX, wait)
+
+
+def shared(path: Path, what: str):
+    """Let ticks overlap while excluding interrupted-tick recovery."""
+    return _lock(path, what, fcntl.LOCK_SH, True)
 
 
 @contextmanager
