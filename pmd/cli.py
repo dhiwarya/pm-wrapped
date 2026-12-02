@@ -76,8 +76,7 @@ def doctor_checks(config: Config) -> list[tuple[bool, str]]:
             # The web service uses doctor checks too, and Settings can switch the provider.
             results.append((True, isolation_error))
         if enabled:
-            results.append((bool(config.git_name.strip() and config.git_email.strip()),
-                            "git_name and git_email are required for the work agent"))
+            results.append((bool(config.git_name.strip() and config.git_email.strip()), GIT_IDENTITY))
         results.append((True, f"database {config.db_path} opens, schema version {version}"))
     except Exception as exc:  # noqa: BLE001 - report any failure
         results.append((False, f"database {config.db_path} failed to open: {exc}"))
@@ -91,8 +90,17 @@ def cmd_doctor(config: Config) -> int:
     return 0 if all(ok for ok, _ in results) else 1
 
 
+GIT_IDENTITY = "git_name and git_email are required for the work agent"
+WEB_WARNINGS = {GIT_IDENTITY}
+
+
 def cmd_web(config: Config, config_path: Path | None = None) -> int:
-    failed = [text for ok, text in doctor_checks(config) if not ok]
+    checks = doctor_checks(config)
+    # The agent refuses to commit without a git identity; the dashboard itself still works.
+    for ok, text in checks:
+        if not ok and text in WEB_WARNINGS:
+            print("WARN  " + text, file=sys.stderr)
+    failed = [text for ok, text in checks if not ok and text not in WEB_WARNINGS]
     if failed:
         for text in failed:
             print("FAIL  " + text, file=sys.stderr)

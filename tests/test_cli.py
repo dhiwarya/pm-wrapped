@@ -38,3 +38,22 @@ def test_load_config(tmp_path):
     cfg = load(f)
     assert cfg.port == 9000 and "laptop.tail1.ts.net" in cfg.allowed_hosts
     assert load(tmp_path / "missing.toml") == Config()
+
+
+def test_web_starts_when_only_the_agent_git_identity_is_missing(monkeypatch, capsys, tmp_path):
+    """A missing git identity stops the agent's commits, not the dashboard."""
+    import sys
+    import types
+
+    from pmd import cli as cli_module
+
+    started = []
+    monkeypatch.setattr(cli_module, "doctor_checks", lambda config: [(True, "fine"), (False, cli_module.GIT_IDENTITY)])
+    monkeypatch.setitem(sys.modules, "uvicorn", types.SimpleNamespace(run=lambda *a, **k: started.append(True)))
+    monkeypatch.setattr("pmd.web.app.create_app", lambda *a, **k: object())
+    config = types.SimpleNamespace(listen_host="127.0.0.1", port=0)
+    assert cli_module.cmd_web(config) == 0
+    assert started and "WARN  " + cli_module.GIT_IDENTITY in capsys.readouterr().err
+
+    monkeypatch.setattr(cli_module, "doctor_checks", lambda config: [(False, "database failed to open")])
+    assert cli_module.cmd_web(config) == 1
