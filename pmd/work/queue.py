@@ -92,8 +92,7 @@ def approved_plan(conn, item):
 
 
 def trusted_authors(conn, item):
-    owners, _ = work.owner_logins(conn, item["project_id"])
-    return owners | {actor for actor, (_, trusted) in work._team(conn, item["project_id"]).items() if trusted}
+    return work.trusted_logins(conn, item["project_id"])
 
 
 def _issue_choice(conn, item, approved):

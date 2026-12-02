@@ -218,6 +218,11 @@ def _team(conn, project_id):
     )}
 
 
+def trusted_logins(conn, project_id):
+    owners, _ = owner_logins(conn, project_id)
+    return owners | {actor for actor, (_, trusted) in _team(conn, project_id).items() if trusted}
+
+
 def agent_item(conn, item_id, *, include_off=False):
     row = conn.execute("""
         SELECT w.*, s.key AS source_key, s.github_repo AS repository, s.project_id, p.key AS project_key,

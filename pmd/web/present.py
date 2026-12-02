@@ -756,6 +756,108 @@ def work_source_link(conn, link, repositories):
     return dict(source, read_by=work_word(link["read_by"]))
 
 
+ESCALATION_KIND_LABELS = {
+    "UNSURE": "The agent wasn't sure",
+    "RULE": "Needs your OK",
+    "QUESTION": "A reviewer asked",
+    "APPROVE_PUSH": "Approve the push",
+    "CHECKS": "Checks still fail",
+    "LIMIT": "Today's limit reached",
+    "PLAN": "Approve the plan",
+    "CLOSE": "Close the issue?",
+}
+ESCALATION_REASONS = {
+    "R-W6 case 1": "It stopped instead of guessing.",
+    "R-W6 case 2": "The change touches protected files.",
+    "R-W6 case 3": "The change goes past this item's scope or size limit.",
+    "R-W6 case 6": "A reviewer's input needs your call.",
+    "R-W6 case 8": "The issue plan needs your call.",
+    "R-W6 case 9": "Today's agent budget is used up.",
+    "R-W8": "Today's attempt limit is reached.",
+    "R-W3": "The prepared change can no longer be applied as it was.",
+    "R-W11": "The prepared change can no longer be applied as it was.",
+    "Credential scan": "The change looks like it contains a credential.",
+}
+
+
+def work_escalation_inputs(context, events):
+    inputs = []
+    for event_id in context.get("event_ids", ()):
+        if event := events.get(str(event_id)):
+            excerpt = " ".join(event["body"].split())
+            if len(excerpt) > 160:
+                excerpt = excerpt[:159].rstrip() + "…"
+            inputs.append(dict(author=event["actor_raw"] or "Unknown", label=work_word(event["kind"]),
+                               excerpt=excerpt, url=https_url(event["url"])))
+    if inputs:
+        return inputs
+
+    labels = {"pullrequestreview-": "Review", "issuecomment-": "Comment", "discussion_r": "Line comment"}
+    for value in context.get("input_urls", ()):
+        if isinstance(value, str) and (url := https_url(value)):
+            fragment = urlsplit(url).fragment
+            label = next((label for prefix, label in labels.items() if fragment.startswith(prefix)), "Link")
+            inputs.append(dict(author="", label=label, excerpt="", url=url))
+    return inputs
+
+
+def outside_team_reason(inputs, item, trusted):
+    names = list(dict.fromkeys(author for entry in inputs if (author := entry["author"]) and author != "Unknown"))
+    if not names and item["kind"] == "ISSUE" and (author := item.get("author_raw")):
+        names = [author]
+    names = [name for name in names if name.lower().removeprefix("@") not in trusted]
+    if not names:
+        return "The input came from someone outside the project team."
+    if len(names) == 1:
+        return f"{names[0]} is not on the project team."
+    if len(names) > 4:
+        people = f"{', '.join(names[:3])} and {len(names) - 3} others"
+    else:
+        people = f"{', '.join(names[:-1])} and {names[-1]}"
+    return f"{people} are not on the project team."
+
+
+def work_escalation(row, events, item, trusted, artifact):
+    context = json.loads(row["context"])
+    options = work.escalation_options(row)
+    kind, rule, prepared = row["kind"], row["rule"], row["prepared"]
+    choices = []
+    instruction = None
+    for index, option in enumerate(options):
+        if not option or option == "TEXT":
+            continue
+        recommended = index == row["recommended"]
+        label = option.strip()
+        if label.endswith("…"):
+            if instruction is None:
+                label = label.removesuffix("…").partition(":")[0].strip()
+                instruction = dict(value=option, label=label, recommended=recommended,
+                                   placeholder="Dollar amount, for example 5" if kind == "LIMIT" else "Tell the agent what to do…")
+        else:
+            choices.append(dict(value=option, label=option, recommended=recommended))
+
+    inputs = work_escalation_inputs(context, events)
+    reason = ESCALATION_REASONS.get(rule, "")
+    team_href = ""
+    if rule == "R-W6 case 4":
+        reason = outside_team_reason(inputs, item, trusted)
+        project_key = item.get("project_key")
+        project_query = f"p={url_quote(project_key, safe='')}&" if project_key else ""
+        team_href = f"/settings/project?{project_query}tab=sources#project-team"
+
+    has_diff = bool(row["action_id"] and prepared.endswith("/diff.patch") and artifact(row["action_id"], "diff.patch"))
+    has_log = bool(row["action_id"] and prepared.endswith("/check.log") and artifact(row["action_id"], "check.log"))
+    urls = [context.get("url"), *context.get("input_urls", ())]
+    return dict(row, options=options, context=context, has_diff=has_diff, has_log=has_log,
+                source_urls=list(dict.fromkeys(url for value in urls if isinstance(value, str) and (url := https_url(value)))),
+                editable=kind in ("PLAN", "CLOSE", "QUESTION"),
+                prepared="" if prepared.endswith(("/diff.patch", "/check.log")) else prepared,
+                kind_label=ESCALATION_KIND_LABELS.get(kind, kind.replace("_", " ").capitalize()),
+                reason=reason, team_href=team_href, choices=choices, instruction=instruction,
+                also_asked=[question for case in context.get("cases", ()) if (question := case.get("question")) and question.strip()],
+                inputs=inputs, head_short=context.get("head_sha", "")[:7])
+
+
 def work_detail(conn, now, detail, artifact):
     item = work_rows(conn, now, [detail["item"]])[0]
     sources = {row["id"]: row["github_repo"] for row in conn.execute("SELECT id, github_repo FROM source")}
@@ -803,17 +905,10 @@ def work_detail(conn, now, detail, artifact):
                              commit_url=f"https://github.com/{item['repository']}/commit/{url_quote(sha, safe='')}" if sha else "",
                              replies=[url for value in json.loads(action["reply_urls"]) if (url := https_url(value))]))
     activity.sort(key=lambda entry: (datetime.fromisoformat(entry["at"]), entry["id"]), reverse=True)
-    escalations = []
-    for row in detail["open_escalations"]:
-        context = json.loads(row["context"])
-        prepared = row["prepared"]
-        has_diff = bool(row["action_id"] and prepared.endswith("/diff.patch") and artifact(row["action_id"], "diff.patch"))
-        has_log = bool(row["action_id"] and prepared.endswith("/check.log") and artifact(row["action_id"], "check.log"))
-        urls = [context.get("url"), *context.get("input_urls", ())]
-        escalations.append(dict(row, options=work.escalation_options(row), context=context, has_diff=has_diff, has_log=has_log,
-                                source_urls=list(dict.fromkeys(url for value in urls if (url := https_url(value)))),
-                                editable=row["kind"] in ("PLAN", "CLOSE", "QUESTION"),
-                                prepared="" if prepared.endswith(("/diff.patch", "/check.log")) else prepared))
+    events = {str(event["id"]): event for event in detail["events"]}
+    escalation_rows = detail["open_escalations"]
+    trusted = work.trusted_logins(conn, item["project_id"]) if any(row["rule"] == "R-W6 case 4" for row in escalation_rows) else set()
+    escalations = [work_escalation(row, events, item, trusted, artifact) for row in escalation_rows]
     return {"item": item, "links": links, "activity": activity, "escalations": escalations, "closing_url": closing_url,
             "item_control": control}
 

@@ -4,12 +4,14 @@ import json
 import re
 from collections import Counter
 from datetime import timedelta
+from html import unescape
 from xml.etree import ElementTree
 
 import pytest
 
 from pmd.data import hand, run as records, work
 from pmd.run import controller
+from pmd.web.present import outside_team_reason
 from .conftest import NOW, post
 
 API = "pmd-test-fixtures/widget-api"
@@ -84,15 +86,15 @@ def saved_work(conn):
     save_item(conn, lab, "ISSUE", 21, "Lab fixture issue", "NEW", url="http://example.test/issue")
     save_item(conn, lab, "REVIEW_OWED", 31, "Review lab dataset", "OPEN", url=GITHUB + LAB + "/pull/31")
 
-    conn.execute("INSERT INTO work_event (work_item_id, github_id, kind, at, body, actor_raw, url) VALUES "
-                 "(?, 'mock-event-1', 'COMMENT', ?, 'Earlier comment', 'mock-reviewer', ?)",
-                 (pr, (NOW - timedelta(minutes=30)).isoformat(), SOURCE))
+    event_id = conn.execute("INSERT INTO work_event (work_item_id, github_id, kind, at, body, actor_raw, url) VALUES "
+                            "(?, 'mock-event-1', 'COMMENT', ?, ?, 'mock-reviewer', ?)",
+                            (pr, (NOW - timedelta(minutes=30)).isoformat(), "Earlier comment\nReviewer context", SOURCE)).lastrowid
     conn.execute("INSERT INTO agent_action (work_item_id, kind, started_at, ended_at, result, pushed_sha, summary) VALUES "
                  "(?, 'APPLY_INPUT', ?, ?, 'PUSHED', 'fake-revision', 'Updated the fixture')",
                  (pr, (NOW - timedelta(minutes=8)).isoformat(), WHEN))
     conn.execute("INSERT INTO escalation (work_item_id, kind, question, context, options, recommended, prepared, created_at) "
                  "VALUES (?, 'QUESTION', 'Which behaviour?', ?, ?, 1, 'Prepared <change>', ?)",
-                 (pr, json.dumps({"comment": "Reviewer context"}), json.dumps(["Keep the old behaviour", "Use the new behaviour"]), WHEN))
+                 (pr, json.dumps({"event_ids": [event_id]}), json.dumps(["Keep the old behaviour", "Use the new behaviour"]), WHEN))
     seen = (NOW + timedelta(minutes=1)).isoformat()
     links = [{"from_source_id": api, "from_kind": "PR", "from_number": 11, "kind": kind,
               "to_source_id": end, "to_kind": end_kind, "to_number": number, "src_url": SOURCE}
@@ -138,12 +140,20 @@ def test_work_details_and_escalation_controls(client, saved_work):
     assert response.status_code == 200
     text = response.text
     for word in ("feature/refresh → main", "Changes requested", "Passing", "Clean", "2 files", "+19", "−3",
-                 "Agent mode", "Open escalation", "Which behaviour?", "Reviewer context", "Prepared &lt;change&gt;",
-                 "Keep the old behaviour", "Use the new behaviour · Recommended", "Closes", "References", SOURCE):
+                 "Agent mode", "Closes", "References", SOURCE):
         assert word in text
-    assert text.index("Updated the fixture") < text.index("Earlier comment")
+    card = text.split('class="card esc s12"', 1)[1].split("</section>", 1)[0]
+    assert '<div class="section-title">⚑ A reviewer asked</div>' in card
+    assert '<h2 class="esc-q">Which behaviour?</h2>' in card
+    assert '<span class="esc-label">Drafted reply</span>' in card
+    assert '<textarea name="draft" rows="4" maxlength="16000">Prepared &lt;change&gt;</textarea>' in card
+    assert 'value="Keep the old behaviour"><span>Keep the old behaviour</span></button>' in card
+    assert 'value="Use the new behaviour"><span>Use the new behaviour</span><small>Recommended</small></button>' in card
+    assert '<span class="soft">Earlier comment Reviewer context</span>' in card
+    timeline = text.split('<h2 class="section-title">Timeline</h2>', 1)[1]
+    assert timeline.index("Updated the fixture") < timeline.index("Earlier comment")
     assert '<span class="chip work"><i aria-hidden="true">⟳</i>agent</span>' in text and '<span class="chip neutral"><i aria-hidden="true">◌</i>hand</span>' in text
-    assert "Do it this way" in text and "Dismiss" in text and "Pause" in text
+    assert "Dismiss" in text and "Pause" in text
 
     response = client.get(ISSUE + "?p=WIDGET")
     assert response.status_code == 200
@@ -156,6 +166,74 @@ def test_work_details_and_escalation_controls(client, saved_work):
         response = client.get(path)
         assert response.status_code == 404 and "Back to Today" in response.text
     assert "Open on GitHub" not in client.get("/work/issues/api/21?p=LAB").text
+
+
+def test_unsure_escalation_shows_choices_instruction_and_details(client, conn, saved_work):
+    item_id = conn.execute("SELECT work_item_id FROM work_event").fetchone()[0]
+    options = ["Apply the limit.", "Allow the exception.", "Do it this way: …", "I'll do it myself"]
+    context = {"head_sha": "8079ff2ad36e", "event_ids": [], "input_urls": [],
+               "cases": [{"question": "A second question?"}]}
+    escalation_id = conn.execute(
+        "INSERT INTO escalation (work_item_id, kind, rule, question, context, options, recommended, created_at) "
+        "VALUES (?, 'UNSURE', 'R-W6 case 1', 'Which limit should I use?', ?, ?, 0, ?)",
+        (item_id, json.dumps(context), json.dumps(options), WHEN),
+    ).lastrowid
+
+    response = client.get(PR + "?p=WIDGET")
+    assert response.status_code == 200
+    page = response.text
+    assert all(not {"primary", "plain"} <= set(classes.split())
+               for classes in re.findall(r'<[^>]+\sclass="([^"]+)"', page))
+    card = page.split(f'id="escalation-{escalation_id}"', 1)[1].split("</section>", 1)[0]
+    details = card.split('<details class="esc-more">', 1)[1].split("</details>", 1)[0]
+    assert page.count("R-W6 case 1") == 1 and "<code>R-W6 case 1</code>" in details
+    assert "<code>8079ff2</code>" in details
+    assert '<p class="esc-reason">It stopped instead of guessing.</p>' in card
+    assert "<li>A second question?</li>" in card
+    textareas = re.findall(r'<textarea\b[^>]*\bname="text"[^>]*>', page)
+    assert len(textareas) == 1 and " required " in textareas[0]
+    assert "Or tell the agent what to do" in card
+    assert 'value="TEXT"' not in page
+    values = re.findall(r'<button\b[^>]*\bname="choice"\s+value="([^"]+)"', card)
+    assert Counter(map(unescape, values)) == Counter(options)
+    assert "head_sha" not in page
+
+
+def test_outside_team_escalation_links_to_team_and_input(client, conn, saved_work):
+    item_id, event_id = conn.execute("SELECT work_item_id, id FROM work_event").fetchone()
+    escalation_id = conn.execute(
+        "INSERT INTO escalation (work_item_id, kind, rule, question, context, options, recommended, created_at) "
+        "VALUES (?, 'RULE', 'R-W6 case 4', 'Should I apply this input?', ?, ?, 0, ?)",
+        (item_id, json.dumps({"event_ids": [event_id]}), json.dumps(["Ignore this input"]), WHEN),
+    ).lastrowid
+
+    response = client.get(PR + "?p=WIDGET")
+    assert response.status_code == 200
+    card = response.text.split(f'id="escalation-{escalation_id}"', 1)[1].split("</section>", 1)[0]
+    body, details = card.split('<details class="esc-more">', 1)
+    assert '<a href="/settings/project?p=WIDGET&amp;tab=sources#project-team">Add them to the project team</a>' in body
+    assert "mock-reviewer is not on the project team." in body
+    assert "Details · 1 input" in details
+    assert "<b>mock-reviewer</b> · Comment" in details
+    assert f'<a class="src" href="{SOURCE}">Open on GitHub</a>' in details
+
+
+@pytest.mark.parametrize(("authors", "kind", "author", "trusted", "reason"), [
+    (["mock-a"], "PR", "mock-opener", set(), "mock-a is not on the project team."),
+    (["mock-a", "mock-b"], "PR", "", set(), "mock-a and mock-b are not on the project team."),
+    (["mock-b", "Unknown", "mock-a", "mock-b", "", "mock-c"], "PR", "", set(),
+     "mock-b, mock-a and mock-c are not on the project team."),
+    (["mock-a", "mock-b", "mock-c", "mock-d", "mock-e", "mock-f"], "PR", "", set(),
+     "mock-a, mock-b, mock-c and 3 others are not on the project team."),
+    (["Unknown", ""], "PR", "mock-opener", set(), "The input came from someone outside the project team."),
+    ([], "ISSUE", "mock-opener", set(), "mock-opener is not on the project team."),
+    (["@Mock-A", "mock-b"], "PR", "", {"mock-a"}, "mock-b is not on the project team."),
+    (["@Mock-A", "Mock-B"], "PR", "", {"mock-a", "mock-b"}, "The input came from someone outside the project team."),
+    ([], "ISSUE", "@Mock-Opener", {"mock-opener"}, "The input came from someone outside the project team."),
+])
+def test_outside_team_reason(authors, kind, author, trusted, reason):
+    inputs = [{"author": name} for name in authors]
+    assert outside_team_reason(inputs, {"kind": kind, "author_raw": author}, trusted) == reason
 
 
 def test_agent_settings_validate_and_save(client, conn, saved_work):
