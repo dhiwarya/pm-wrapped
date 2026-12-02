@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
+from ..adapters.wbs import base_key
 from ..data import run as R
 from ..model import cli, judge, quote, reader
 from ..rules.gates import is_open_gate
@@ -86,8 +87,10 @@ def _identity(fact):
 
 def read(conn, log_conn, run_id, snap, prev, project, sources, work, baseline, budget, *, progress=lambda *_: None):
     pid = project["id"]
+    wbs_keys = {r["key"] for r in R.rows(conn, "task_state", snap, pid)}
+    task_keys = wbs_keys | {base_key(key) for key in wbs_keys} | {r["key"] for r in R.hand_tasks(conn, pid)}
     known = {"project": [project["key"]], "unit": sorted({r["unit"] for table in ("unit_state", "unit_stage_state") for r in R.rows(conn, table, snap, pid)}),
-             "task": sorted({r["key"] for r in [*R.rows(conn, "task_state", snap, pid), *R.hand_tasks(conn, pid)]}),
+             "task": sorted(task_keys),
              "gate": [r["key"] for r in R.gates(conn, pid)],
              "pr": [f"{r['src_source_id']}#{r['number']}" for r in R.rows(conn, "pr_state", snap, pid)],
              "issue": [f"{r['src_source_id']}#{r['number']}" for r in R.rows(conn, "issue_state", snap, pid)]}

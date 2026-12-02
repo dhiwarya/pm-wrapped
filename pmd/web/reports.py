@@ -8,7 +8,7 @@ from html import escape
 from urllib.parse import quote, urljoin
 
 from ..data import hand, views
-from ..rules.links import evidence_subjects, pr_subject
+from ..rules.links import evidence_subjects, pr_subject, task_matches_link
 from . import present
 
 
@@ -44,11 +44,15 @@ def describe(kind, row):
     return row["detail"]
 
 
-def _item_records(subjects, records):
+def _item_records(subjects, records, links):
+    task_links = [(link["kind"], link["value"].strip()) for link in links if link["kind"] in ("TASK", "TASK_PREFIX")]
     for kind, rows, subject_of in records:
         for row in rows:
-            if subject_of(row) in subjects:
-                yield kind, row
+            if subject_of(row) not in subjects:
+                continue
+            if kind in ("task", "hand_task") and not any(task_matches_link(k, v, row["key"]) for k, v in task_links):
+                continue
+            yield kind, row
 
 
 def gate_markdown(conn, project, gate, base_url, include_proposal=False):
@@ -108,8 +112,9 @@ def gate_markdown(conn, project, gate, base_url, include_proposal=False):
             lines.append(f"  - {_text(item['note'])}")
         if item["evidence_url"]:
             lines.append("  - " + _link({"label": "Evidence", "url": item["evidence_url"]}, base_url))
-        subjects = evidence_subjects(links[item["id"]], all_tasks, prs)
-        lines.extend(f"  - {record(kind, row)}" for kind, row in _item_records(subjects, records))
+        item_links = links[item["id"]]
+        subjects = evidence_subjects(item_links, all_tasks, prs)
+        lines.extend(f"  - {record(kind, row)}" for kind, row in _item_records(subjects, records, item_links))
 
     lines.extend(["", "## Open blockers", ""])
     subjects = evidence_subjects([link for item in items for link in links[item["id"]]], all_tasks, prs, gate["key"])

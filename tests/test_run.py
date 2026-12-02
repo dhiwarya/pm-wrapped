@@ -47,6 +47,24 @@ def rows(conn, table, snap):
     return [dict(r) for r in conn.execute(f"SELECT * FROM {table} WHERE snapshot_id = ?", (snap,))]
 
 
+@pytest.mark.parametrize(("settings", "message"), [
+    ({"columns": {"key": 5}}, "string for each column name"),
+    ({"date_placeholders": "TBC"}, "date_placeholders setting must be a list of strings"),
+    ({"date_placeholders": ["TBC", None]}, "date_placeholders setting must be a list of strings"),
+    ({"depends_on_pattern": None}, "depends_on_pattern setting must be a string"),
+    ({"depends_on_pattern": "["}, "depends_on_pattern is not a valid regular expression"),
+])
+def test_set_reading_validates_wbs_mapping_options(conn, settings, message):
+    pid = hand.create_project(conn, "WBS", "WBS fixture")
+    mapping = {"columns": {"key": "wbs_number", "part": "part"}, "date_placeholders": ["TBC"],
+               "depends_on_pattern": r"\b\d\.\d{3}\b", "other_setting": {"enabled": True}}
+    saved = json.dumps(mapping)
+    hand.set_reading(conn, pid, wbs_mapping=saved)
+    with pytest.raises(hand.InputError, match=message):
+        hand.set_reading(conn, pid, wbs_mapping=json.dumps({**mapping, **settings}))
+    assert hand.project_setting(conn, pid)["wbs_mapping"] == saved
+
+
 def test_run_reads_a_repository_and_publishes_one_snapshot(config, conn, linked):
     out = run(config, now=WED)
     assert out.result == "OK", out

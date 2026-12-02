@@ -39,7 +39,7 @@ def test_templates_import_and_match_the_packaged_copies(client, conn):
     template = (TEMPLATES / "wbs.csv").read_text()
     header, rows = wbs.read_rows(template)
     mapping = wbs.guess_mapping(header, rows)
-    assert tuple(header) == wbs.FIELDS
+    assert tuple(header) == tuple(field for field in wbs.FIELDS if field != "part")
     assert mapping["columns"] == dict(zip(header, header))
     assert wbs.preview(template, mapping) == {"rows": 4, "problems": []}
     alex = hand.project_team_details(conn, project)[0]["id"]

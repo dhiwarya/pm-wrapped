@@ -1003,6 +1003,20 @@ def set_reading(conn: sqlite3.Connection, project_id: int, *, wbs_source: object
             raise InputError("The column mapping is not valid JSON.") from None
         if not isinstance(parsed, dict) or not isinstance(parsed.get("columns"), dict):
             raise InputError("The column mapping needs a \"columns\" object.")
+        if any(not isinstance(column, str) for column in parsed["columns"].values()):
+            raise InputError("The column mapping needs a string for each column name.")
+        if "date_placeholders" in parsed:
+            placeholders = parsed["date_placeholders"]
+            if not isinstance(placeholders, list) or any(not isinstance(word, str) for word in placeholders):
+                raise InputError("The date_placeholders setting must be a list of strings.")
+        if "depends_on_pattern" in parsed:
+            dependency_pattern = parsed["depends_on_pattern"]
+            if not isinstance(dependency_pattern, str):
+                raise InputError("The depends_on_pattern setting must be a string.")
+            try:
+                re.compile(dependency_pattern)
+            except (re.error, OverflowError, RecursionError):
+                raise InputError("The depends_on_pattern is not a valid regular expression.") from None
     pattern = _text(task_key_pattern, "Task-key pattern", max_len=200)
     if pattern:
         try:

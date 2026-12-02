@@ -7,7 +7,7 @@ from datetime import date, datetime
 from typing import Any
 
 from .gates import task_days_late
-from .links import pr_matches_link
+from .links import pr_matches_link, task_matches_link
 from .workdays import working_days_between
 
 Row = Mapping[str, Any]
@@ -112,7 +112,7 @@ def item_state(links: Sequence[Row], *, tasks: Sequence[Row], hand_tasks: Sequen
         objects: list[tuple[bool, bool]] = []  # (started, finished)
         if kind in ("TASK", "TASK_PREFIX"):
             for t in every:
-                if (kind == "TASK" and t["key"] == value) or (kind == "TASK_PREFIX" and t["key"].startswith(value)):
+                if task_matches_link(kind, value, t["key"]):
                     objects.append((t["status"] in ("IN_PROGRESS", "DONE", "BLOCKED"), t["status"] == "DONE"))
         elif kind in ("PR", "PR_SEARCH"):
             for p in prs:

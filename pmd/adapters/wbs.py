@@ -12,17 +12,22 @@ import io
 import json
 import re
 from datetime import date, datetime
+from hashlib import sha1
 from pathlib import Path
 
 from . import Result, file_ref
 
-FIELDS = ("key", "title", "gate", "owner", "start", "finish", "status", "reviewer", "depends_on", "remaining", "deliverable", "evidence")
+FIELDS = ("key", "title", "gate", "owner", "start", "finish", "status", "reviewer", "depends_on", "remaining", "deliverable", "evidence", "part")
 REQUIRED = ("key", "title", "gate", "owner", "start", "finish", "status")
 STATUSES = ("NOT_STARTED", "IN_PROGRESS", "DONE", "BLOCKED", "DEFERRED")
 DATE_FORMATS = {"YYYY-MM-DD": "%Y-%m-%d", "DD/MM/YYYY": "%d/%m/%Y", "MM/DD/YYYY": "%m/%d/%Y", "D MMM YYYY": "%d %b %Y", "D MMMM YYYY": "%d %B %Y"}
+DATE_PLACEHOLDERS = ("tbc", "tbd")
+PART_NUMBER = re.compile(r"(\d+)\s*of\s*\d+\b", re.IGNORECASE)
+PART_SUFFIX = re.compile(r"/(?:\d+|p[0-9a-f]{6})\Z")
+KEY_LENGTH = 60
 
 SYNONYMS = {
-    "key": ["wbs no", "wbs no.", "wbs", "wbs id", "id", "key", "task id", "task no", "no", "no.", "#", "code"],
+    "key": ["wbs no", "wbs no.", "wbs number", "wbs", "wbs id", "id", "key", "task id", "task no", "no", "no.", "#", "code"],
     "title": ["task", "title", "name", "task name", "activity", "work item", "summary"],
     "gate": ["milestone", "gate", "step", "phase", "release"],
     "owner": ["owner", "assignee", "responsible", "pic", "accountable owner", "lead"],
@@ -34,6 +39,7 @@ SYNONYMS = {
     "remaining": ["remaining", "remaining (days)", "remaining effort", "effort left", "remaining days"],
     "deliverable": ["deliverable", "output"],
     "evidence": ["evidence", "acceptance evidence"],
+    "part": ["part", "split", "part of"],
 }
 STATUS_WORDS = {
     "DONE": ["done", "complete", "completed", "closed", "finished", "merged", "accepted"],
@@ -46,6 +52,11 @@ STATUS_WORDS = {
 
 def _norm(text: str) -> str:
     return " ".join(text.strip().lower().replace("_", " ").split())
+
+
+def base_key(key: str) -> str:
+    """Return the WBS number from a task key with a part suffix."""
+    return PART_SUFFIX.sub("", key)
 
 
 def read_rows(text: str) -> tuple[list[str], list[list[str]]]:
@@ -62,8 +73,8 @@ def read_rows(text: str) -> tuple[list[str], list[list[str]]]:
 
 
 def guess_date_format(values: list[str]) -> str:
+    filled = [v for v in (value.strip() for value in values) if v and v.casefold() not in DATE_PLACEHOLDERS]
     for name, fmt in DATE_FORMATS.items():
-        filled = [v.strip() for v in values if v.strip()]
         if filled and all(_parse(v, fmt) for v in filled[:30]):
             return name
     return "YYYY-MM-DD"
@@ -128,6 +139,13 @@ def extract(root: Path, path: str, mapping_json: str, *, source_id: int, commit:
         return result
     index = {h: i for i, h in enumerate(header)}
     fmt = DATE_FORMATS.get(mapping.get("date_format", "YYYY-MM-DD"), "%Y-%m-%d")
+    placeholders = {word.strip().casefold() for word in mapping.get("date_placeholders", DATE_PLACEHOLDERS)}
+    dependency_pattern = None
+    if "depends_on_pattern" in mapping:
+        try:
+            dependency_pattern = re.compile(mapping["depends_on_pattern"])
+        except (re.error, TypeError, OverflowError, RecursionError):
+            result.problem("wbs", path, "the depends_on_pattern is not a valid regular expression")
     status_map = {k.strip().lower(): v for k, v in mapping.get("status", {}).items()}
     seen: set[str] = set()
     base = {"snapshot_id": snapshot_id, "project_id": project_id}
@@ -145,6 +163,20 @@ def extract(root: Path, path: str, mapping_json: str, *, source_id: int, commit:
         if not key:
             result.problem("wbs", path, "row has no key", number)
             continue
+        if "part" in columns:
+            part = cell(row, "part")
+            suffix = ""
+            if part:
+                match = PART_NUMBER.match(part)
+                if match:
+                    suffix = "/" + match[1]
+                else:
+                    normalized = " ".join(part.lower().split())
+                    suffix = "/p" + sha1(normalized.encode("utf-8")).hexdigest()[:6]
+            if len(suffix) >= KEY_LENGTH:
+                result.problem("wbs", path, "part suffix leaves no room for the WBS number in the task key", number)
+                continue
+            key = key[:KEY_LENGTH - len(suffix)] + suffix
         if key in seen:
             result.problem("wbs", path, f"duplicate key {key}, first row used", number)
             continue
@@ -158,6 +190,8 @@ def extract(root: Path, path: str, mapping_json: str, *, source_id: int, commit:
         dates = {}
         for field in ("start", "finish"):
             raw = cell(row, field)
+            if raw.casefold() in placeholders:
+                raw = ""
             parsed = _parse(raw, fmt) if raw else None
             if raw and parsed is None:
                 result.problem("wbs", path, f"{field} {raw!r} is not a date in the form {mapping.get('date_format')}", number)
@@ -169,9 +203,14 @@ def extract(root: Path, path: str, mapping_json: str, *, source_id: int, commit:
         if status is None:
             result.problem("wbs", path, f"status word {raw_status!r} is not in the mapping", number)
             status = ""
-        result.add("task_state", {**base, "key": key[:60], "title": cell(row, "title")[:300], "owner_raw": cell(row, "owner")[:120],
+        dependencies = cell(row, "depends_on")
+        if dependency_pattern is not None:
+            dependencies = "; ".join(dict.fromkeys(match.group(0) for match in dependency_pattern.finditer(dependencies)))
+        else:
+            dependencies = "; ".join(k for k in re.split(r"[;,\s]+", dependencies) if k)
+        result.add("task_state", {**base, "key": key[:KEY_LENGTH], "title": cell(row, "title")[:300], "owner_raw": cell(row, "owner")[:120],
                                   "gate_key": ";".join(gates), "wbs_gates": source_gates, "start": dates["start"], "finish": dates["finish"], "status": status,
-                                  "remaining": cell(row, "remaining")[:30], "depends_on": "; ".join(k for k in re.split(r"[;,\s]+", cell(row, "depends_on")) if k),
+                                  "remaining": cell(row, "remaining")[:30], "depends_on": dependencies,
                                   **file_ref(source_id, commit, path, number)})
     return result
 
