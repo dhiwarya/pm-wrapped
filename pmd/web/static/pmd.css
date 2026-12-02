@@ -558,6 +558,13 @@ dialog::backdrop { background: #0006; }
 .person-list { padding-block: 6px; border-top: 1px solid var(--hair); }
 .person-list .person-pull { display: block; }
 .person-edit-summary > :first-child { flex: 1 1 160px; }
+.duplicate-suggestions { margin-bottom: 16px; }
+.person-merge-form { border-top: 1px solid var(--hair); }
+.merge-sheet { max-width: 760px; margin-inline: auto; border-radius: var(--radius); }
+.merge-people { margin-bottom: 18px; }
+.merge-people h3 { margin: 0; overflow-wrap: anywhere; }
+.merge-people h4 { margin: 12px 0 4px; }
+.merge-people .chip { display: inline-block; overflow-wrap: anywhere; white-space: normal; }
 .name-row { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; align-items: center; gap: 8px; }
 .name-row small { display: block; color: var(--ink-2); font-weight: 400; }
 .pick { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; cursor: pointer; }

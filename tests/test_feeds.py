@@ -480,7 +480,7 @@ def test_migration_marks_existing_digest_snapshots_daily():
                      (records.stamp(WED), records.stamp(WED)))
         conn.execute("INSERT INTO digest(snapshot_id, day, text, cards) VALUES (2, ?, 'Invented', '[]')",
                      (WED.date().isoformat(),))
-        assert db.migrate(conn) == [7, 8, 9, 10]
+        assert db.migrate(conn) == [7, 8, 9, 10, 11]
         assert [r[0] for r in conn.execute("SELECT feed FROM run ORDER BY id")] == ["BASELINE", "BASELINE"]
         assert [r[0] for r in conn.execute("SELECT daily FROM snapshot ORDER BY id")] == [0, 1]
 

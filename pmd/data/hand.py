@@ -9,7 +9,9 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from collections import Counter, defaultdict
 from datetime import date
+from itertools import combinations
 
 from ..adapters.wbs import is_wbs_path
 
@@ -218,7 +220,7 @@ def get_project(conn: sqlite3.Connection, key: str) -> sqlite3.Row | None:
 
 
 def _new_id(conn, table):
-    # An archived source or project ID remains a citation in historical records.
+    # Deleted IDs still identify the original rows in historical records.
     return conn.execute(f"SELECT max(coalesce((SELECT max(id) FROM {table}), 0), "
                         "coalesce((SELECT max(row_id) FROM hand_change_log WHERE table_name = ?), 0)) + 1", (table,)).fetchone()[0]
 
@@ -571,7 +573,9 @@ def _person_id(conn: sqlite3.Connection, name: object) -> int | None:
     row = conn.execute("SELECT id FROM person WHERE display_name = ? COLLATE NOCASE", (text,)).fetchone()
     if row:
         return int(row["id"])
-    return int(conn.execute("INSERT INTO person(display_name) VALUES (?)", (text,)).lastrowid)
+    pid = _new_id(conn, "person")
+    conn.execute("INSERT INTO person(id, display_name) VALUES (?, ?)", (pid, text))
+    return pid
 
 
 def add_person(conn: sqlite3.Connection, name: object) -> int:
@@ -579,7 +583,9 @@ def add_person(conn: sqlite3.Connection, name: object) -> int:
     with transaction(conn):
         if conn.execute("SELECT 1 FROM person WHERE display_name = ? COLLATE NOCASE", (text,)).fetchone():
             raise InputError(f"{text} is in the list already.")
-        return int(conn.execute("INSERT INTO person(display_name) VALUES (?)", (text,)).lastrowid)
+        pid = _new_id(conn, "person")
+        conn.execute("INSERT INTO person(id, display_name) VALUES (?, ?)", (pid, text))
+        return pid
 
 
 def rename_person(conn: sqlite3.Connection, person_id: int, name: object) -> None:
@@ -609,6 +615,159 @@ def set_github_login(conn: sqlite3.Connection, person_id: int, login: str) -> No
         if value:
             conn.execute("INSERT INTO person_alias(person_id, kind, value) VALUES (?, 'GITHUB', ?) "
                          "ON CONFLICT(kind, value) DO NOTHING", (person_id, value))
+
+
+_PERSON_REFERENCES = {
+    "project": "owner_person_id",
+    "hand_task": "owner_person_id",
+    "unit_state": "lead_person_id",
+    "task_state": "owner_person_id",
+    "pr_state": "author_person_id",
+    "review_state": "reviewer_person_id",
+    "blocker": "person_id",
+    "work_item": "turn_person_id",
+    "work_event": "actor_person_id",
+}
+_GLOBAL_OWNER = "key = 'owner_person_id' AND CAST(? AS INTEGER) = +value"
+# My Work caches copies of review_state rows in the reviewers array.
+_WORK_REVIEWERS = """FROM work_item w, json_tree(
+    CASE WHEN json_valid(w.details) THEN w.details END, '$.reviewers') j
+    WHERE j.key = 'reviewer_person_id' AND j.type = 'integer'"""
+
+
+def _alias_key(alias):
+    value = normalize_github(alias["value"]) if alias["kind"] == "GITHUB" else alias["value"]
+    return alias["kind"], value.casefold()
+
+
+def _merge_people(conn: sqlite3.Connection, keep_id: int, remove_id: int, *, apply: bool) -> dict:
+    if keep_id == remove_id:
+        raise InputError("Choose two different people.")
+    names = dict(conn.execute("SELECT id, display_name FROM person WHERE id IN (?, ?)", (keep_id, remove_id)))
+    if len(names) != 2:
+        raise InputError("One of these people no longer exists.")
+
+    aliases = defaultdict(list)
+    for alias in conn.execute("SELECT * FROM person_alias WHERE person_id IN (?, ?) ORDER BY id", (keep_id, remove_id)):
+        aliases[alias["person_id"]].append(alias)
+    kept_logins, removed_logins = (
+        [normalize_github(a["value"]) for a in aliases[pid] if a["kind"] == "GITHUB"]
+        for pid in (keep_id, remove_id)
+    )
+    for a in kept_logins:
+        for b in removed_logins:
+            if a.casefold() != b.casefold():
+                raise InputError(f"Both have a GitHub username ({a}, {b}). Clear one first.")
+
+    alias_keys = {_alias_key(a) for a in aliases[keep_id]}
+    moved = []
+    for alias in aliases[remove_id]:
+        key = _alias_key(alias)
+        if key not in alias_keys:
+            moved.append((keep_id, alias["id"]))
+            alias_keys.add(key)
+
+    removed_name = names[remove_id]
+    add_name = removed_name.casefold() != names[keep_id].casefold() and not any(
+        row[0].strip().casefold() == removed_name.casefold()
+        for row in conn.execute("SELECT value FROM person_alias")
+    )
+    memberships = conn.execute("SELECT count(*) FROM project_person WHERE person_id = ?", (remove_id,)).fetchone()[0]
+    references = {}
+    for table, column in _PERSON_REFERENCES.items():
+        if apply:
+            references[table] = conn.execute(f"UPDATE {table} SET {column} = ? WHERE {column} = ?",
+                                             (keep_id, remove_id)).rowcount
+        else:
+            references[table] = conn.execute(f"SELECT count(*) FROM {table} WHERE {column} = ?",
+                                             (remove_id,)).fetchone()[0]
+    reviewers = conn.execute(f"SELECT j.fullkey, w.id {_WORK_REVIEWERS} AND j.atom = ?", (remove_id,)).fetchall()
+    references["work_item"] += len(reviewers)
+    if apply:
+        references["setting"] = conn.execute(f"UPDATE setting SET value = ? WHERE {_GLOBAL_OWNER}",
+                                              (str(keep_id), remove_id)).rowcount
+        conn.executemany("UPDATE work_item SET details = json_set(details, ?, ?) WHERE id = ?",
+                         [(path, keep_id, item_id) for path, item_id in reviewers])
+        conn.executemany("UPDATE person_alias SET person_id = ? WHERE id = ?", moved)
+        if add_name:
+            conn.execute("INSERT INTO person_alias(person_id, kind, value) VALUES (?, 'DOC', ?)", (keep_id, removed_name))
+        conn.execute("""INSERT INTO project_person(project_id, person_id, role)
+            SELECT project_id, ?, role FROM project_person WHERE person_id = ?
+            ON CONFLICT(project_id, person_id) DO UPDATE SET role = excluded.role
+            WHERE project_person.role = '' AND excluded.role <> ''""", (keep_id, remove_id))
+        conn.execute("DELETE FROM person WHERE id = ?", (remove_id,))
+    else:
+        references["setting"] = conn.execute(f"SELECT count(*) FROM setting WHERE {_GLOBAL_OWNER}", (remove_id,)).fetchone()[0]
+    return {"aliases_moved": len(moved), "name_saved_as_alias": add_name, "memberships": memberships, "references": references}
+
+
+def merge_people(conn: sqlite3.Connection, keep_id: int, remove_id: int) -> dict:
+    with transaction(conn):
+        return _merge_people(conn, keep_id, remove_id, apply=True)
+
+
+def merge_preview(conn: sqlite3.Connection, keep_id: int, remove_id: int) -> dict | str:
+    try:
+        return _merge_people(conn, keep_id, remove_id, apply=False)
+    except InputError as exc:
+        return str(exc)
+
+
+def dismiss_duplicates(conn: sqlite3.Connection, person_ids: list[int]) -> None:
+    ids = sorted(set(person_ids))
+    if len(ids) < 2:
+        raise InputError("Choose at least two people.")
+    with transaction(conn):
+        for pid in ids:
+            _one(conn, "SELECT id FROM person WHERE id = ?", (pid,))
+        conn.executemany("INSERT INTO person_not_duplicate(a, b) VALUES (?, ?) ON CONFLICT(a, b) DO NOTHING",
+                         combinations(ids, 2))
+
+
+def suggest_duplicates(conn: sqlite3.Connection) -> list[dict]:
+    people = {row["id"]: dict(row) for row in conn.execute(_PERSON_WITH_GITHUB + " FROM person p")}
+    names = defaultdict(set)
+    for pid, person in people.items():
+        names[pid].add(person["display_name"])
+    for row in conn.execute("SELECT person_id, value FROM person_alias WHERE kind IN ('GIT', 'DOC', 'WBS')"):
+        names[row["person_id"]].add(row["value"])
+
+    by_token = defaultdict(set)
+    separators = str.maketrans("._-", "   ")
+    for pid, values in names.items():
+        for value in values:
+            for token in value.lower().partition("@")[0].translate(separators).split():
+                if len(token) >= 3 and token.isalpha():
+                    by_token[token].add(pid)
+
+    dismissed = {tuple(row) for row in conn.execute("SELECT a, b FROM person_not_duplicate")}
+    groups = set()
+    for ids in by_token.values():
+        remaining = set(combinations(sorted(ids), 2)) - dismissed
+        while remaining:
+            # A group shares a token, and every pair in it must still be eligible.
+            group = set(min(remaining))
+            for pid in sorted(ids - group):
+                if all(tuple(sorted((pid, member))) not in dismissed for member in group):
+                    group.add(pid)
+            groups.add(frozenset(group))
+            remaining.difference_update(combinations(sorted(group), 2))
+    if not groups:
+        return []
+
+    counts = Counter(row[0] for row in conn.execute("SELECT p.id FROM setting s JOIN person p ON p.id = s.value "
+                                                  "WHERE s.key = 'owner_person_id'"))
+    counts.update(row[0] for row in conn.execute(f"SELECT j.atom {_WORK_REVIEWERS}"))
+    for table, column in {**_PERSON_REFERENCES, "person_alias": "person_id", "project_person": "person_id"}.items():
+        counts.update(dict(conn.execute(f"SELECT {column}, count(*) FROM {table} WHERE {column} IS NOT NULL GROUP BY {column}")))
+
+    result = []
+    for group in sorted(groups, key=lambda ids: sorted(ids)):
+        if any(group < other for other in groups):
+            continue
+        keep = min(group, key=lambda pid: (not people[pid]["github_login"], -counts[pid], pid))
+        result.append({"keep": people[keep], "remove": [people[pid] for pid in sorted(group - {keep})]})
+    return result
 
 
 # ---------------------------------------------------------------- hand tasks

@@ -10,6 +10,17 @@ from ..rules.workdays import is_working_day, working_days_between
 from . import present
 
 
+def merge_review(conn, keep_id, remove_id):
+    preview = hand.merge_preview(conn, keep_id, remove_id)
+    selected = {p["id"]: dict(p, aliases=[]) for p in hand.people_with_projects(conn) if p["id"] in (keep_id, remove_id)}
+    for row in conn.execute("SELECT person_id, kind, value FROM person_alias WHERE person_id IN (?, ?) "
+                            "ORDER BY kind, value COLLATE NOCASE, id", (keep_id, remove_id)):
+        selected[row["person_id"]]["aliases"].append(row)
+    return {"kept": selected.get(keep_id), "removed": selected.get(remove_id),
+            "preview": preview if isinstance(preview, dict) else None,
+            "merge_error": preview if isinstance(preview, str) else ""}
+
+
 def _due_through(day, holidays):
     count = 0
     while count < 5:

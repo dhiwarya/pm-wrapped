@@ -24,8 +24,27 @@
     <p class="hint">Holidays only change the count of working days. Each project can add its own on its Holidays tab.</p>
   </div>
 
-  <section class="s12">
+  <section class="s12" id="people">
     <h2 class="section-title">People</h2>
+    {% if possible_duplicates %}
+    <section class="duplicate-suggestions" aria-labelledby="duplicates-title">
+      <h3 class="section-title" id="duplicates-title">Possible duplicates</h3>
+      <ul class="group list-rows">
+        {% for group in possible_duplicates %}
+        <li>
+          <span>{{ group.remove|map(attribute="display_name")|join(", ") }} look{% if group.remove|length == 1 %}s{% endif %} like <strong>{{ group.keep.display_name }}</strong>{% if group.keep.github_login %} (@{{ group.keep.github_login }}){% endif %}</span>
+          <div class="row">
+            <a class="btn" href="{{ with_query('/settings/people/merge', keep=group.keep.id, remove=group.remove[0].id) }}">Review</a>
+            <form method="post" action="/settings/people/not-duplicate" data-inline>
+              <input type="hidden" name="people" value="{{ group.keep.id }},{{ group.remove|map(attribute='id')|join(',') }}">
+              <button class="btn plain" type="submit">Not the same</button>
+            </form>
+          </div>
+        </li>
+        {% endfor %}
+      </ul>
+    </section>
+    {% endif %}
     <ul class="group people-settings">
       {% for person in people %}<li id="person-{{ person.id }}">
         <details>
@@ -38,6 +57,19 @@
             <div class="field"><label for="pg{{ person.id }}">GitHub username</label><input id="pg{{ person.id }}" name="github_login" value="{{ person.github_login }}" maxlength="40"></div>
             <div class="row-end"><button class="btn primary" type="submit">Save</button></div>
           </form>
+          {% if people|length > 1 %}
+          <form class="settings-form person-merge-form" method="get" action="/settings/people/merge">
+            <input type="hidden" name="remove" value="{{ person.id }}">
+            <div class="field">
+              <label for="merge-{{ person.id }}">Merge into…</label>
+              <select name="keep" id="merge-{{ person.id }}" required>
+                <option value="">Choose a person</option>
+                {% for other in people if other.id != person.id %}<option value="{{ other.id }}">{{ other.display_name }}</option>{% endfor %}
+              </select>
+            </div>
+            <div class="row-end"><button class="btn" type="submit">Review merge</button></div>
+          </form>
+          {% endif %}
         </details>
       </li>{% endfor %}
       <li><details>

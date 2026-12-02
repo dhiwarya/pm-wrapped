@@ -23,6 +23,7 @@ HAND_TABLES = (
     "setting",
     "source",
     "person_alias",
+    "person_not_duplicate",
     "evidence_link",
     "onboarding_decision",
     "source_agent",

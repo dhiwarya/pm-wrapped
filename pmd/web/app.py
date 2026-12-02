@@ -499,6 +499,7 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
             "host_zone": datetime.now().astimezone().tzname(),
             "holidays": hand.list_holidays(conn),
             "people": hand.people_with_projects(conn),
+            "possible_duplicates": hand.suggest_duplicates(conn),
             "archived": hand.list_projects(conn, ("ARCHIVED",)),
             "today": present.full_date(present.today(conn, app.state.now())),
             "run_time": hand.get_setting(conn, "run_time", "07:00"),
@@ -831,6 +832,38 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
             return "Person added."
 
         return await act(request, "/settings/general", do)
+
+    @app.get("/settings/people/merge", response_class=HTMLResponse)
+    def person_merge_review(request: Request, keep: str = "", remove: str = "",
+                            conn: sqlite3.Connection = Depends(get_conn)):
+        ctx = {}
+        try:
+            keep_id, remove_id = selection.identifier(keep), selection.identifier(remove)
+            ctx = people.merge_review(conn, keep_id, remove_id)
+        except InputError as exc:
+            ctx["merge_error"] = str(exc)
+        return render(request, "people_merge.html", ctx, nav="settings", conn=conn)
+
+    @app.post("/settings/people/merge")
+    async def person_merge(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
+        def do(f):
+            keep, remove = selection.identifier(f.get("keep")), selection.identifier(f.get("remove"))
+            with db.transaction(conn):
+                names = dict(conn.execute("SELECT id, display_name FROM person WHERE id IN (?, ?)", (keep, remove)))
+                counts = hand.merge_people(conn, keep, remove)
+            total = sum(counts["references"].values())
+            return f"Merged {names[remove]} into {names[keep]} · {total} references updated.", "/settings/general#people"
+
+        return await act(request, "/settings/general#people", do)
+
+    @app.post("/settings/people/not-duplicate")
+    async def person_not_duplicate(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
+        def do(f):
+            ids = [selection.identifier(pid) for pid in str(f.get("people", "")).split(",")]
+            hand.dismiss_duplicates(conn, ids)
+            return "Duplicate suggestion dismissed."
+
+        return await act(request, "/settings/general#people", do)
 
     @app.post("/settings/people/{pid}")
     async def person_save(request: Request, pid: int, conn: sqlite3.Connection = Depends(get_conn)):

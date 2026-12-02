@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% block title %}Merge people · pm·dash{% endblock %}
+{% block main %}
+<section class="merge-sheet glass dlg" aria-labelledby="merge-title">
+  <div class="vhead"><h1 id="merge-title">Merge people</h1></div>
+  {% if kept and removed and kept.id != removed.id %}
+  <h2 class="section-title" id="merge-keep">Keep</h2>
+  <nav class="seg glass" aria-labelledby="merge-keep">
+    <a href="{{ with_query('/settings/people/merge', keep=kept.id, remove=removed.id) }}" aria-current="page">{{ kept.display_name }}</a>
+    <a href="{{ with_query('/settings/people/merge', keep=removed.id, remove=kept.id) }}">{{ removed.display_name }}</a>
+  </nav>
+  <div class="grid2 merge-people">
+    {% for person, action in ((kept, "Keep"), (removed, "Remove")) %}
+    <section class="card">
+      <h3>{{ person.display_name }}</h3>
+      <span class="d">{{ action }}{% if person.github_login %} · @{{ person.github_login }}{% else %} · No GitHub username{% endif %}</span>
+      <h4 class="section-title">Aliases</h4>
+      <div class="tagrow">
+        {% for alias in person.aliases %}<span class="chip"><i>{{ alias.kind }}</i> {{ alias.value }}</span>
+        {% else %}<span class="muted">None</span>{% endfor %}
+      </div>
+      <h4 class="section-title">Projects</h4>
+      <div class="tagrow">
+        {% for project in person.projects %}<span class="chip">{{ project }}</span>
+        {% else %}<span class="muted">None</span>{% endfor %}
+      </div>
+    </section>
+    {% endfor %}
+  </div>
+  {% endif %}
+  {% if merge_error %}
+  <p class="dialog-feedback error" role="alert">{{ merge_error }}</p>
+  {% endif %}
+  {% if preview %}
+  {% set labels = dict(project="Project owners", setting="Default My Work owner", hand_task="Hand tasks", unit_state="Snapshot units", task_state="Snapshot tasks", pr_state="Snapshot pull requests", review_state="Snapshot reviews", blocker="Snapshot blockers", work_item="My Work items", work_event="My Work events") %}
+  <h2 class="section-title">Merge preview</h2>
+  <ul class="group list-rows">
+    <li>Aliases moved <b class="num">{{ preview.aliases_moved }}</b></li>
+    {% if preview.name_saved_as_alias %}<li>Display name saved as an alias <b class="num">1</b></li>{% endif %}
+    <li>Project memberships combined <b class="num">{{ preview.memberships }}</b></li>
+    {% for table, count in preview.references.items() if count %}<li>{{ labels[table] }} <b class="num">{{ count }}</b></li>{% endfor %}
+  </ul>
+  <p class="hint">This can't be undone. PM Dash keeps a daily backup.</p>
+  <form class="row-end" method="post" action="/settings/people/merge">
+    <input type="hidden" name="keep" value="{{ kept.id }}">
+    <input type="hidden" name="remove" value="{{ removed.id }}">
+    <a class="btn" href="/settings/general#people">Cancel</a>
+    <button class="btn destructive" type="submit">Merge</button>
+  </form>
+  {% else %}
+  <div class="row-end"><a class="btn" href="/settings/general#people">Cancel</a></div>
+  {% endif %}
+</section>
+{% endblock %}
