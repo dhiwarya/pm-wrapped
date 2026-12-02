@@ -1,10 +1,6 @@
 {% extends "base.html" %}
+{% from "_ui.html" import empty_state %}
 {% block title %}Not found · pm·dash{% endblock %}
 {% block main %}
-<section class="tile t-night empty">
-  <div class="eyebrow">404</div>
-  <h2>Nothing here.</h2>
-  <p>The project or page does not exist, or it was deleted.</p>
-  <a class="pill" href="{{ with_query('/today', p=scope_key) }}">Back to Today</a>
-</section>
+{{ empty_state("Nothing here.", "The project or page may have been removed.", "Back to Today", with_query('/today', p=scope_key), "⌕") }}
 {% endblock %}

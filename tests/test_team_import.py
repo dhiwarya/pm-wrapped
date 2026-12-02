@@ -106,9 +106,10 @@ def test_team_file_upload_and_project_owner_forms(client, conn, monkeypatch):
     overview = client.get("/settings/project?p=TPL").text
     assert "My work tracks" in overview and "Default (Outside fixture)" in overview
     assert 'value="%d" selected' % alex not in overview
-    rejected = post(client, "/p/TPL/my-work", {"owner_person_id": str(outsider)})
-    assert "Choose a person on this project" in rejected.text
-    assert hand.get_project(conn, "TPL")["owner_person_id"] is None
+    outside = post(client, "/p/TPL/my-work", {"owner_person_id": str(outsider)})
+    assert "My work settings saved." in outside.text
+    assert hand.get_project(conn, "TPL")["owner_person_id"] == outsider
+    assert outsider in {member["id"] for member in hand.project_team_details(conn, project)}
 
     selected = post(client, "/p/TPL/my-work", {"owner_person_id": str(alex)})
     assert 'value="%d" selected' % alex in selected.text and "alexchen-example" in selected.text

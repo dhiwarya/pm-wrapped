@@ -4,7 +4,7 @@
 {% block main %}
 <div class="vhead"><h1>Timeline</h1>{% if project %}<p>{{ project.name }} · tasks from WBS.csv, grouped by gate</p>{% endif %}</div>
 {% if not project %}
-<section class="tile t-night empty"><div class="eyebrow">No project</div><h2>Add a project first.</h2><a class="pill" href="/projects/new">Add project</a></section>
+<section class="card empty"><div class="section-title">No project</div><h2>Add a project first.</h2><a class="btn primary" href="/projects/new">Add project</a></section>
 {% else %}
 {% if all_count or projects|length > 1 %}<form class="filters" method="get" action="/timeline">
   {% if not scope %}{% if projects|length > 1 %}<label>Project <select name="project">{% for p in projects %}<option value="{{ p.key }}" {% if p.key == project.key %}selected{% endif %}>{{ p.name }}</option>{% endfor %}</select></label>{% else %}<input type="hidden" name="project" value="{{ project.key }}">{% endif %}{% endif %}
@@ -18,10 +18,10 @@
   <a class="btn" href="{{ with_query('/timeline', p=scope_key, project=project.key if not scope else '', gate=f.gate, owner=f.owner, status=f.status, late=f.late, view='table' if f.view != 'table' else 'chart') }}">{{ "Table view" if f.view != "table" else "Chart view" }}</a>{% endif %}
 </form>{% endif %}
 {% if not all_count %}
-<section class="tile t-surface"><h2>Timeline skipped</h2>
+<section class="card"><h2>Timeline skipped</h2>
 <p>This project has no task rows from WBS.csv in the current snapshot. Add WBS.csv to a linked repository, accept its mapping, then run the project.</p>
 <a href="/p/{{ project.key }}?tab=reading">Check the WBS source and mapping</a></section>
-{% else %}<div class="tile t-night">
+{% else %}<div class="card">
   <div class="chartlg">
     <span><b class="bar-progress"></b>⟳ In progress</span><span><b class="bar-done"></b>✓ Done</span>
     <span><b class="bar-idle"></b>○ Not started</span><span><b class="bar-deferred"></b>◌ Deferred</span>
@@ -31,13 +31,13 @@
   {% if not tasks %}
     <p class="soft">No task matches. Change the filters to see other WBS.csv tasks.</p>
   {% elif f.view == "table" or not svg %}
-  <div class="scroll"><table class="tbl">
-    <thead><tr><th>Key</th><th>Task</th><th>Gate</th><th>Owner</th><th>Start</th><th>Finish</th><th>Status</th><th class="r">Working days late</th><th>Source</th></tr></thead>
-    <tbody>{% for t in tasks %}<tr><td class="num">{{ t.key }}</td><td>{{ t.title }}</td><td>{{ t.gate }}</td><td>{{ t.owner }}</td><td>{{ t.start }}</td><td>{{ t.finish }}</td><td>{{ sticker(TASK_STATUS.get(t.status, TASK_STATUS[""])) }}</td><td class="r num">{{ t.late or "" }}</td>
+  <div class="table-scroll" tabindex="0" role="region" aria-label="Timeline tasks"><table class="table timeline-table">
+    <thead><tr><th>Key</th><th>Task</th><th>Gate</th><th>Owner</th><th>Start</th><th>Finish</th><th>Status</th><th class="numeric">Working days late</th><th>Source</th></tr></thead>
+    <tbody>{% for t in tasks %}<tr><td class="num">{{ t.key }}</td><td>{{ t.title }}</td><td>{{ t.gate }}</td><td>{{ t.owner }}</td><td>{{ t.start }}</td><td>{{ t.finish }}</td><td>{{ sticker(TASK_STATUS.get(t.status, TASK_STATUS[""])) }}</td><td class="numeric">{{ t.late or "" }}</td>
       <td>{{ srclink(src_link(t.row, repos)) }}{% if t.row.carried_over %} · last read{% endif %}</td></tr>{% endfor %}</tbody>
   </table></div>
   {% else %}
-  <div class="scroll">{{ svg|safe }}</div>
+  <div class="table-scroll timeline-scroll" tabindex="0" role="region" aria-label="Timeline chart">{{ svg|safe }}</div>
   {% endif %}
 </div>{% endif %}
 {% endif %}

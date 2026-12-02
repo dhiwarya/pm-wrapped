@@ -1,31 +1,19 @@
 {% from "_ui.html" import srclink %}
-<div class="changes-content">
-{% if digest %}
-<a class="tile t-violet play" href="/story/{{ digest.day }}">
-  <span class="eyebrow">{{ short_date(digest.day) }} story</span>
-  <h2 class="go"><span aria-hidden="true">▶</span> Play story</h2>
-</a>
-<section class="tile t-surface">
-  <h2>{{ short_date(digest.day) }} digest</h2>
-  <pre class="digest-text">{{ digest.text|urlize(rel="noreferrer noopener") }}</pre>
-  {% if days|length > 1 or historical %}<nav class="row" aria-label="Digest history"><a href="/changes">Latest run</a>
-    {% for day in days %}<a href="/changes/{{ day }}"{% if historical and day == digest.day %} aria-current="page"{% endif %}>{{ short_date(day) }}</a>{% endfor %}
-  </nav>{% endif %}
-</section>
-{% else %}
-<p>The weekday digest will appear after the first scheduled run.</p>
-{% endif %}
-<section class="tile t-surface change-list">
-  <h2>{% if historical %}Changes for {{ short_date(digest.day) }}{% else %}Since the last snapshot{% endif %}</h2>
+<section aria-labelledby="snapshot-changes">
+  <h2 class="section-title" id="snapshot-changes">{{ "Recorded changes" if digest else "Since the last snapshot" }}</h2>
   {% for project_id, items in changes|groupby('project_group') %}
-    <h3 id="{{ 'changes-project-' if nav == 'today' else 'project-' }}{{ project_id or 'dashboard' }}">{{ items[0].project }}</h3>
-    <ul class="clist">{% for change in items %}
-      <li><details><summary>{{ change.change|capitalize }} · {{ change.kind|replace('_', ' ') }} · {{ change.subject_key }}</summary>
-        {% if change.old %}<p class="muted">Before</p><pre>{{ change.old|fromjson|tojson(indent=2) }}</pre>{% endif %}
-        {% if change.new %}<p class="muted">After</p><pre>{{ change.new|fromjson|tojson(indent=2) }}</pre>{% endif %}
+  <details class="group change-group" id="project-{{ project_id or 'dashboard' }}">
+    <summary class="row"><strong>{{ items[0].project }}</strong><span class="soft">{{ items|length }} {{ plural(items|length, "change") }}</span></summary>
+    <ul class="group">
+      {% for change in items %}
+      <li class="row"><details>
+        <summary>{{ change.change|capitalize }} · {{ change.kind|replace('_', ' ') }} · {{ change.subject_key }}</summary>
+        {% if change.old %}<p class="soft">Before</p><pre>{{ change.old|fromjson|tojson(indent=2) }}</pre>{% endif %}
+        {% if change.new %}<p class="soft">After</p><pre>{{ change.new|fromjson|tojson(indent=2) }}</pre>{% endif %}
         {{ srclink(change.src) }}
       </details></li>
-    {% endfor %}</ul>
-  {% else %}<p>No changes recorded.</p>{% endfor %}
+      {% endfor %}
+    </ul>
+  </details>
+  {% else %}<p class="soft">No changes recorded.</p>{% endfor %}
 </section>
-</div>

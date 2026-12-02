@@ -53,15 +53,132 @@
   }
   applyScope();
 
+  const mobile = matchMedia("(max-width: 760px)");
+  const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+  let graphSubmit;
+
   function revealCurrentTab() {
     for (const tab of $$('.seg a[aria-current="page"]')) {
       const bar = tab.parentElement;
-      const right = tab.getBoundingClientRect().right;
-      const edge = bar.getBoundingClientRect().left + bar.clientWidth;
-      if (right > edge) bar.scrollLeft += right - edge + 2;
+      const left = tab.offsetLeft;
+      const right = left + tab.offsetWidth;
+      if (left < bar.scrollLeft) bar.scrollLeft = left - 5;
+      if (right > bar.scrollLeft + bar.clientWidth) bar.scrollLeft = right - bar.clientWidth + 5;
     }
   }
-  revealCurrentTab();
+
+  function moveLens(bar, active) {
+    if (!active?.offsetWidth) return;
+    if (!bar.querySelector(".selection-lens")) {
+      const lens = document.createElement("span");
+      lens.className = "selection-lens";
+      lens.setAttribute("aria-hidden", "true");
+      bar.append(lens);
+    }
+    bar.style.setProperty("--lens-x", active.offsetLeft + "px");
+    bar.style.setProperty("--lens-width", active.offsetWidth + "px");
+    bar.classList.add("has-lens");
+  }
+
+  function syncScroll() {
+    const toolbar = document.getElementById("page-toolbar");
+    toolbar.classList.toggle("is-scrolled", window.scrollY > 4);
+    const title = document.querySelector("main h1");
+    toolbar.classList.toggle("title-scrolled", Boolean(title &&
+      title.getBoundingClientRect().bottom <= toolbar.getBoundingClientRect().bottom));
+  }
+
+  function syncTableEdge(wrapper) {
+    wrapper.toggleAttribute("data-scroll-end", wrapper.scrollLeft + wrapper.clientWidth + 1 < wrapper.scrollWidth);
+  }
+
+  let nextNote = 0;
+  function updateNote(note) {
+    const paragraph = note.querySelector("p");
+    if (!paragraph.offsetWidth) return;
+    const lineHeight = parseFloat(getComputedStyle(paragraph).lineHeight);
+    const clamped = paragraph.scrollHeight > Math.ceil(4 * lineHeight) + 1;
+    note.classList.toggle("is-clamped", clamped);
+    let button = note.querySelector("button");
+    if (clamped && !button) {
+      button = document.createElement("button");
+      button.type = "button";
+      button.className = "btn plain";
+      button.textContent = "More";
+      paragraph.id = "digest-paragraph-" + (++nextNote);
+      button.setAttribute("aria-controls", paragraph.id);
+      button.setAttribute("aria-expanded", "false");
+      note.append(button);
+      button.addEventListener("click", () => {
+        const expanded = note.classList.toggle("is-expanded");
+        button.textContent = expanded ? "Less" : "More";
+        button.setAttribute("aria-expanded", String(expanded));
+        updateNoteLinks(note, paragraph);
+      });
+    }
+    if (button) button.hidden = !clamped;
+    updateNoteLinks(note, paragraph);
+  }
+
+  function updateNoteLinks(note, paragraph) {
+    const clipped = note.classList.contains("is-clamped") && !note.classList.contains("is-expanded");
+    const bottom = paragraph.getBoundingClientRect().bottom;
+    for (const link of $$("a", paragraph)) {
+      if (clipped && link.getBoundingClientRect().top >= bottom) link.tabIndex = -1;
+      else link.removeAttribute("tabindex");
+    }
+  }
+
+  function revealAnchor() {
+    if (!location.hash) return;
+    const target = document.getElementById(location.hash.slice(1));
+    const parent = target?.closest("[data-anchor-disclosure]");
+    if (parent && !parent.open) {
+      parent.open = true;
+      target.scrollIntoView();
+    }
+    if (target?.matches(".change-group")) target.open = true;
+  }
+
+  function responsiveMenus(force = false) {
+    for (const menu of $$("[data-responsive-menu]")) {
+      if (!force && menu.hasAttribute("data-menu-ready")) continue;
+      menu.open = !mobile.matches;
+      menu.toggleAttribute("data-menu-ready", true);
+    }
+  }
+
+  function syncLayout() {
+    revealCurrentTab();
+    syncScroll();
+    for (const bar of $$(".seg,.phone-tabs"))
+      moveLens(bar, bar.querySelector(":scope > [aria-current], :scope > label:has(input:checked)"));
+    $$("[data-expand-note]").forEach(updateNote);
+    $$(".table-scroll").forEach(syncTableEdge);
+  }
+
+  responsiveMenus();
+  revealAnchor();
+  syncLayout();
+  let pendingLayout;
+  function requestLayout() {
+    if (pendingLayout) return;
+    pendingLayout = requestAnimationFrame(() => {
+      pendingLayout = null;
+      syncLayout();
+    });
+  }
+  window.addEventListener("resize", requestLayout);
+  window.addEventListener("scroll", syncScroll, {passive: true});
+  window.addEventListener("hashchange", revealAnchor);
+  mobile.addEventListener("change", () => responsiveMenus(true));
+  document.addEventListener("scroll", event => {
+    if (event.target instanceof Element && event.target.matches(".table-scroll")) syncTableEdge(event.target);
+  }, true);
+  document.addEventListener("pointerdown", event => {
+    const link = event.target.closest(".seg > a,.phone-tabs > a");
+    if (link && event.button === 0) moveLens(link.parentElement, link);
+  });
 
   function toggleProjectMenu(open, focusButton = false) {
     const picker = document.getElementById("project-picker");
@@ -127,6 +244,13 @@
 
   document.addEventListener("change", event => {
     const field = event.target;
+    if (field.form?.hasAttribute("data-auto-submit")) {
+      clearTimeout(graphSubmit);
+      if (field.type === "radio") moveLens(field.closest(".seg"), field.closest("label"));
+      const form = field.form;
+      if (reducedMotion.matches || field.type !== "radio") form.requestSubmit();
+      else graphSubmit = setTimeout(() => form.requestSubmit(), 250);
+    }
     if (field.matches("[data-all]")) {
       picks(field.dataset.all, document.getElementById(field.dataset.group)).forEach(box => { box.checked = field.checked; });
     }
@@ -228,8 +352,10 @@
       window.morphdom(document.getElementById(id), fresh.getElementById(id));
     }
     document.body.dataset.projectScope = fresh.body.dataset.projectScope;
+    document.body.className = fresh.body.className;
     applyScope();
-    revealCurrentTab();
+    responsiveMenus();
+    syncLayout();
     for (const [id, prop, value] of drafts) {
       const field = document.getElementById(id);
       if (field) field[prop] = value;
@@ -314,31 +440,6 @@
     }
   });
   updateSelections();
-  if (document.querySelector(".names-tile") && window.ResizeObserver) {
-    new ResizeObserver(entries => {
-      document.documentElement.style.setProperty("--nav-height", entries[0].target.offsetHeight + "px");
-    }).observe(document.querySelector(".top"));
-  }
-
-  function applyPeopleLayout(layout) {
-    document.documentElement.dataset.peopleLayout = layout;
-    for (const button of $$("[data-people-layout]", document.querySelector("main")))
-      button.setAttribute("aria-pressed", String(button.dataset.peopleLayout === layout));
-  }
-  if (document.getElementById("unmatched-names")) {
-    let layout = "grid";
-    try { if (localStorage.getItem("pmd-people-layout") === "rows") layout = "rows"; } catch {}
-    applyPeopleLayout(layout);
-    document.addEventListener("click", event => {
-      const button = event.target.closest("button[data-people-layout]");
-      if (!button) return;
-      layout = button.dataset.peopleLayout;
-      applyPeopleLayout(layout);
-      try { localStorage.setItem("pmd-people-layout", layout); } catch {}
-    });
-    document.addEventListener("pmd:saved", () => applyPeopleLayout(layout));
-  }
-
   /* dialogs */
   document.addEventListener("click", function (e) {
     var open = e.target.closest("[data-open]");
@@ -358,8 +459,17 @@
   /* close an open popover when another opens */
   document.addEventListener("toggle", function (e) {
     var el = e.target;
-    if (!(el instanceof HTMLDetailsElement) || !el.classList.contains("pop") || !el.open) return;
-    $$("details.pop[open]").forEach(function (d) { if (d !== el) d.open = false; });
+    if (!(el instanceof HTMLDetailsElement)) return;
+    if (el.hasAttribute("data-show-all")) {
+      const summary = el.querySelector("summary");
+      summary.dataset.closedLabel ||= summary.textContent;
+      summary.textContent = el.open ? "Show first 20" : summary.dataset.closedLabel;
+    }
+    if (el.open) requestLayout();
+    if (!el.classList.contains("pop") || !el.open) return;
+    $$("details.pop[open]").forEach(function (d) {
+      if (d !== el && !d.contains(el) && !el.contains(d)) d.open = false;
+    });
   }, true);
 
   /* drop ?msg= / ?err= from the address bar once shown */

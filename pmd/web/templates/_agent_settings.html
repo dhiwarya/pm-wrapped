@@ -1,27 +1,24 @@
 {% from "_ui.html" import sticker %}
-<div class="bento">
+<div class="layout-grid">
   <h2 class="subh s12">Agent mode per source</h2>
   {% for source in agent_sources %}
-  <section class="tile s12">
-    <h2>{{ source.github_repo }}</h2>
-    <p class="hint">{{ source.project }}</p>
-    <form method="post" action="/settings/agent/sources/{{ source.id }}" data-agent-source>
-      <div class="grouped">
-        <label class="grouped-row"><span>Mode</span><select name="mode">{% for mode in ('OFF', 'ASK', 'AUTO') %}<option{% if source.mode == mode %} selected{% endif %}>{{ mode }}</option>{% endfor %}</select></label>
-        <label class="grouped-row"><span>Check command</span><input name="check_command" value="{{ source.check_command }}"></label>
-        <label class="grouped-row"><span>Extra protected paths</span><textarea name="protected_paths" rows="2">{{ source.protected_paths }}</textarea></label>
-        <label class="grouped-row"><span>Branch prefix</span><input name="branch_prefix" value="{{ source.branch_prefix }}" required></label>
-        <label class="grouped-row"><span>Changed lines</span><input type="number" name="max_lines" min="1" max="100000" value="{{ source.max_lines }}" required></label>
-        <label class="grouped-row"><span>Changed files</span><input type="number" name="max_files" min="1" max="10000" value="{{ source.max_files }}" required></label>
-        <label class="grouped-row"><span>Check network</span><input type="checkbox" name="check_network" value="1"{% if source.check_network %} checked{% endif %}></label>
-      </div>
+  <section class="settings-section s12">
+    <h2 class="section-title"><code>{{ source.github_repo }}</code> · {{ source.project }}</h2>
+    <form class="group settings-form" method="post" action="/settings/agent/sources/{{ source.id }}" data-agent-source>
+        <label class="row setting-row"><span>Mode</span><select name="mode">{% for mode in ('OFF', 'ASK', 'AUTO') %}<option{% if source.mode == mode %} selected{% endif %}>{{ mode }}</option>{% endfor %}</select></label>
+        <label class="row setting-row"><span>Check command</span><input name="check_command" value="{{ source.check_command }}"></label>
+        <label class="row setting-row"><span>Extra protected paths</span><textarea name="protected_paths" rows="2">{{ source.protected_paths }}</textarea></label>
+        <label class="row setting-row"><span>Branch prefix</span><input name="branch_prefix" value="{{ source.branch_prefix }}" required></label>
+        <label class="row setting-row"><span>Changed lines</span><input type="number" name="max_lines" min="1" max="100000" value="{{ source.max_lines }}" required></label>
+        <label class="row setting-row"><span>Changed files</span><input type="number" name="max_files" min="1" max="10000" value="{{ source.max_files }}" required></label>
+        <label class="row setting-row"><span>Check network</span><input class="switch" type="checkbox" name="check_network" value="1"{% if source.check_network %} checked{% endif %}></label>
       <div class="row-end"><button type="submit" class="btn primary">Save</button></div>
     </form>
   </section>
-  {% else %}<p class="tile s12">No GitHub sources.</p>{% endfor %}
-  <section class="tile s6">
-    <h2>Limits</h2>
-    <form method="post" action="/settings/agent/limits">
+  {% else %}<p class="card s12">No GitHub sources.</p>{% endfor %}
+  <section class="settings-section s6">
+    <h2 class="section-title">Limits</h2>
+    <form class="group settings-form" method="post" action="/settings/agent/limits">
       <div class="grid2">
         <div class="field"><label for="daily-budget">Daily budget (USD)</label><input id="daily-budget" type="number" name="agent_daily_budget_usd" min="0.01" step="0.01" value="{{ agent_limits.agent_daily_budget_usd }}" required></div>
         <div class="field"><label for="action-budget">Per-action budget (USD)</label><input id="action-budget" type="number" name="agent_action_budget_usd" min="0.01" step="0.01" value="{{ agent_limits.agent_action_budget_usd }}" required></div>
@@ -31,7 +28,7 @@
       <div class="row-end"><button type="submit" class="btn primary">Save limits</button></div>
     </form>
   </section>
-  <section class="tile s6">
+  <section class="card s6">
     <h2>Write token</h2>
     {% set missing = write_token_status == "Missing" %}
     <p>{{ sticker(dict(cls="warn" if missing else "good", icon="!" if missing else "✓", word=write_token_status)) }}</p>

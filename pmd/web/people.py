@@ -33,10 +33,12 @@ def build(conn, now: datetime, scope=None):
     snap_id = snapshot["id"] if snapshot else None
     day, tz = present.today(conn, now), present.zone(conn)
     repos = present.repos_of(conn)
-    people = hand.list_people(conn)
+    people = hand.people_with_projects(conn)
+    threshold = int(hand.get_setting(conn, "review_wait_days", "2") or "2")
     by_name = {p["display_name"].strip().casefold(): p["id"] for p in people}
     aliases = {(r["kind"], r["value"].strip().casefold()): r["person_id"] for r in conn.execute("SELECT * FROM person_alias")}
-    cards = {p["id"]: {"id": p["id"], "name": p["display_name"], "projects": [], "colour": hand.COLOURS[index % len(hand.COLOURS)],
+    cards = {p["id"]: {"id": p["id"], "name": p["display_name"], "github_login": p["github_login"],
+                       "projects": [], "colour": hand.COLOURS[index % len(hand.COLOURS)],
                        "reviews": [], "prs": [], "in_work": [], "late": [], "due": []}
              for index, p in enumerate(people)}
 
@@ -91,6 +93,7 @@ def build(conn, now: datetime, scope=None):
 
     for card in cards.values():
         card["reviews"].sort(key=lambda r: (-(r["age"] if r["age"] is not None else -1), r["started"] or date.max, r["title"]))
+        card["overdue"] = sum(r["age"] is not None and r["age"] >= threshold for r in card["reviews"])
         card["late"].sort(key=lambda t: (-t["late"], t["title"]))
         card["due"].sort(key=lambda t: (t["finish"], t["title"]))
     unmatched = views.unmatched_names(conn, snap_id)

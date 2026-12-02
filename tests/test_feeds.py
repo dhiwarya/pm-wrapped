@@ -152,7 +152,7 @@ def test_start_recovers_all_interrupted_runs_except_held_locks(config, conn, ent
         assert row["ended_at"] == records.stamp(moment)
 
 
-def test_partial_feed_has_warning_and_problems_without_counting_as_failed(client, conn):
+def test_partial_feed_has_warning_and_problem_count_without_counting_as_failed(client, conn):
     finished_run(conn, "DOCS", "OK", NOW - timedelta(minutes=10))
     partial = finished_run(conn, "DOCS", "PARTIAL", NOW)
     problem = "A source could not be read"
@@ -161,9 +161,10 @@ def test_partial_feed_has_warning_and_problems_without_counting_as_failed(client
     finished_run(conn, "PULLS", "FAILED", NOW - timedelta(minutes=5))
     page = client.get("/settings/schedules").text
     assert "1 feed failed" in page
-    feed_row = page.split(f'href="/runs/{partial}"', 1)[1].split("</tr>", 1)[0]
-    assert 'class="sticker warn ' in feed_row and "▲</i>partial" in feed_row
-    assert problem in feed_row
+    feed_row = next(row for row in page.split("</tr>") if f'href="/runs/{partial}"' in row)
+    assert 'class="chip warn"' in feed_row and "▲</i>PARTIAL" in feed_row
+    assert "1 problem" in feed_row and problem not in feed_row
+    assert problem in client.get(f"/runs/{partial}").text
 
 
 def stable(conn, table, snap):
@@ -516,7 +517,7 @@ def test_digest_uses_pull_readiness_from_the_snapshot_it_freezes(config, conn, c
 
     result = controller.feed(config, "digest", trigger="schedule", now=WED + timedelta(minutes=45))
     assert result.result == "OK"
-    assert "Ready to merge · example-fixtures/demo#12 · Ready for the pilot" in client.get("/changes").text
+    assert "Ready to merge · example-fixtures/demo#12 · Ready for the pilot" in client.get(f"/changes/{WED.date()}").text
 
 
 def test_hand_digest_refreshes_the_day_without_replacing_the_saved_digest(config, conn, monkeypatch):

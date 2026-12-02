@@ -1,11 +1,12 @@
 {% extends "base.html" %}
+{% from "_ui.html" import empty_state %}
 {% block title %}Settings · {{ settings_tab|capitalize }} · pm·dash{% endblock %}
 {% block head_extra %}
 {% if settings_tab == "schedules" and (head.running or msg.startswith("Run started.")) %}<meta http-equiv="refresh" content="4">{% endif %}
 {% endblock %}
 {% block main %}
 <div class="vhead"><h1>Settings</h1></div>
-<nav class="seg" aria-label="Settings tabs">
+<nav class="seg glass" aria-label="Settings tabs">
   {% for key, label in (("project", "Project"), ("agent", "Agent"), ("schedules", "Schedules"), ("general", "General")) %}
   <a href="{{ with_query('/settings/' ~ key, p=scope_key) }}"{% if settings_tab == key %} aria-current="page"{% endif %}>{{ label }}</a>
   {% endfor %}
@@ -15,7 +16,7 @@
     {% if show_default %}<p class="settings-note">All projects is selected; showing {{ project.name }}</p>{% endif %}
     {% include "project.html" %}
   {% else %}
-    <section class="tile"><h2>No active projects</h2><p><a href="/projects/new">Add a project</a> to manage its settings.</p></section>
+    {{ empty_state("No active projects", "Add a project to manage its settings.", "Add project", "/projects/new") }}
   {% endif %}
 {% elif settings_tab == "agent" %}
   {% include "_agent_settings.html" %}

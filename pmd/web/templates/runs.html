@@ -1,13 +1,16 @@
 {% extends "base.html" %}
 {% from "_ui.html" import srclink %}
+{% from "_run_history.html" import run_list, limited_list %}
 {% block title %}Runs · pm·dash{% endblock %}
 {% block head_extra %}{% if head and head.running %}<meta http-equiv="refresh" content="4">{% endif %}{% endblock %}
 {% block main %}
 <div class="vhead"><h1>Run {{ selected.id }}</h1><a href="/settings/schedules">All runs</a></div>
-{% include "_run_history.html" %}
+{{ run_list(rows, selected=true) }}
 {% if history %}
-<section class="tile t-surface"><h2>Snapshot {{ history.id }}</h2><h3>Blockers recorded by this run</h3>
-  <ul class="clist">{% for blocker in history.blockers %}<li><span>{{ blocker.project }} · {{ blocker.detail }}</span>{{ srclink(blocker.src) }}</li>{% else %}<li>No blockers recorded.</li>{% endfor %}</ul>
+<section class="card"><h2>Snapshot {{ history.id }}</h2><h3>Blockers recorded by this run</h3>
+  {% call(blockers) limited_list(history.blockers) %}
+  <ul class="group list-rows">{% for blocker in blockers %}<li><span>{{ blocker.project }} · {{ blocker.detail }}</span>{{ srclink(blocker.src) }}</li>{% else %}<li>No blockers recorded.</li>{% endfor %}</ul>
+  {% endcall %}
 </section>
 {% endif %}
 {% endblock %}

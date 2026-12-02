@@ -1,6 +1,20 @@
 {% extends "base.html" %}
-{% from "_ui.html" import srclink %}
+{% from "_ui.html" import srclink, sticker, empty_state %}
 {% block title %}Units · pm·dash{% endblock %}
+{% macro stage_chip(c) -%}
+  {% if c.state == "APPROVED" %}
+    {{ sticker(dict(cls="good", icon="✓", word="Approved"), extra="flag" if c.flag else "", title="Approved · " ~ c.src.label) }}
+  {% elif c.state == "ARTIFACT_PRESENT" %}
+    {% set source_note = "The folders say this stage; the dashboard file says " ~ c.flag.value.dashboard ~ " (" ~ c.flag.value.dashboard_updated[:10] ~ "). " if c.flag else "" %}
+    {{ sticker(dict(cls="work", icon="◐", word="In work"), extra="flag" if c.flag else "", title=source_note ~ "In work · " ~ c.src.label) }}
+  {% else %}{{ sticker(dict(cls="neutral", icon="○", word="Not started")) }}{% endif %}
+{%- endmacro %}
+{% macro plan(r) -%}
+  {% if r.plan and r.plan.total %}<span class="bar" aria-hidden="true"><span style="width:{{ (100 * r.plan.done / r.plan.total)|round|int }}%"></span></span>{{ r.plan.done }} / {{ r.plan.total }}{% else %}<span class="d">No plan yet</span>{% endif %}
+{%- endmacro %}
+{% macro unit_label(r) -%}
+  <span class="unit-label"><strong>{{ r.unit }}</strong>{% if r.status %}<span class="d clamp-two" title="{{ r.status }}">{{ r.status }}</span>{% endif %}</span>
+{%- endmacro %}
 {% block main %}
 <div class="vhead"><h1>Units</h1><p>{% if project %}{{ project.name }} · where each unit is in AI-DLC{% else %}AI-DLC projects only{% endif %}</p>
   <span class="spacer"></span>
@@ -11,42 +25,55 @@
   {% endif %}
 </div>
 {% if not project or not rows %}
-<section class="tile t-night empty"><div class="eyebrow">No units</div><h2>No AI-DLC project has been read yet.</h2>
-  {% if scope %}<p>{{ scope.name }} has no AI-DLC units in the current snapshot. <a href="/settings/project?p={{ scope.key }}&amp;tab=sources">Open project settings</a></p>
-  {% else %}<p>A project shows here when a run finds <code>aidlc-docs/aidlc-state.md</code> in one of its DOCS sources.</p>{% endif %}</section>
+{% if scope %}
+{{ empty_state("No units in this snapshot", scope.name ~ " has no AI-DLC units in the current snapshot.", "Open project settings", with_query('/settings/project', p=scope.key, tab='sources')) }}
 {% else %}
-<div class="kpis">
-  <div class="tile t-violet kpi"><div class="eyebrow">Units</div><div class="v" data-count="{{ rows|length }}">{{ rows|length }}</div><div class="l">read from aidlc-docs</div></div>
-  <div class="tile t-lime kpi"><div class="eyebrow">In design</div><div class="v">{{ counts.design }}</div><div class="l">at least one stage started</div></div>
-  <div class="tile t-pink kpi"><div class="eyebrow">In code</div><div class="v">{{ counts.code }}</div><div class="l">code stage started</div></div>
-  <div class="tile t-butter kpi"><div class="eyebrow">Not started</div><div class="v">{{ counts.none }}</div><div class="l">no stage folder yet</div></div>
+{{ empty_state("No AI-DLC units yet", "Units appear after a run reads AI-DLC stages from a project source.", "Open project settings", "/settings/project") }}
+{% endif %}
+{% else %}
+<div class="card stat-strip">
+  {% for label, value in (("Units", rows|length), ("In design", counts.design), ("In code", counts.code), ("Not started", counts.none)) %}
+  <div class="stat"><b>{{ value }}</b><span>{{ label }}</span></div>
+  {% endfor %}
 </div>
 {% if stale %}
-<div class="tile t-red notice"><span class="ico" aria-hidden="true">!</span><span><b>Stale input.</b> {{ stale.subject_key }} says it was updated on {{ stale.value.updated[:10] }}, but the repository has commits up to {{ stale.value.newest_commit[:10] }}. Cells where it disagrees with the stage folders have a dashed outline. {{ srclink(stale_src) }}</span></div>
+<div class="card notice"><span class="ico" aria-hidden="true">!</span><span><b>Stale input.</b> {{ stale.subject_key }} says it was updated on {{ stale.value.updated[:10] }}, but the repository has commits up to {{ stale.value.newest_commit[:10] }}. Cells where it disagrees with the stage folders have a dashed outline. {{ srclink(stale_src) }}</span></div>
 {% endif %}
-<div class="tile t-night">
-  <div class="chartlg"><span><span class="ucell a sm">✓</span> approved (from the dashboard file)</span><span><span class="ucell w sm">◐</span> in work (stage folder present)</span><span><span class="ucell n sm">·</span> not started</span><span><span class="ucell flag sm">!</span> two sources disagree</span></div>
-  <div class="scroll"><table class="tbl">
-    <thead><tr><th>Unit</th><th>Lead</th>{% for s in stages %}<th class="c">{{ s.label }}</th>{% endfor %}<th class="r">Open PRs</th><th>Plan steps</th><th class="r">Blockers</th></tr></thead>
-    <tbody>
+<div class="card units-card">
+  <div class="chartlg" aria-label="Stage legend">
+    {{ sticker(dict(cls="good", icon="✓", word="Approved"), title="From the dashboard file") }}
+    {{ sticker(dict(cls="work", icon="◐", word="In work"), title="Stage folder present") }}
+    {{ sticker(dict(cls="neutral", icon="○", word="Not started")) }}
+    {{ sticker(dict(cls="warn", icon="!", word="Two sources disagree")) }}
+  </div>
+  <div class="table-scroll units-matrix" tabindex="0" role="region" aria-label="Unit stages">
+    <table class="table units-table"{% if stages|length > 6 %} data-many-stages{% endif %}>
+      <thead><tr><th scope="col">Unit</th><th scope="col" class="lead">Lead</th>{% for s in stages %}<th scope="col" class="stage">{{ s.label }}</th>{% endfor %}<th scope="col" class="numeric unit-prs">Open PRs</th><th scope="col" class="unit-plan">Plan steps</th><th scope="col" class="numeric unit-blockers">Blockers</th></tr></thead>
+      <tbody>
+      {% for r in rows %}
+        <tr>
+          <th scope="row">{{ unit_label(r) }}</th><td class="lead">{{ r.lead }}</td>
+          {% for c in r.cells %}<td class="stage">{{ stage_chip(c) }}</td>{% endfor %}
+          <td class="numeric unit-prs">{{ r.prs or "" }}</td><td class="num unit-plan">{{ plan(r) }}</td>
+          <td class="numeric unit-blockers">{% if r.blockers %}{{ sticker(dict(cls="crit", icon="!", word=r.blockers ~ " " ~ plural(r.blockers, "blocker"))) }}{% endif %}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <div class="group units-list">
     {% for r in rows %}
-      <tr>
-        <td><b>{{ r.unit }}</b>{% if r.status %}<br><span class="d">{{ r.status }}</span>{% endif %}</td>
-        <td>{{ r.lead }}</td>
-        {% for c in r.cells %}
-        <td class="c">
-          {% if c.state == "APPROVED" %}<span class="ucell a{% if c.flag %} flag{% endif %}" title="Approved · {{ c.src.label }}"><i aria-hidden="true">✓</i> Approved</span>
-          {% elif c.state == "ARTIFACT_PRESENT" %}<span class="ucell w{% if c.flag %} flag{% endif %}" title="{% if c.flag %}The folders say this stage; the dashboard file says {{ c.flag.value.dashboard }} ({{ c.flag.value.dashboard_updated[:10] }}). {% endif %}In work · {{ c.src.label }}"><i aria-hidden="true">◐</i> In work</span>
-          {% else %}<span class="ucell n" title="Not started"><i aria-hidden="true">○</i> Not started</span>{% endif %}
-        </td>
-        {% endfor %}
-        <td class="r num">{{ r.prs or "" }}</td>
-        <td class="num">{% if r.plan %}<span class="bar"><span style="width:{{ (100 * r.plan.done / r.plan.total)|round|int }}%"></span></span>{{ r.plan.done }} / {{ r.plan.total }}{% else %}<span class="d">no plan yet</span>{% endif %}</td>
-        <td class="r">{% if r.blockers %}<span class="sticker xs crit"><i aria-hidden="true">!</i>{{ r.blockers }} {{ plural(r.blockers, "blocker") }}</span>{% endif %}</td>
-      </tr>
+    <details>
+      <summary class="row">{{ unit_label(r) }}{% if r.lead %}<span class="d">{{ r.lead }}</span>{% endif %}<span class="chev" aria-hidden="true">›</span></summary>
+      <ul class="group unit-stages">
+        {% for c in r.cells %}<li class="row"><span>{{ stages[loop.index0].label }}</span>{{ stage_chip(c) }}</li>{% endfor %}
+        <li class="row"><span>Open PRs</span><span class="num">{{ r.prs }}</span></li>
+        <li class="row"><span>Plan steps</span><span class="num">{{ plan(r) }}</span></li>
+        <li class="row"><span>Blockers</span><span class="num">{{ r.blockers }}</span></li>
+      </ul>
+    </details>
     {% endfor %}
-    </tbody>
-  </table></div>
+  </div>
 </div>
 {% endif %}
 {% endblock %}

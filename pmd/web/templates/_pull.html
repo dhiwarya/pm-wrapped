@@ -2,21 +2,21 @@
 {% macro details(pr, reviews, url, project="", look=none, reason="") -%}
 <details class="pull-detail{% if look %} pull-row{% endif %}">
   {% if look %}
-  <summary class="lrow">
+  <summary class="row lrow">
     <span class="ic {{ look.cls }}" aria-hidden="true">{{ look.icon }}</span>
-    <span class="t">#{{ pr.number }} {{ pr.title }}</span>
+    <span class="t clamp-two">#{{ pr.number }} {{ pr.title }}</span>
     <span class="r">{{ sticker(look) }}</span>
     <span class="meta">{{ pr.project }} · {{ pr.github_repo }} · {{ "@" ~ pr.author_raw if pr.author_raw else "Unknown author" }}</span>
     <span class="chev" aria-hidden="true">›</span>
   </summary>
   {% else %}
-  <summary><strong>#{{ pr.number }} {{ pr.title }}</strong> <span class="pull-author">{{ "@" ~ pr.author_raw if pr.author_raw else "Unknown author" }}</span></summary>
+  <summary class="row"><strong class="clamp-two">#{{ pr.number }} {{ pr.title }}</strong> <span class="pull-author">{{ "@" ~ pr.author_raw if pr.author_raw else "Unknown author" }}</span></summary>
   {% endif %}
   <div class="pull-body">
   {% if reason %}<p>{{ reason }}</p>{% endif %}
   {% if project %}<div class="muted small">{{ project }}</div>{% endif %}
   <dl class="pull-facts">
-    {% if pr.head or pr.base %}<dt>Branch</dt><dd>{{ pr.head or "Unknown" }} → {{ pr.base or "Unknown" }}</dd>{% endif %}
+    {% if pr.head or pr.base %}<dt>Branch</dt><dd><code>{{ pr.head or "Unknown" }} → {{ pr.base or "Unknown" }}</code></dd>{% endif %}
     <dt>Review</dt><dd>{{ pr.review_state|replace("_", " ")|lower }}</dd>
     <dt>Checks</dt><dd>{{ "Unavailable" if pr.ci_unread else pr.checks_state|lower }}</dd>
     <dt>Merge status</dt><dd>{{ pr.merge_status|replace("_", " ") }}</dd>

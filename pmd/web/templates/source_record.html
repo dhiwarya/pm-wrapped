@@ -2,7 +2,7 @@
 {% from '_ui.html' import srclink %}
 {% block title %}Source · pm·dash{% endblock %}
 {% block main %}
-<section class="tile t-surface">
+<section class="card">
   <h1>Source</h1><p>{{ label }}</p>
   {% if src.label %}<p>{{ srclink(src) }}</p>{% endif %}
   {% if row.src_commit %}<p>Commit <code>{{ row.src_commit }}</code></p>{% endif %}

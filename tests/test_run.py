@@ -181,13 +181,13 @@ def test_github_answers_become_prs_reviews_and_blockers(config, conn, linked, cl
     html = client.get("/today").text
     assert "Ready to merge · 1" in html and "Needs attention · 2" in html
     assert "Fix the failing checks." in html and 'href="https://github.com/acme/widgets/pull/14"' in html
-    assert "runbook 1.003" not in html.split('<section class="tile t-surface pr-summary">', 1)[1].split("</section>", 1)[0]
+    assert "runbook 1.003" not in html.split('<section class="card pr-summary">', 1)[1].split("</section>", 1)[0]
 
     def pull_queue():
         return present.pull_queue(conn, present.header(conn, WED))
 
     assert feed(config, "digest", trigger="SCHEDULE", now=WED).result == "OK"
-    digest = client.get("/changes").text
+    digest = client.get(f"/changes/{WED.date()}").text
     assert "Ready to merge · acme/widgets#14 · Pilot notes" in digest
     assert "Needs attention · acme/widgets#12" in digest
     credential = None

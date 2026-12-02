@@ -4,10 +4,10 @@
 {% from "_team.html" import field as team_field %}
 <div class="vhead">
   <h1>{{ p.name }}</h1>
-  <div class="tagrow"><span class="tag">{{ p.key }}</span><span class="tag">{{ "linked" if sources else "manual" }}</span>{% if p.state != "ACTIVE" %}<span class="tag">{{ p.state|lower }}</span>{% endif %}</div>
+  <div class="tagrow"><span class="chip neutral"><i aria-hidden="true">◌</i>{{ p.key }}</span><span class="chip neutral"><i aria-hidden="true">◌</i>{{ "linked" if sources else "manual" }}</span>{% if p.state != "ACTIVE" %}<span class="chip neutral"><i aria-hidden="true">◌</i>{{ p.state|lower }}</span>{% endif %}</div>
   {% if open_proposals %}<a class="btn primary" href="/p/{{ p.key }}/onboarding">{{ open_proposals }} setup {{ plural(open_proposals, "proposal") }} to review →</a>{% endif %}
 </div>
-<nav class="seg" aria-label="Project">
+<nav class="seg glass" aria-label="Project">
   {% for t, label in (("overview", "Overview"), ("gates", "Gates and evidence"), ("tasks", "Tasks"), ("sources", "Sources"), ("reading", "Reading"), ("holidays", "Holidays")) %}
   <a href="{{ with_query(request.url.path, tab=t, p=scope_key) }}" {% if tab == t %}aria-current="page"{% endif %}>{{ label }}{% if t == "tasks" and late_count %} <span class="count">{{ late_count }} late</span>{% endif %}</a>
   {% endfor %}
@@ -15,31 +15,31 @@
 
 {# ================================================================ overview #}
 {% if tab == "overview" %}
-<div class="bento">
-  <section class="tile t-surface s12" id="my-work">
-    <h2>My work</h2>
-    <form method="post" action="/p/{{ p.key }}/my-work" data-my-work-settings>
+<div class="layout-grid">
+  <section class="settings-section s12" id="my-work">
+    <h2 class="section-title">My work</h2>
+    <form class="group settings-form" method="post" action="/p/{{ p.key }}/my-work" data-my-work-settings>
       <input type="hidden" name="person_id" value="{{ work_owner.id if work_owner else '' }}">
-      <div class="grouped">
-        <label class="grouped-row"><span>My work tracks</span>
+        <label class="row setting-row"><span>My work tracks</span>
           <select name="owner_person_id" id="project-owner">
             <option value="" data-person="{{ default_owner.id if default_owner else '' }}" data-login="{{ default_owner.github_login if default_owner else '' }}"{% if not p.owner_person_id %} selected{% endif %}>Default ({{ default_owner.display_name if default_owner else "no person selected" }})</option>
-            {% if p.owner_person_id and p.owner_person_id not in team|map(attribute='id')|list %}
-              <option value="{{ p.owner_person_id }}" data-person="{{ p.owner_person_id }}" data-login="{{ work_owner.github_login }}" selected disabled>{{ work_owner.display_name }}</option>
-            {% endif %}
             {% for member in team %}<option value="{{ member.id }}"{% if member.id == p.owner_person_id %} selected{% endif %} data-person="{{ member.id }}" data-login="{{ member.github_login }}">{{ member.display_name }}</option>{% endfor %}
+            {% if other_people %}
+            <optgroup label="Other people">
+              {% for member in other_people %}<option value="{{ member.id }}"{% if member.id == p.owner_person_id %} selected{% endif %} data-person="{{ member.id }}" data-login="{{ member.github_login }}">{{ member.display_name }}</option>{% endfor %}
+            </optgroup>
+            {% endif %}
           </select>
         </label>
-        <label class="grouped-row"><span>GitHub username</span>
+        <label class="row setting-row"><span>GitHub username</span>
           <input id="project-owner-login" name="github_login" value="{{ work_owner.github_login if work_owner else '' }}" maxlength="40"{% if not work_owner %} disabled{% endif %}>
         </label>
-      </div>
-      <p class="hint">Pull requests this GitHub user opened, issues assigned to them and reviews requested from them appear in My work for this project.</p>
       <div class="row-end"><a class="src" href="/settings/project?p={{ p.key }}&amp;tab=sources#project-team">Project team →</a><button class="btn primary" type="submit">Save</button></div>
     </form>
+    <p class="hint">Pull requests this GitHub user opened, issues assigned to them and reviews requested from them appear in My work for this project.</p>
   </section>
-  <div class="tile {{ tile }} s5">
-    <div class="eyebrow">Scope {{ badge("hand") }}</div>
+  <div class="card {{ card }} s5">
+    <div class="section-title">Scope {{ badge("hand") }}</div>
     <p class="scope">{{ p.scope_note or "No scope written yet." }}</p>
     {% if p.description %}<p class="soft">{{ p.description }}</p>{% endif %}
     <dl class="kv">
@@ -48,16 +48,18 @@
       <dt>Colour</dt><dd>{{ COLOUR_WORD[p.colour] }}</dd>
     </dl>
   </div>
-  <form class="tile t-surface s7" method="post" action="/p/{{ p.key }}/edit">
-    <div class="eyebrow">Edit project</div>
-    <input type="hidden" name="back" value="/p/{{ p.key }}">
-    <div class="field"><label for="pn">Name</label><input id="pn" name="name" required maxlength="120" value="{{ p.name }}"></div>
-    <div class="field"><label for="pd">Description</label><textarea id="pd" name="description" rows="2" maxlength="2000">{{ p.description }}</textarea></div>
-    <div class="field"><label for="ps">Scope</label><textarea id="ps" name="scope_note" rows="4" maxlength="4000">{{ p.scope_note }}</textarea></div>
-    <div class="row-end"><button class="btn primary" type="submit">Save</button></div>
-  </form>
-  <div class="tile t-surface s7">
-    <div class="eyebrow">Colour and state</div>
+  <section class="settings-section s7">
+    <h2 class="section-title">Edit project</h2>
+    <form class="group settings-form" method="post" action="/p/{{ p.key }}/edit">
+      <input type="hidden" name="back" value="/p/{{ p.key }}">
+      <div class="field"><label for="pn">Name</label><input id="pn" name="name" required maxlength="120" value="{{ p.name }}"></div>
+      <div class="field"><label for="pd">Description</label><textarea id="pd" name="description" rows="2" maxlength="2000">{{ p.description }}</textarea></div>
+      <div class="field"><label for="ps">Scope</label><textarea id="ps" name="scope_note" rows="4" maxlength="4000">{{ p.scope_note }}</textarea></div>
+      <div class="row-end"><button class="btn primary" type="submit">Save</button></div>
+    </form>
+  </section>
+  <div class="card s7">
+    <div class="section-title">Colour and state</div>
     <form class="inline" method="post" action="/p/{{ p.key }}/colour">
       <input type="hidden" name="back" value="/p/{{ p.key }}">
       <label for="pc">Colour</label>
@@ -73,44 +75,45 @@
     </form>
     <p class="hint">Paused projects stay on Today. Archived projects are hidden and listed in Settings.</p>
   </div>
-  <form class="tile t-red s5" method="post" action="/p/{{ p.key }}/delete" data-confirm="Delete {{ p.name }}, its records and mirrors, and any daily digest that includes it?">
-    <div class="eyebrow">Delete project</div>
-    <p>Removes the project and everything in it. Archive it instead if you may need the record.</p>
-    <input type="hidden" name="back" value="/p/{{ p.key }}">
-    <div class="field"><label for="dk">Type {{ p.key }} to confirm</label><input id="dk" name="confirm_key" autocomplete="off" required></div>
-    <div class="row-end"><button class="pill" type="submit">Delete project</button></div>
-  </form>
+  <section class="settings-section s5">
+    <h2 class="section-title">Delete project</h2>
+    <form class="group settings-form" method="post" action="/p/{{ p.key }}/delete" data-confirm="Delete {{ p.name }}, its records and mirrors, and any daily digest that includes it?">
+      <p>Removes the project and everything in it. Archive it instead if you may need the record.</p>
+      <input type="hidden" name="back" value="/p/{{ p.key }}">
+      <div class="field"><label for="dk">Type {{ p.key }} to confirm</label><input id="dk" name="confirm_key" autocomplete="off" required></div>
+      <div class="row-end"><button class="btn primary" type="submit">Delete project</button></div>
+    </form>
+  </section>
 </div>
 {% endif %}
 
 {# ================================================================ gates #}
 {% if tab == "gates" %}
-<details class="tile t-lime adder" {% if not gates %}open{% endif %}>
-  <summary><span class="eyebrow">Add a gate</span></summary>
+<details class="card adder" {% if not gates %}open{% endif %}>
+  <summary><span class="section-title">Add a gate</span></summary>
   <form class="grid3" method="post" action="/p/{{ p.key }}/gates">
     <input type="hidden" name="back" value="/p/{{ p.key }}?tab=gates">
     <div class="field"><label for="gk">Key</label><input id="gk" name="key" required maxlength="16" placeholder="e.g. G1"></div>
     <div class="field"><label for="gn">Name</label><input id="gn" name="name" required maxlength="120" placeholder="e.g. Step 1 acceptance"></div>
     <div class="field"><label for="gd">Date</label><input id="gd" name="date" type="date" required></div>
     <div class="field span3"><label for="gdesc">Description</label><input id="gdesc" name="description" maxlength="2000"></div>
-    <div class="row-end span3"><button class="pill" type="submit">Add gate</button></div>
+    <div class="row-end span3"><button class="btn primary" type="submit">Add gate</button></div>
   </form>
   <p class="hint">A gate key is never reused in a project, even after the gate is closed.</p>
 </details>
 
 {% if not gates %}<p class="empty-line">No open gates. Add the first one above.</p>{% endif %}
 
-{% for g in gates %}
-<section class="tile t-surface gate" id="g-{{ g.id }}">
-  <div class="gate-head">
-    <div class="gate-key">{{ g.key }}</div>
+{% macro gate_section(g) %}
+<section class="group gate" id="g-{{ g.id }}">
+  <div class="row gate-head">
+    {{ badge(g.key) }}
     <div class="gate-title">
       <h2>{{ g.name }}</h2>
       <div class="muted">{{ g.long }} ·
         {% if g.is_past %}{{ g.past }} {{ plural(g.past, "working day") }} past{% else %}{{ g.left }} {{ plural(g.left, "working day") }} left{% endif %}</div>
     </div>
     <div class="gate-status">
-      <a class="btn sm" href="/p/{{ p.key }}/gates/{{ g.key }}/report.md">Download Markdown report</a>
       {% if g.outcome %}{{ sticker(g.outcome) }}{% else %}{{ sticker(g.status) }}{% if g.needs_call %}{{ proposal_badge(g.proposal) }}{% elif g.confirmation %}<span class="muted small">Confirmed {{ g.confirmed_on }}</span>{% endif %}{% endif %}
       {% if not g.outcome and not g.proposal %}<button class="btn" type="button" data-open="health-{{ g.id }}">{{ "Change health" if g.confirmation else "Set health" }}</button>{% endif %}
     </div>
@@ -121,62 +124,66 @@
 
   <h3 class="sub">Acceptance evidence</h3>
   {% if g.summary.total %}{{ segbar(g.summary) }}<p class="summary">{{ g.summary.line }}</p>{% endif %}
-  <ol class="toplist">
+  <ol class="group toplist">
     {% for it in g["items"] %}
     {% set i = it.row %}
-    <li id="evidence-{{ i.id }}">
-      <span class="rank">{{ "%02d"|format(loop.index) }}</span>
+    <li class="row" id="evidence-{{ i.id }}">
       <span>
-        <span class="state"><b aria-hidden="true">{{ it.look.icon }}</b>{{ it.look.word }}</span><br>
+        {{ sticker(it.look) }}<br>
         <span class="t">{{ i.text }}</span>
         {% if i.note or i.evidence_url %}<br><span class="d">{{ i.note }}{% if i.note and i.evidence_url %} · {% endif %}{% if i.evidence_url %}<a href="{{ i.evidence_url }}" rel="noreferrer noopener" target="_blank">evidence link</a>{% endif %}</span>{% endif %}
         {% if it.reason %}<br><span class="d">run: {{ it.reason }}</span>{% endif %}
-        <span class="links">{% for l in it.links %}<span class="tag">{{ LINK_WORD[l.kind] }} {{ l.value }}<form data-inline method="post" action="/p/{{ p.key }}/links/{{ l.id }}/remove"><button class="x" type="submit" aria-label="Remove link {{ LINK_WORD[l.kind] }} {{ l.value }}">×</button></form></span>{% endfor %}{% if not it.links and not i.hand_state %}<span class="d">no links, so the run cannot follow this item</span>{% endif %}</span>
+        <span class="links">{% for l in it.links %}<span class="chip neutral"><i aria-hidden="true">◌</i>{{ LINK_WORD[l.kind] }} {{ l.value }}<form data-inline method="post" action="/p/{{ p.key }}/links/{{ l.id }}/remove"><button class="btn plain x" type="submit" aria-label="Remove link {{ LINK_WORD[l.kind] }} {{ l.value }}">×</button></form></span>{% endfor %}{% if not it.links and not i.hand_state %}<span class="d">no links, so the run cannot follow this item</span>{% endif %}</span>
       </span>
-      <span class="acts">
+      <div class="acts">
+        {% if not g.outcome and not i.hand_state %}<label class="pick"><input type="checkbox" id="pick-evidence-{{ i.id }}" data-pick="items-{{ g.id }}" value="{{ i.id }}" form="met-{{ i.id }}" aria-label="Select {{ i.text }}"> <span>Select</span></label>{% endif %}
+        <details class="responsive-menu evidence-menu" data-responsive-menu open>
+          <summary class="btn plain" aria-label="Evidence actions">⋯</summary>
+          <div class="menu-content">
         {% if i.hand_state %}
           {{ badge("hand") }}
-          <form data-inline method="post" action="/p/{{ p.key }}/items/{{ i.id }}/state"><input type="hidden" name="state" value=""><button class="btn sm" type="submit">Reopen</button></form>
+          <form data-inline method="post" action="/p/{{ p.key }}/items/{{ i.id }}/state"><input type="hidden" name="state" value=""><button class="btn" type="submit">Reopen</button></form>
         {% else %}
-          {% if not g.outcome %}<label class="pick"><input type="checkbox" id="pick-evidence-{{ i.id }}" data-pick="items-{{ g.id }}" value="{{ i.id }}" form="met-{{ i.id }}" aria-label="Select {{ i.text }}"> Select</label>{% endif %}
-          <details class="pop"><summary class="btn sm primary">Mark met</summary>
+          <details class="pop"><summary class="btn primary">Mark met</summary>
             <form data-inline method="post" action="/p/{{ p.key }}/items/{{ i.id }}/state" id="met-{{ i.id }}">
               <input type="hidden" name="state" value="MET">
               <div class="field"><label for="mu-{{ i.id }}">Evidence link (optional)</label><input id="mu-{{ i.id }}" name="evidence_url" type="url" placeholder="https://"></div>
               <div class="field"><label for="mn-{{ i.id }}">Note (optional)</label><input id="mn-{{ i.id }}" name="note" maxlength="1000"></div>
-              <button class="btn primary sm" type="submit">Mark met</button>
+              <button class="btn primary" type="submit">Mark met</button>
             </form>
           </details>
-          <details class="pop"><summary class="btn sm">Waive</summary>
+          <details class="pop"><summary class="btn">Waive</summary>
             <form data-inline method="post" action="/p/{{ p.key }}/items/{{ i.id }}/state">
               <input type="hidden" name="state" value="WAIVED">
               <div class="field"><label for="wn-{{ i.id }}">Why it no longer applies</label><input id="wn-{{ i.id }}" name="note" required maxlength="1000"></div>
-              <button class="btn sm" type="submit">Waive</button>
+              <button class="btn" type="submit">Waive</button>
             </form>
           </details>
         {% endif %}
-        <details class="pop"><summary class="btn sm" aria-label="More actions for item {{ loop.index }}">⋯</summary>
+        <details class="pop"><summary class="btn" aria-label="More actions for item {{ loop.index }}">⋯</summary>
           <div class="popbody">
             <form method="post" action="/p/{{ p.key }}/items/{{ i.id }}/edit">
               <div class="field"><label for="et-{{ i.id }}">Text</label><input id="et-{{ i.id }}" name="text" value="{{ i.text }}" required maxlength="500"></div>
-              <button class="btn sm" type="submit">Save text</button>
+              <button class="btn" type="submit">Save text</button>
             </form>
             <form data-inline method="post" action="/p/{{ p.key }}/items/{{ i.id }}/links">
               <div class="field"><label for="lk-{{ i.id }}">Link the run follows</label>
                 <select id="lk-{{ i.id }}" name="kind">{% for k, w in LINK_WORD.items() %}<option value="{{ k }}">{{ w }}</option>{% endfor %}</select></div>
               <div class="field"><label for="lv-{{ i.id }}">Value</label><input id="lv-{{ i.id }}" name="value" required maxlength="200" placeholder="e.g. 1.023, 1.0, alpha, 112"></div>
-              <button class="btn sm" type="submit">Add link</button>
+              <button class="btn" type="submit">Add link</button>
             </form>
             <form class="inline" method="post" action="/p/{{ p.key }}/items/{{ i.id }}/move">
-              <button class="btn sm" name="direction" value="up" type="submit" {% if loop.first %}disabled{% endif %}>Move up</button>
-              <button class="btn sm" name="direction" value="down" type="submit" {% if loop.last %}disabled{% endif %}>Move down</button>
+              <button class="btn" name="direction" value="up" type="submit" {% if loop.first %}disabled{% endif %}>Move up</button>
+              <button class="btn" name="direction" value="down" type="submit" {% if loop.last %}disabled{% endif %}>Move down</button>
             </form>
             <form method="post" action="/p/{{ p.key }}/items/{{ i.id }}/remove" data-confirm="{{ 'Close this met item? It stays in the record.' if i.hand_state == 'MET' else 'Remove this item?' }}">
-              <button class="btn sm danger" type="submit">{{ "Close item" if i.hand_state == "MET" else "Remove" }}</button>
+              <button class="btn destructive" type="submit">{{ "Close item" if i.hand_state == "MET" else "Remove" }}</button>
             </form>
           </div>
         </details>
-      </span>
+          </div>
+        </details>
+      </div>
     </li>
     {% endfor %}
   </ol>
@@ -186,8 +193,11 @@
     <button class="btn" type="submit">Add item</button>
   </form>
 
-  <div class="gate-more">
-    <details><summary>Edit gate</summary>
+  <details class="responsive-menu gate-more" data-responsive-menu open>
+    <summary class="btn plain" aria-label="Actions for {{ g.key }}">⋯</summary>
+    <div class="menu-content">
+    <a class="btn plain" href="/p/{{ p.key }}/gates/{{ g.key }}/report.md"><span aria-hidden="true">↓</span> Download Markdown report</a>
+    <details><summary class="btn plain">Edit gate</summary>
       <form class="grid3" method="post" action="/p/{{ p.key }}/gates/{{ g.id }}">
         <div class="field"><label for="en-{{ g.id }}">Name</label><input id="en-{{ g.id }}" name="name" value="{{ g.name }}" required maxlength="120"></div>
         <div class="field"><label for="ed-{{ g.id }}">Date</label><input id="ed-{{ g.id }}" name="date" type="date" value="{{ g.date }}" required></div>
@@ -195,7 +205,7 @@
         <div class="row-end span3"><button class="btn primary" type="submit">Save gate</button></div>
       </form>
     </details>
-    <details><summary>Record outcome</summary>
+    <details><summary class="btn plain">Record outcome</summary>
       <form class="grid3" method="post" action="/p/{{ p.key }}/gates/{{ g.id }}/outcome">
         <div class="field"><label for="oc-{{ g.id }}">Outcome</label>
           <select id="oc-{{ g.id }}" name="outcome">
@@ -210,30 +220,36 @@
       </form>
     </details>
     {% if g.proposal %}
-    <details><summary>Gate health proposal</summary>
+    <details><summary class="btn plain">Gate health proposal</summary>
       {{ proposal_health(p.key, g, "/p/" ~ p.key ~ "?tab=gates#g-" ~ g.id) }}
     </details>
     {% endif %}
     {% if g.history %}
-    <details><summary>Health history ({{ g.history|length }})</summary>
-      <ul class="clist">{% for c in g.history %}<li><span>{{ sticker(STATUS[c.row.value]) }} {{ c.row.note }}</span><span class="muted small">{{ c.when }}</span></li>{% endfor %}</ul>
+    <details><summary class="btn plain">Health history ({{ g.history|length }})</summary>
+      <ul class="group list-rows">{% for c in g.history %}<li><span>{{ sticker(STATUS[c.row.value]) }} {{ c.row.note }}</span><span class="muted small">{{ c.when }}</span></li>{% endfor %}</ul>
     </details>
     {% endif %}
     <form method="post" action="/p/{{ p.key }}/gates/{{ g.id }}/close" data-confirm="Close {{ g.key }}? It is hidden but kept, and its key is never reused.">
-      <button class="btn sm" type="submit">Close gate</button>
+      <button class="btn destructive" type="submit">Close gate</button>
     </form>
-  </div>
+    </div>
+  </details>
 </section>
 {{ health_dialog(p.key, g, "/p/" ~ p.key ~ "?tab=gates#g-" ~ g.id) }}
-{% endfor %}
+{% endmacro %}
 
-{% if closed %}
-<details class="tile t-surface">
-  <summary><span class="eyebrow">Closed gates ({{ closed|length }})</span></summary>
-  <ul class="clist">{% for c in closed %}<li><span><b>{{ c.key }}</b> {{ c.name }}</span><span class="muted small">{{ short_date(c.date) }} · closed {{ c.closed_at[:10] }}</span></li>{% endfor %}</ul>
+{% set earlier = gates|selectattr("is_past")|list %}
+{% for g in gates if not g.is_past %}{{ gate_section(g) }}{% endfor %}
+{% if earlier or closed %}
+<details class="group earlier-gates" data-anchor-disclosure>
+  <summary class="row"><strong>Show {{ earlier|length + closed|length }} earlier {{ plural(earlier|length + closed|length, "gate") }}</strong><span class="chev" aria-hidden="true">›</span></summary>
+  <div>
+    {% for g in earlier %}{{ gate_section(g) }}{% endfor %}
+    {% for c in closed %}<div class="row">{{ badge(c.key) }}<strong>{{ c.name }}</strong><span class="d">{{ short_date(c.date) }} · closed {{ c.closed_at[:10] }}</span></div>{% endfor %}
+  </div>
 </details>
 {% endif %}
-<div class="batch-bar batch-sticky" data-batch-group hidden>
+<div class="batch-bar glass batch-sticky" data-batch-group hidden>
   {% set back = "/p/" ~ p.key ~ "?tab=gates" %}
   {% if gates|selectattr("needs_call")|rejectattr("proposal.value", "equalto", "UNKNOWN")|list %}
     {{ toolbar("health", "/health/confirm-selected", back, "Confirm selected gates", "health", grouped=true) }}
@@ -249,8 +265,8 @@
 <datalist id="people">{% for person in people %}<option value="{{ person.display_name }}">{% endfor %}</datalist>
 <datalist id="gatekeys">{% for g in gates %}<option value="{{ g.key }}">{{ g.name }}</option>{% endfor %}</datalist>
 
-<details class="tile t-lime adder" {% if not tasks %}open{% endif %}>
-  <summary><span class="eyebrow">Add a task</span></summary>
+<details class="card adder" {% if not tasks %}open{% endif %}>
+  <summary><span class="section-title">Add a task</span></summary>
   <form class="grid4" method="post" action="/p/{{ p.key }}/tasks">
     <input type="hidden" name="back" value="/p/{{ p.key }}?tab=tasks">
     <div class="field"><label for="tk">Key</label><input id="tk" name="key" required maxlength="24" placeholder="e.g. 1.023"></div>
@@ -262,12 +278,12 @@
     <div class="field"><label for="tst">Status</label><select id="tst" name="status">{% for s in TASK_STATUSES %}<option value="{{ s }}">{{ TASK_STATUS_WORD[s] }}</option>{% endfor %}</select></div>
     <div class="field"><label for="tdep">Depends on</label><input id="tdep" name="depends_on" maxlength="500" placeholder="task keys, e.g. 1.020; 1.021"></div>
     <div class="field span2"><label for="tn">Note</label><input id="tn" name="note" maxlength="1000"></div>
-    <div class="row-end span4"><button class="pill" type="submit">Add task</button></div>
+    <div class="row-end span4"><button class="btn primary" type="submit">Add task</button></div>
   </form>
 </details>
 
 {% if tasks %}
-<div class="tile t-night tasks">
+<div class="group tasks">
   <div class="task-row head" aria-hidden="true"><span>Key</span><span>Task</span><span>Gate</span><span>Owner</span><span>Finish</span><span>Status</span></div>
   {% for t in tasks %}{% set r = t.row %}
   <details class="task" id="task-{{ r.id }}">
@@ -277,7 +293,7 @@
       <span>{{ r.gate_key or "–" }}</span>
       <span>{{ r.owner or "–" }}</span>
       <span>{{ short_date(r.finish) if r.finish else "–" }}</span>
-      <span>{{ sticker(TASK_STATUS[t.row.status]) }}{% if t.late %} <span class="late">{{ t.late }}d late</span>{% endif %}</span>
+      <span>{{ sticker(TASK_STATUS[t.row.status]) }}{% if t.late %} {{ sticker(dict(cls="crit", icon="!", word=t.late ~ "d late")) }}{% endif %}</span>
     </summary>
     <form class="grid4" method="post" action="/p/{{ p.key }}/tasks/{{ r.id }}">
       <div class="field span4"><label for="et{{ r.id }}">Title</label><input id="et{{ r.id }}" name="title" value="{{ r.title }}" required maxlength="200"></div>
@@ -290,7 +306,7 @@
       <div class="field span2"><label for="en{{ r.id }}">Note</label><input id="en{{ r.id }}" name="note" value="{{ r.note }}" maxlength="1000"></div>
       <div class="row-end span4"><button class="btn primary" type="submit">Save task</button></div>
     </form>
-    <form class="row-end" method="post" action="/p/{{ p.key }}/tasks/{{ r.id }}/remove" data-confirm="Remove task {{ r.key }}?"><button class="btn sm danger" type="submit">Remove task</button></form>
+    <form class="row-end" method="post" action="/p/{{ p.key }}/tasks/{{ r.id }}/remove" data-confirm="Remove task {{ r.key }}?"><button class="btn destructive" type="submit">Remove task</button></form>
   </details>
   {% endfor %}
 </div>
@@ -302,16 +318,16 @@
 
 {# ================================================================ sources #}
 {% if tab == "sources" %}
-<div class="bento">
-  <div class="tile t-surface s7">
-    <div class="eyebrow">Sources {{ badge("hand") }}</div>
+<div class="layout-grid">
+  <div class="card s7">
+    <div class="section-title">Sources {{ badge("hand") }}</div>
     {% if sources %}
-    <ul class="clist sources">
+    <ul class="group list-rows sources">
       {% for s in sources %}{% set r = s.row %}
       <li>
         <details class="grow">
-          <summary><b>{{ r.key }}</b> <span class="tag">{{ r.role|lower }}</span>{% if not r.enabled %} <span class="tag">off</span>{% endif %}<br>
-            <span class="d">{{ r.github_repo or r.git_url }}{% if r.branches %} · {{ r.branches }}{% endif %}</span><br>
+          <summary><b>{{ r.key }}</b> <span class="chip neutral"><i aria-hidden="true">◌</i>{{ r.role|lower }}</span>{% if not r.enabled %} <span class="chip neutral"><i aria-hidden="true">◌</i>off</span>{% endif %}<br>
+            <span class="d"><code>{{ r.github_repo or r.git_url }}</code>{% if r.branches %} · <code>{{ r.branches }}</code>{% endif %}</span><br>
             <span class="d">{% if s.read %}{% if s.read.ok %}last read {{ s.read.commit_sha[:7] }} ({{ s.read_when }}){% else %}last read failed: {{ s.read.error }}{% endif %}{% else %}not read yet{% endif %}</span></summary>
           <form class="grid3" method="post" action="/p/{{ p.key }}/sources/{{ r.id }}">
             <div class="field"><label for="sr{{ r.id }}">Role</label><select id="sr{{ r.id }}" name="role">{% for role in SOURCE_ROLES %}<option {% if role == r.role %}selected{% endif %}>{{ role }}</option>{% endfor %}</select></div>
@@ -319,7 +335,7 @@
             <div class="field"><label for="se{{ r.id }}">Read it</label><select id="se{{ r.id }}" name="enabled"><option value="1" {% if r.enabled %}selected{% endif %}>Yes</option><option value="0" {% if not r.enabled %}selected{% endif %}>No</option></select></div>
             <div class="row-end span3"><button class="btn primary" type="submit">Save source</button></div>
           </form>
-          <form class="row-end" method="post" action="/p/{{ p.key }}/sources/{{ r.id }}/remove" data-confirm="Remove source {{ r.key }} and its local mirror?"><button class="btn sm danger" type="submit">Remove source</button></form>
+          <form class="row-end" method="post" action="/p/{{ p.key }}/sources/{{ r.id }}/remove" data-confirm="Remove source {{ r.key }} and its local mirror?"><button class="btn destructive" type="submit">Remove source</button></form>
         </details>
       </li>
       {% endfor %}
@@ -332,18 +348,18 @@
       <p class="hint">A path must be a git repository on this machine. PM Dash mirrors it and never touches your working copy. DOCS sources are read for AI-DLC documents, the WBS and the dashboard file.</p>
     </form>
   </div>
-  <div class="tile t-lime s5">
-    <div class="eyebrow" id="project-onboarding">Onboarding</div>
-    <h3 class="big-line">Let the agent look for new setup.</h3>
+  <div class="card s5">
+    <div class="section-title" id="project-onboarding">Onboarding</div>
+    <h3>Let the agent look for new setup.</h3>
     <p>It reads the sources and proposes gates, evidence, the WBS.csv mapping and patterns that are not here yet. Nothing is stored until you accept it.</p>
     <form method="post" action="/p/{{ p.key }}/onboard" enctype="multipart/form-data">
       {{ team_field(team) }}
       <div class="row">
         <button class="btn" name="action" value="save-team" type="submit">Save team</button>
-        <button class="pill" type="submit" {% if head and head.running %}disabled{% endif %}>Look for new setup</button>
+        <button class="btn primary" type="submit" {% if head and head.running %}disabled{% endif %}>Look for new setup</button>
       </div>
     </form>
-    {% if onboardings %}<ul class="clist">{% for o in onboardings %}<li><a href="/p/{{ p.key }}/onboarding/{{ o.id }}">Onboarding {{ o.id }}</a><span class="d">{{ o.result|lower }} · {{ o.started_at[:10] }}</span></li>{% endfor %}</ul>{% endif %}
+    {% if onboardings %}<ul class="group list-rows">{% for o in onboardings %}<li><a href="/p/{{ p.key }}/onboarding/{{ o.id }}">Onboarding {{ o.id }}</a><span class="d">{{ o.result|lower }} · {{ o.started_at[:10] }}</span></li>{% endfor %}</ul>{% endif %}
   </div>
 </div>
 {% endif %}
@@ -351,32 +367,34 @@
 {# ================================================================ reading settings #}
 {% if tab == "reading" %}
 {% set st = setting %}
-<form class="tile t-surface" method="post" action="/p/{{ p.key }}/reading">
-  <div class="eyebrow">How the run reads this project {{ badge("hand") }}</div>
-  <div class="grid3">
-    <div class="field"><label for="ws">WBS source</label><select id="ws" name="wbs_source"><option value="">none</option>{% for s in sources %}<option value="{{ s.row.id }}" {% if st.wbs_source_id == s.row.id %}selected{% endif %}>{{ s.row.key }}</option>{% endfor %}</select></div>
-    <div class="field span2"><label for="wp">WBS.csv path</label><input id="wp" name="wbs_path" value="{{ st.wbs_path }}" placeholder="e.g. plan/wbs.csv"></div>
-    <div class="field span3"><label for="wm">WBS column mapping (JSON)</label><textarea id="wm" name="wbs_mapping" rows="8" class="mono">{{ json_pretty(st.wbs_mapping|fromjson) if st.wbs_mapping else "" }}</textarea>
-      <p class="hint">Maps PM Dash fields (key, title, gate, owner, start, finish, status, depends_on, remaining) to the file's column names, plus date_format and the status words. Onboarding proposes it.</p></div>
-    <div class="field"><label for="ds">Dashboard file source</label><select id="ds" name="dashboard_source"><option value="">none</option>{% for s in sources %}<option value="{{ s.row.id }}" {% if st.dashboard_source_id == s.row.id %}selected{% endif %}>{{ s.row.key }}</option>{% endfor %}</select></div>
-    <div class="field span2"><label for="dp">Dashboard file path</label><input id="dp" name="dashboard_path" value="{{ st.dashboard_json_path }}" placeholder="aidlc-docs/construction/dashboard/dashboard-state.json"></div>
-    <div class="field"><label for="bp">Branch-to-unit pattern</label><input id="bp" name="branch_pattern" value="{{ st.branch_unit_pattern }}" placeholder="unit/<unit>; <unit>/<topic>"></div>
-    <div class="field"><label for="tp">Task-key pattern (regular expression)</label><input id="tp" name="task_key_pattern" value="{{ st.task_key_pattern }}" class="mono" placeholder="\b\d\.\d{3}\b"></div>
-    <div class="field"><label for="pr">Prose reading by the model</label><select id="pr" name="prose_reading"><option value="1" {% if st.prose_reading %}selected{% endif %}>On</option><option value="0" {% if not st.prose_reading %}selected{% endif %}>Off: never send this project's text to the model</option></select></div>
-    <p class="hint span3">When prose reading is on, PM Dash sends selected project text to Claude. Codex can receive that text if Claude reaches its usage limit and fallback is enabled.</p>
-  </div>
-  <div class="row-end"><button class="btn primary" type="submit">Save reading settings</button></div>
-</form>
+<section class="settings-section">
+  <h2 class="section-title">How the run reads this project {{ badge("hand") }}</h2>
+  <form class="group settings-form" method="post" action="/p/{{ p.key }}/reading">
+    <div class="grid3">
+      <div class="field"><label for="ws">WBS source</label><select id="ws" name="wbs_source"><option value="">none</option>{% for s in sources %}<option value="{{ s.row.id }}" {% if st.wbs_source_id == s.row.id %}selected{% endif %}>{{ s.row.key }}</option>{% endfor %}</select></div>
+      <div class="field span2"><label for="wp">WBS.csv path</label><input id="wp" name="wbs_path" value="{{ st.wbs_path }}" placeholder="e.g. plan/wbs.csv"></div>
+      <div class="field span3"><label for="wm">WBS column mapping (JSON)</label><textarea id="wm" name="wbs_mapping" rows="8" class="mono">{{ json_pretty(st.wbs_mapping|fromjson) if st.wbs_mapping else "" }}</textarea>
+        <p class="hint">Maps PM Dash fields (key, title, gate, owner, start, finish, status, depends_on, remaining) to the file's column names, plus date_format and the status words. Onboarding proposes it.</p></div>
+      <div class="field"><label for="ds">Dashboard file source</label><select id="ds" name="dashboard_source"><option value="">none</option>{% for s in sources %}<option value="{{ s.row.id }}" {% if st.dashboard_source_id == s.row.id %}selected{% endif %}>{{ s.row.key }}</option>{% endfor %}</select></div>
+      <div class="field span2"><label for="dp">Dashboard file path</label><input id="dp" name="dashboard_path" value="{{ st.dashboard_json_path }}" placeholder="aidlc-docs/construction/dashboard/dashboard-state.json"></div>
+      <div class="field"><label for="bp">Branch-to-unit pattern</label><input id="bp" name="branch_pattern" value="{{ st.branch_unit_pattern }}" placeholder="unit/<unit>; <unit>/<topic>"></div>
+      <div class="field"><label for="tp">Task-key pattern (regular expression)</label><input id="tp" name="task_key_pattern" value="{{ st.task_key_pattern }}" class="mono" placeholder="\b\d\.\d{3}\b"></div>
+      <div class="field"><label for="pr">Prose reading by the model</label><select id="pr" name="prose_reading"><option value="1" {% if st.prose_reading %}selected{% endif %}>On</option><option value="0" {% if not st.prose_reading %}selected{% endif %}>Off: never send this project's text to the model</option></select></div>
+    </div>
+    <div class="row-end"><button class="btn primary" type="submit">Save reading settings</button></div>
+  </form>
+  <p class="hint span3">When prose reading is on, PM Dash sends selected project text to Claude. Codex can receive that text if Claude reaches its usage limit and fallback is enabled.</p>
+</section>
 {% endif %}
 
 {# ================================================================ holidays #}
 {% if tab == "holidays" %}
-<div class="bento">
-  <div class="tile t-surface s7">
-    <div class="eyebrow">Holidays of this project {{ badge("hand") }}</div>
+<div class="layout-grid">
+  <div class="card s7">
+    <div class="section-title">Holidays of this project {{ badge("hand") }}</div>
     {% if holidays %}
-    <ul class="clist">{% for h in holidays %}<li><span><b>{{ short_date(h.date) }}</b> {{ h.date[:4] }} {{ h.label }}</span>
-      <form method="post" action="/p/{{ p.key }}/holidays/{{ h.id }}/remove"><button class="btn sm" type="submit">Remove</button></form></li>{% endfor %}</ul>
+    <ul class="group list-rows">{% for h in holidays %}<li><span><b>{{ short_date(h.date) }}</b> {{ h.date[:4] }} {{ h.label }}</span>
+      <form method="post" action="/p/{{ p.key }}/holidays/{{ h.id }}/remove"><button class="btn" type="submit">Remove</button></form></li>{% endfor %}</ul>
     {% else %}<p class="muted">None. Weekdays count as working days.</p>{% endif %}
     <form class="inline" method="post" action="/p/{{ p.key }}/holidays">
       <label class="sr" for="hd">Date</label><input id="hd" name="date" type="date" required>
@@ -384,10 +402,10 @@
       <button class="btn" type="submit">Add holiday</button>
     </form>
   </div>
-  <div class="tile t-night s5">
-    <div class="eyebrow">Holidays for all projects</div>
+  <div class="card s5">
+    <div class="section-title">Holidays for all projects</div>
     {% if global_holidays %}
-    <ul class="clist">{% for h in global_holidays %}<li><span><b>{{ short_date(h.date) }}</b> {{ h.date[:4] }} {{ h.label }}</span></li>{% endfor %}</ul>
+    <ul class="group list-rows">{% for h in global_holidays %}<li><span><b>{{ short_date(h.date) }}</b> {{ h.date[:4] }} {{ h.label }}</span></li>{% endfor %}</ul>
     {% else %}<p class="soft">None.</p>{% endif %}
     <a class="src" href="/settings/general">Edit in Settings →</a>
   </div>

@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% from "_work.html" import path_to_close, work_badges %}
+{% from "_ui.html" import badge, sticker %}
 {% set pull = item.kind == "PR" %}
 {% block title %}{{ item.ref }} · pm·dash{% endblock %}
 {% block main %}
@@ -9,7 +10,7 @@
   {% if item.url %}<a class="btn" href="{{ item.url }}">Open on GitHub</a>{% endif %}
 </div>
 <div class="tagrow work-item-tags">
-  {{ work_badges(item) }}<span class="tag">Turn · {{ item.turn_label }}</span><span class="tag">Agent {{ item.agent_mode }}</span>
+  {{ work_badges(item) }}<span class="chip neutral"><i aria-hidden="true">◌</i>Turn · {{ item.turn_label }}</span><span class="chip neutral"><i aria-hidden="true">◌</i>Agent {{ item.agent_mode }}</span>
   {% if item.github_state == "OPEN" %}
   <form method="post" action="/work/items/{{ item.id }}/control" class="tagrow">
     <button type="submit" class="btn" name="control" value="{{ 'RESUMED' if item_control.paused else 'PAUSED' }}">{{ 'Resume' if item_control.paused else 'Pause' }}</button>
@@ -17,10 +18,10 @@
   </form>
   {% endif %}
 </div>
-<div class="bento">
+<div class="layout-grid">
   {% for escalation in escalations %}
-  <section class="tile t-pink esc s12" id="escalation-{{ escalation.id }}">
-    <div class="eyebrow">⚑ Open escalation · {{ escalation.kind|lower|replace("_", " ") }}</div>
+  <section class="card esc s12" id="escalation-{{ escalation.id }}">
+    <div class="section-title">⚑ Open escalation · {{ escalation.kind|lower|replace("_", " ") }}</div>
     <h2>{{ escalation.question }}</h2>
     {% if escalation.rule %}<p>{{ escalation.rule }}</p>{% endif %}
     {% if escalation.context %}<details><summary>Context</summary><pre class="esc-ctx">{{ json_pretty(escalation.context) }}</pre>
@@ -32,35 +33,35 @@
       {% if escalation.prepared %}<pre class="esc-ctx">{{ escalation.prepared }}</pre>{% endif %}
       <p>Answer saved. The agent will apply it when it checks this item.</p>
     {% else %}
-    <form method="post" action="/work/escalations/{{ escalation.id }}/answer" class="stack">
+    <form method="post" action="/work/escalations/{{ escalation.id }}/answer" class="group settings-form">
       {% if escalation.prepared %}
         {% if escalation.editable %}
-        <label>{{ "Prepared plan" if escalation.kind == "PLAN" else "Drafted reply" }}<textarea name="draft" rows="{{ 10 if escalation.kind == 'PLAN' else 4 }}" maxlength="16000">{{ escalation.prepared }}</textarea></label>
+        <label class="row setting-row"><span>{{ "Prepared plan" if escalation.kind == "PLAN" else "Drafted reply" }}</span><textarea name="draft" rows="{{ 10 if escalation.kind == 'PLAN' else 4 }}" maxlength="16000">{{ escalation.prepared }}</textarea></label>
         {% else %}<pre class="esc-ctx">{{ escalation.prepared }}</pre>{% endif %}
       {% endif %}
-      <label>Context<textarea name="text" rows="2" maxlength="16000"></textarea></label>
+      <label class="row setting-row"><span>Context</span><textarea name="text" rows="2" maxlength="16000"></textarea></label>
       <div class="tagrow">
       {% for option in escalation.options %}
-        <button class="pill{% if loop.index0 != escalation.recommended %} ghost{% endif %}" type="submit" name="choice" value="{{ option }}">{{ option }}{% if loop.index0 == escalation.recommended %} · Recommended{% endif %}</button>
+        <button class="btn primary{% if loop.index0 != escalation.recommended %} plain{% endif %}" type="submit" name="choice" value="{{ option }}">{{ option }}{% if loop.index0 == escalation.recommended %} · Recommended{% endif %}</button>
       {% endfor %}
-        <button class="pill ghost" type="submit" name="choice" value="TEXT">Do it this way</button>
+        <button class="btn plain" type="submit" name="choice" value="TEXT">Do it this way</button>
       </div>
     </form>
     {% endif %}
   </section>
   {% endfor %}
-  <section class="tile s7">
-    <h2 class="eyebrow">Activity · newest first</h2>
-    <ul class="hist">
+  <section class="card s7">
+    <h2 class="section-title">Timeline</h2>
+    <ul class="group hist">
       {% for entry in activity %}
-      <li>
+      <li class="row">
         <time class="when" datetime="{{ entry.at }}">{{ entry.when }}</time>
         <div>
           <b>{{ entry.label }}</b>{% if entry.actor_raw %} · {{ entry.actor_raw }}{% endif %}
           {% if entry.body %}<div class="work-event-text">{{ entry.body }}</div>{% endif %}
           <div class="row">
-            <span class="own{% if entry.badge == 'agent' %} ag{% endif %}">{{ entry.badge }}</span>
-            {% if entry.result_label %}<span class="tag">{{ entry.result_label }}</span>{% endif %}
+            {{ sticker(dict(cls="work", icon="⟳", word="agent")) if entry.badge == "agent" else badge(entry.badge) }}
+            {% if entry.result_label %}<span class="chip neutral"><i aria-hidden="true">◌</i>{{ entry.result_label }}</span>{% endif %}
             {% if entry.url %}<a class="src" href="{{ entry.url }}">Source</a>{% endif %}
             {% if entry.commit_url %}<a class="src" href="{{ entry.commit_url }}">Commit {{ entry.pushed_sha[:7] }}</a>{% endif %}
             {% for reply in entry.replies %}<a class="src" href="{{ reply }}">Reply</a>{% endfor %}
@@ -73,7 +74,7 @@
             {% if entry.dismissible and item.github_state == "OPEN" %}
             <form method="post" action="/work/items/{{ item.id }}/control">
               <input type="hidden" name="event_id" value="{{ entry.id }}">
-              <button type="submit" class="pill sm ghost" name="control" value="DISMISS_INPUT">Dismiss</button>
+              <button type="submit" class="btn plain" name="control" value="DISMISS_INPUT">Dismiss</button>
             </form>
             {% endif %}
           </div>
@@ -83,8 +84,8 @@
     </ul>
   </section>
   <div class="s5 detail">
-    <section class="tile">
-      <h2 class="eyebrow">Details</h2>
+    <section class="card">
+      <h2 class="section-title">Details</h2>
       <dl class="kv">
         <dt>Project</dt><dd>{{ item.project }}</dd>
         <dt>Repository</dt><dd>{{ item.repository }}</dd>
@@ -103,7 +104,7 @@
         {% else %}
         <dt>Opened by</dt><dd>{{ item.author_raw or "Unknown" }}</dd>
         <dt>Assignee</dt><dd>{{ item.details.get("assignees", ())|join(", ") or "None" }}</dd>
-        <dt>Labels</dt><dd>{% for label in item.details.labels %}<span class="tag">{{ label }}</span> {% else %}None{% endfor %}</dd>
+        <dt>Labels</dt><dd>{% for label in item.details.labels %}<span class="chip neutral"><i aria-hidden="true">◌</i>{{ label }}</span> {% else %}None{% endfor %}</dd>
         <dt>Path to close</dt><dd>{{ path_to_close(item) }}</dd>
         <dt>Closing PR</dt><dd>
           {% if item.closing_ref %}
@@ -116,15 +117,15 @@
         <dt>Updated</dt><dd>{{ item.updated }}</dd>
       </dl>
     </section>
-    <section class="tile">
-      <div class="row"><h2 class="eyebrow">Links</h2><span class="spacer"></span><a class="src" href="{{ with_query('/graph', p=item.project_key, open='0' if item.github_state != 'OPEN' else '') }}">Open in graph ›</a></div>
+    <section class="card">
+      <div class="row"><h2 class="section-title">Links</h2><span class="spacer"></span><a class="src" href="{{ with_query('/graph', p=item.project_key, open='0' if item.github_state != 'OPEN' else '') }}">Open in graph ›</a></div>
       {% if links %}
-      <ul class="clist work-links">
+      <ul class="group list-rows work-links">
         {% for link in links %}
         <li>
           <span>{{ link.kind|replace("_", " ")|capitalize }} {% if link.url %}<a href="{{ link.url }}">{{ link.label }}</a>{% else %}{{ link.label }}{% endif %}</span>
           <span class="tagrow">
-            <span class="own">{{ link.source.read_by }}</span>
+            {{ badge(link.source.read_by) }}
             {% if link.source.url %}<a class="src{% if link.source.label == 'source' %} source-word{% endif %}" href="{{ link.source.url }}">{{ link.source.label }}</a>
             {% elif link.source.label %}<span class="d">{{ link.source.label }}</span>{% endif %}
           </span>

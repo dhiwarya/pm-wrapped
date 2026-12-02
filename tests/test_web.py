@@ -78,8 +78,8 @@ def test_redirect_targets_stay_on_site():
 
 def test_empty_today(client):
     r = client.get("/today")
-    assert "0 projects." in r.text and "Add your first project." in r.text
-    assert "Nothing needs your call." in r.text
+    assert "<b>0</b><span>Projects</span>" in r.text and "Add your first project" in r.text
+    assert "<b>0</b><span>Gates need your call</span>" in r.text
 
 
 def test_project_flow_shows_days_left_on_today(client, conn):
@@ -92,8 +92,8 @@ def test_project_flow_shows_days_left_on_today(client, conn):
     gid = hand.list_gates(conn, hand.get_project(conn, "ALPHA")["id"])[0]["id"]
 
     today = client.get("/today").text
-    assert "1 project." in today
-    assert 'data-count="3"' in today and "working days to<br>Beta to pilot users" in today
+    assert "<b>1</b><span>Projects</span>" in today
+    assert "3 working days left" in today and "Beta to pilot users" in today
     assert "You have not set a value yet." in today
 
     post(client, f"/p/ALPHA/gates/{gid}/items", {"text": "Pilot users can sign in"})
@@ -106,14 +106,16 @@ def test_project_flow_shows_days_left_on_today(client, conn):
     r = post(client, f"/p/ALPHA/gates/{gid}/health", {"value": "AT_RISK", "note": "pilot list late", "back": "/today"})
     assert r.url.path == "/today"
     today = client.get("/today").text
-    assert "t-butter" in today and "At risk" in today and "pilot list late" in today
+    assert 'class="chip warn"' in today and "At risk" in today and "pilot list late" in today
 
 
 def test_status_is_never_colour_alone(client, conn):
     add_project(client)
     post(client, "/p/ALPHA/gates", {"key": "G1", "name": "Beta", "date": "2026-11-27"})
     html = client.get("/today").text + client.get("/p/ALPHA?tab=gates").text
-    for sticker in re.findall(r'<span class="sticker[^"]*">(.*?)</span>', html, re.S):
+    chips = re.findall(r'<span class="chip [^"]*">(.*?)</span>', html, re.S)
+    assert chips
+    for sticker in chips:
         icon, word = re.match(r'<i aria-hidden="true">(.*?)</i>(.*)', sticker.strip(), re.S).groups()
         assert icon.strip() and word.strip(), sticker
 
@@ -122,7 +124,7 @@ def test_past_gate_shows_days_past(client):
     add_project(client)
     post(client, "/p/ALPHA/gates", {"key": "G0", "name": "Kickoff", "date": "2026-11-20"})
     today = client.get("/today").text
-    assert 'data-count="2"' in today and "working days past" in today and "record the outcome" in today
+    assert "2 working days past" in today and "record the outcome" in today
 
 
 def test_input_error_comes_back_as_message(client):
@@ -185,7 +187,7 @@ def test_no_font_is_loaded_by_stylesheet(client):
 def test_sidebar_marks_current_page(client):
     for path in ("/", "/today", "/work/pulls", "/work/issues", "/work/reviews", "/timeline", "/graph", "/units",
                  "/people", "/settings/project"):
-        sidebar = client.get(path).text.split('<aside class="side"', 1)[1].split('</aside>', 1)[0]
+        sidebar = client.get(path).text.split('id="page-sidebar"', 1)[1].split('</aside>', 1)[0]
         assert re.findall(r'<a href="([^"]*)" aria-current="page">', sidebar) == [path]
         assert "My work" in sidebar and "PM work" in sidebar
         assert 'href="/changes"' not in sidebar and 'href="/runs"' not in sidebar
@@ -215,7 +217,9 @@ def test_project_scope_filters_today(client, conn):
     assert 'data-project-scope="ALPHA"' in scoped
     assert 'data-project-scope=""' in unknown
     today = client.get("/today?p=BETA").text
-    assert "Since yesterday" in today and "Mock change BETA" in today and "Mock change ALPHA" not in today
+    assert "Since yesterday" in today and "Mock change BETA" not in today and "Mock change ALPHA" not in today
+    changes = client.get("/changes?p=BETA").text
+    assert "Mock change BETA" in changes and "Mock change ALPHA" not in changes
 
 
 def test_project_scope_selects_timeline_units_and_people(client, conn):
@@ -240,17 +244,18 @@ def test_project_scope_selects_timeline_units_and_people(client, conn):
     assert 'class="today-line"' in timeline and 'class="bar-progress"' in timeline and "fill=" not in timeline
 
 
-def test_today_includes_the_digest_and_links_to_the_story_and_earlier_days(client, config, conn):
+def test_today_summarizes_the_digest_and_links_to_the_story_and_history(client, config, conn):
     hand.create_project(conn, "ALPHA", "Alpha launch")
     for day in (NOW - timedelta(days=1), NOW):
         assert feed(config, "digest", now=day, trigger="hand").result == "OK"
     today = client.get("/today").text.split('id="since-yesterday"', 1)[1]
-    assert "PMD digest · 2026-11-24" in today and 'href="/story/2026-11-24"' in today
-    assert 'href="/changes/2026-11-23"' in today
+    assert "PMD digest · 2026-11-24" not in today and 'href="/story/2026-11-24"' in today
+    assert 'href="/changes/2026-11-24"' in today and "Open digest" in today
+    assert 'href="/changes/2026-11-23"' in client.get("/changes").text
     earlier = client.get("/changes/2026-11-23")
     assert earlier.status_code == 200 and "PMD digest · 2026-11-23" in earlier.text
     story = client.get("/story/2026-11-24")
-    assert story.status_code == 200 and 'class="tile slide story-card' in story.text
+    assert story.status_code == 200 and 'class="card slide story-card' in story.text
     assert earlier.headers["content-security-policy"] == story.headers["content-security-policy"] == guard.CSP
 
 

@@ -1,7 +1,8 @@
 {% from "_ui.html" import sticker %}
-<section class="tile t-violet schedules-card">
+{% from "_run_history.html" import run_list %}
+<section class="card schedules-card">
   <div class="row">
-    <h2 class="eyebrow">Baseline</h2>
+    <h2 class="section-title">Baseline</h2>
     {% if baseline_project %}
     <form method="post" action="/settings/schedules/baseline" data-confirm="Rebuild the baseline for {{ baseline_project.name }}? {% if baseline %}The last baseline cost ${{ '%.2f'|format(baseline.model_cost) }}.{% else %}No previous baseline cost is recorded.{% endif %}">
       <input type="hidden" name="project" value="{{ baseline_project.key }}">
@@ -21,8 +22,8 @@
   {% else %}<p>Add a project to run its baseline.</p>{% endif %}
 </section>
 
-<section class="tile schedules-card">
-  <h2 class="eyebrow">Feeds</h2>
+<section class="card schedules-card">
+  <h2 class="section-title">Feeds</h2>
   <form id="feed-schedules" method="post" action="/settings/schedules">
     <div class="inline">
       <label for="work-hours">Working hours</label>
@@ -30,16 +31,16 @@
       <span class="hint">HH:MM-HH:MM · weekdays</span>
     </div>
   </form>
-  <div class="scroll">
-    <table class="tbl feeds">
-      <thead><tr><th scope="col">Feed</th><th scope="col">Reads</th><th scope="col">Schedule</th><th scope="col">Enabled</th><th scope="col">Last run</th><th scope="col"><span class="sr">Actions</span></th></tr></thead>
-      <tbody>
+  <div class="table-scroll feeds-scroll" tabindex="0" role="region" aria-label="Feed schedule controls">
+    <table class="table feeds group" role="table" aria-label="Feed schedules">
+      <thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">Feed</th><th scope="col" role="columnheader">Reads</th><th scope="col" role="columnheader">Schedule</th><th scope="col" role="columnheader">Enabled</th><th scope="col" role="columnheader">Last run</th><th scope="col" role="columnheader"><span class="sr">Actions</span></th></tr></thead>
+      <tbody role="rowgroup">
       {% for name, feed in feeds.items() %}
         {% set label, reads = feed_info[name] %}
-        <tr>
-          <th scope="row">{{ label }}</th>
-          <td>{{ reads }}</td>
-          <td>
+        <tr role="row">
+          <th scope="row" role="rowheader">{{ label }}</th>
+          <td class="feed-reads" role="cell">{{ reads }}</td>
+          <td class="feed-control" role="cell"><span class="feed-label">Schedule</span>
             {% if "every_minutes" in feed.settings %}
             <input form="feed-schedules" name="feed.{{ name }}.every_minutes" aria-label="{{ label }} interval in minutes" type="number" min="5" max="1440" required value="{{ feed.settings.every_minutes }}"> min
             {% else %}
@@ -53,17 +54,16 @@
             </div>
             {% endif %}
           </td>
-          <td><input form="feed-schedules" type="checkbox" name="feed.{{ name }}.enabled" aria-label="Enable {{ label }}" value="1"{% if feed.settings.enabled == "1" %} checked{% endif %}></td>
-          <td>
-            {% if feed.last_run %}<a class="src" href="/runs/{{ feed.last_run.id }}">{{ feed_times[name] }}</a>{% endif %}
-            {% if feed.last_run and feed.last_run.result == "PARTIAL" %}
-            {{ sticker(dict(RUN_RESULT.PARTIAL, word="partial")) }}
-            <ul class="clist">{% for problem in feed_problems[feed.last_run.id] %}<li>{{ problem.reason }}</li>{% endfor %}</ul>
-            {% else %}
+          <td class="feed-control" role="cell"><span class="feed-label">Enabled</span><input form="feed-schedules" class="switch" type="checkbox" name="feed.{{ name }}.enabled" aria-label="Enable {{ label }}" value="1"{% if feed.settings.enabled == "1" %} checked{% endif %}></td>
+          <td class="feed-last" role="cell">
             {{ sticker(RUN_RESULT[feed.last_run.result if feed.last_run else "NONE"]) }}
+            {% if feed.last_run %}
+              {% set count = feed_problem_counts.get(feed.last_run.id, 0) %}
+              <span class="soft">{{ feed_times[name] }} · {{ count }} {{ plural(count, "problem") }}</span>
+              <a class="btn plain" href="/runs/{{ feed.last_run.id }}">Open run</a>
             {% endif %}
           </td>
-          <td><form method="post" action="/feeds/{{ name }}/run"><button class="btn" type="submit"{% if head.running %} disabled{% endif %}>Read now</button></form></td>
+          <td role="cell"><form method="post" action="/feeds/{{ name }}/run"><button class="btn" type="submit"{% if head.running %} disabled{% endif %}>Read now</button></form></td>
         </tr>
       {% endfor %}
       </tbody>
@@ -74,5 +74,13 @@
 
 <section aria-labelledby="feed-history">
   <h2 class="subh" id="feed-history">History</h2>
-  {% if rows %}{% include "_run_history.html" %}{% else %}<p>No runs yet.</p>{% endif %}
+  {% if rows %}
+  {{ run_list(rows[:10]) }}
+  {% if rows|length > 10 %}
+  <details class="run-more">
+    <summary class="btn plain">Show all {{ rows|length }} runs</summary>
+    {{ run_list(rows[10:]) }}
+  </details>
+  {% endif %}
+  {% else %}<p>No runs yet.</p>{% endif %}
 </section>

@@ -6,10 +6,12 @@ Pure reads: no writes. Run tables are read through ``data.views``.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
-from html import escape
+from html import escape, unescape
+from itertools import groupby
 from urllib.parse import quote as url_quote
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -235,7 +237,7 @@ def freshness(feeds, tz, snapshot=None) -> dict:
     stamps = [run["ended_at"] or run["started_at"] for feed in feeds.values() if (run := feed["last_success"])]
     if stamps:
         latest = local_stamp(max(stamps, key=datetime.fromisoformat), tz)
-        return {"cls": "good", "icon": "●", "word": f"Up to date · {latest:%H:%M}"}
+        return {"cls": "good", "icon": "●", "word": f"Up to date · {latest:%H:%M}", "compact": f"{latest:%H:%M}"}
     if snapshot and not any(feed["last_run"] for feed in feeds.values()):
         read = local_stamp(snapshot["created_at"], tz)
         return {"cls": "unk", "icon": "●", "word": f"Read {short_date(read.isoformat())}"}
@@ -349,6 +351,86 @@ def pull_queue(conn, head, project=None):
     return {"groups": groups, "unread": [s for s in sources if not s["refreshed"]], "sources": sources}
 
 
+PROBLEM_TOKEN = re.compile(
+    r"https?://[^\s<>]+|[\w.-]+/[\w.-]+#\d+|\b\d+(?:[.,:/-]\d+)*\b", re.IGNORECASE,
+)
+
+
+def group_problems(problems):
+    """Group saved problems by stage, adapter and the shape of their message."""
+    groups = {}
+    for problem in problems:
+        message = PROBLEM_TOKEN.sub(
+            lambda match: "[URL]" if "://" in match[0] else "[item]" if "#" in match[0] else "[number]",
+            problem["reason"],
+        )
+        key = (problem["stage"], problem["adapter"], " ".join(message.split()))
+        stage, adapter, label = key
+        entry = groups.setdefault(key, {"stage": stage, "adapter": adapter, "label": label, "items": []})
+        entry["items"].append(problem)
+    return sorted(groups.values(), key=lambda entry: -len(entry["items"]))
+
+
+DIGEST_INLINE = re.compile(
+    r"`(?P<code>[^`\n]+)`|\[(?P<label>[^\[\]\n]+)\]\((?P<url>[^\s()]+(?:\([^\s()]*\)[^\s()]*)*)\)"
+    r"|\*\*(?P<strong>[^*\n]+)\*\*|(?<!\*)\*(?P<em>[^*\n]+)\*(?!\*)"
+    r"|(?<!\w)_(?P<italic>[^_\n]+)_(?!\w)|^[ \t]*(?P<bare_url>https?://[^\s]+)[ \t]*$",
+    re.MULTILINE,
+)
+MERGED_LINE = re.compile(r"^Merged PR #\d+\s+·\s+")
+
+
+def digest_inline(text):
+    """Escape all input and emit only the digest's supported inline elements."""
+    def inline(match):
+        if match["code"]:
+            return f"<code>{match['code']}</code>"
+        target = match["url"] or match["bare_url"]
+        if target:
+            url = unescape(target)
+            try:
+                parsed = urlsplit(url)
+                if (parsed.scheme in ("http", "https") and parsed.hostname
+                        and "\\" not in url and not any(ch.isspace() or ord(ch) < 32 for ch in url)):
+                    return f'<a href="{target}" rel="noreferrer noopener">{match["label"] or target}</a>'
+            except ValueError:
+                pass
+            return match[0]
+        if match["strong"]:
+            return f"<strong>{match['strong']}</strong>"
+        return f"<em>{match['em'] or match['italic']}</em>"
+
+    return DIGEST_INLINE.sub(inline, escape(text))
+
+
+def digest_sections(text, headings=()):
+    """Read saved plain-text digests, retaining paragraphs and runs of merged PRs."""
+    if not text.strip():
+        return []
+    titles = {"My work", "Waiting on you", "Agent", "Run summary", "More project updates", *headings}
+    sections = []
+    for paragraph in re.split(r"\n[ \t]*\n", text.strip()):
+        title, *lines = paragraph.splitlines()
+        if (not sections or title in titles or title.endswith(" · Pull requests")
+                or re.fullmatch(r"\w+ \d{2} \w+ \d{4}", title)):
+            sections.append({"title": digest_inline(title), "blocks": []})
+        else:
+            lines.insert(0, title)
+        blocks = sections[-1]["blocks"]
+        if title == "Run summary":
+            blocks.extend(("note", digest_inline(line)) for line in lines[:2])
+            if lines[2:]:
+                blocks.append(("problems", [digest_inline(line) for line in lines[2:]]))
+            continue
+        for merged, rows in groupby(lines, lambda line: bool(MERGED_LINE.match(line))):
+            rows = list(rows)
+            if merged:
+                blocks.append(("merged", [digest_inline(line) for line in rows]))
+            else:
+                blocks.append(("note", digest_inline("\n".join(rows))))
+    return sections
+
+
 def build_today(conn: sqlite3.Connection, now: datetime, head: dict, project: sqlite3.Row | None = None) -> dict:
     day = today(conn, now)
     tz = zone(conn)
@@ -373,7 +455,8 @@ def build_today(conn: sqlite3.Connection, now: datetime, head: dict, project: sq
         aidlc = bool(views.facts(conn, snap_id, p["id"], "unit.exists"))
         block = {
             "project": p, "tile": COLOUR_TILE[p["colour"]], "colour": p["colour"], "next": None,
-            "later": [{"key": g["key"], "short": short_date(g["date"])} for g in later],
+            "later": [{"key": g["key"], "short": short_date(g["date"]), "id": g["id"]} for g in later[:2]],
+            "more_gates": max(0, len(later) - 2),
             "evidence": None, "sources": len(sources), "aidlc": aidlc,
             "blockers": [blocker_view(b, repos) for b in blockers[:4]], "blocker_count": len(blockers),
             "open_proposals": views.open_proposal_count(conn, p["id"]) if sources else 0,
@@ -588,7 +671,17 @@ def work_overview(conn, now, scope):
     lists = work_lists(conn, project_key)
     need = work.needs_you(conn, project_key)
     rows = []
+    gate_rows = {}
     for entry in need["items"]:
+        if entry["kind"] == "GATE":
+            gate = entry["gate"]
+            group = gate_rows.get(gate["project_id"])
+            if group is None:
+                group = dict(entry, count=0)
+                gate_rows[gate["project_id"]] = group
+                rows.append(group)
+            group["count"] += 1
+            continue
         item = entry.get("item")
         if item:
             url = https_url(item["url"])
@@ -779,13 +872,16 @@ def build_project(conn: sqlite3.Connection, project: sqlite3.Row, now: datetime)
     tasks = [{"row": t, "late": task_days_late(t, day, holidays)} for t in hand.list_tasks(conn, project["id"])]
     sources = hand.list_sources(conn, project["id"])
     reads = views.last_source_reads(conn, project["id"])
+    team = hand.project_team_details(conn, project["id"])
+    team_ids = {member["id"] for member in team}
     return {
         "project": project, "tile": COLOUR_TILE[project["colour"]], "day": day, "gates": gate_views, "closed": closed,
         "tasks": tasks, "late_count": sum(1 for t in tasks if t["late"]), "holidays": hand.list_holidays(conn, project["id"]),
         "global_holidays": hand.list_holidays(conn), "people": hand.list_people(conn), "link_kinds": LINK_WORD,
         "sources": [{"row": s, "read": reads.get(s["id"]), "read_when": when_text(reads[s["id"]]["commit_date"], tz, now) if s["id"] in reads and reads[s["id"]]["commit_date"] else ""} for s in sources],
         "setting": hand.project_setting(conn, project["id"]),
-        "team": hand.project_team_details(conn, project["id"]), "onboardings": views.onboardings(conn, project["id"])[:5],
+        "team": team, "other_people": [person for person in hand.people_with_projects(conn) if person["id"] not in team_ids],
+        "onboardings": views.onboardings(conn, project["id"])[:5],
         "default_owner": hand.person_with_github(conn, work.owner_person_id(conn)),
         "work_owner": hand.person_with_github(conn, work.owner_person_id(conn, project["id"])),
         "open_proposals": views.open_proposal_count(conn, project["id"]),
@@ -871,7 +967,9 @@ def timeline_svg(tasks: list[dict], day: date) -> str:
     first = min(dates) - timedelta(days=min(dates).weekday())
     last = max(dates) + timedelta(days=3)
     span = max((last - first).days, 14)
-    width, left, right, top, rh = 1000, 262, 985, 58, 30
+    left, top, rh = 8, 42, 32
+    right = max(700, min(span * 12, 2200))
+    width = right + 140
     dw = (right - left) / span
 
     def x(d: date) -> float:
@@ -882,29 +980,29 @@ def timeline_svg(tasks: list[dict], day: date) -> str:
         groups.setdefault(t["gate"] or "", []).append(t)
     order = list(groups)
     height = top + sum(len(groups[k]) + 1 for k in order) * rh + 10
-    out = [f'<svg class="timeline" viewBox="0 0 {width} {height}" role="img" aria-label="Timeline of tasks and gates. The table view has the same rows.">']
+    labels = [f'<div class="timeline-labels"><strong class="timeline-date">Today · {day:%a} {day.day} {day:%b}</strong>']
+    out = [f'<svg class="timeline" width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img" aria-label="Timeline of tasks and gates. The table view has the same rows.">']
     d = first
     while d <= last:
-        if d.weekday() == 5:
+        if d.weekday() == 5 and dw >= 3:
             out.append(f'<rect class="weekend" x="{x(d):.1f}" y="{top}" width="{2 * dw:.1f}" height="{height - top - 6}"/>')
-        if d.weekday() == 0:
+        if d.weekday() == 0 and ((d - first).days // 7) % max(1, int(50 / (7 * dw)) + 1) == 0:
             out.append(f'<line class="week" x1="{x(d):.1f}" x2="{x(d):.1f}" y1="{top - 6}" y2="{height - 6}"/>')
             out.append(f'<text x="{x(d) + 4:.1f}" y="{top - 12}">{d.day} {d:%b}</text>')
         d += timedelta(days=1)
     tx = x(day) + dw / 2
     out.append(f'<line class="today-line" x1="{tx:.1f}" x2="{tx:.1f}" y1="{top - 6}" y2="{height - 6}"/>')
-    out.append(f'<text x="{left - 12}" y="{top - 12}" text-anchor="end" class="today">Today · {day:%a} {day.day} {day:%b}</text>')
     y = top
     for key in order:
         title = key or "No gate"
-        out.append(f'<text class="grp" x="8" y="{y + 19}">{escape(title[:40])}</text>')
+        labels.append(f'<strong title="{escape(title)}">{escape(title)}</strong>')
         y += rh
         for t in groups[key]:
             start = date.fromisoformat(t["start"] or t["finish"])
             finish = date.fromisoformat(t["finish"] or t["start"])
             bx, bw = x(start), max((finish - start).days + 1, 1) * dw
-            name = t["title"] if len(t["title"]) <= 29 else t["title"][:28] + "…"
-            out.append(f'<text class="key" x="8" y="{y + 19}">{escape(t["key"][:10])}</text><text class="lab" x="62" y="{y + 19}">{escape(name)}</text>')
+            name = escape(f"{t['key']} · {t['title']}")
+            labels.append(f'<span title="{name}">{name}</span>')
             colour = "bar-late" if t["late"] else TIMELINE_COLOURS.get(t["status"], "bar-idle")
             out.append(f'<rect class="{colour}" x="{bx:.1f}" y="{y + 8}" width="{max(bw, 6):.1f}" height="14" rx="7"><title>{escape(t["key"])} {escape(t["title"])}: {escape(TASK_STATUS_WORD.get(t["status"], "Unknown"))}</title></rect>')
             end = bx + max(bw, 6)
@@ -925,7 +1023,7 @@ def timeline_svg(tasks: list[dict], day: date) -> str:
                 out.append(f'<text x="{end + 7:.1f}" y="{y + 19}"{style}>{escape(label)}</text>')
             y += rh
     out.append("</svg>")
-    return "".join(out)
+    return "".join([*labels, "</div>", *out])
 
 
 # ---------------------------------------------------------------- V-9 Onboarding review

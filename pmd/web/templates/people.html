@@ -1,12 +1,12 @@
 {% extends 'base.html' %}
-{% from '_ui.html' import srclink %}
+{% from '_ui.html' import srclink, sticker, empty_state %}
 {% from '_selection.html' import names %}
 {% from "_pull.html" import details as pull_details %}
 {% block title %}People · pm·dash{% endblock %}
 {% macro entries(label, rows) %}
 <details class="person-list">
   <summary><strong>{{ rows|length }}</strong> {{ label }}</summary>
-  {% if rows %}<ul class="clist">{% for entry in rows %}
+  {% if rows %}<ul class="group list-rows">{% for entry in rows %}
     {% if entry.pr %}<li class="person-pull">{{ pull_details(entry.pr, entry.reviews, entry.pr_url or entry.src.url, entry.project) }}
       {% if entry.carried %}<span class="muted small">Carried over</span>{% endif %}</li>
     {% else %}<li><span>{{ entry.project }} · {{ entry.title }}{% if entry.late %} · {{ entry.late }} {{ plural(entry.late, 'working day') }} late{% endif %}
@@ -17,17 +17,20 @@
 {% endmacro %}
 {% block main %}
 <div class="vhead"><h1>People</h1>{% if scope %}<p>{{ scope.name }}</p>{% endif %}
-  {% if cards %}<div class="seg" role="group" aria-label="People layout">
-    <button type="button" class="btn" data-people-layout="grid" aria-pressed="true">Grid</button>
-    <button type="button" class="btn" data-people-layout="rows" aria-pressed="false">Rows</button>
-  </div>{% endif %}</div>
+</div>
 {% if cards %}
-<div class="people-grid">
-  {% for card in cards %}<details class="tile t-surface person-card" id="person-{{ card.id }}">
-    <summary class="person-summary"><span class="person-heading"><span class="person-initial {{ COLOUR_TILE[card.colour] }}" aria-hidden="true">{{ card.name[0]|upper }}</span><strong>{{ card.name }}</strong></span>
-    {% if card.projects %}<small class="person-projects">{{ card.projects|join(" · ") }}</small>{% endif %}
-    <span class="person-count">{{ card.reviews|length }}</span>
-    <span>{{ plural(card.reviews|length, 'review') }} waiting · {{ card.prs|length }} open {{ plural(card.prs|length, "PR") }}</span></summary>
+<div class="group people-list">
+  {% for card in cards %}<details class="person-card" id="person-{{ card.id }}">
+    <summary class="row person-summary">
+      <span class="person-initial {{ COLOUR_TILE[card.colour] }}" aria-hidden="true">{{ card.name[0]|upper }}</span>
+      <span class="person-heading"><strong>{{ card.name }}</strong>
+        {% if card.github_login or card.projects %}<small>{% if card.github_login %}@{{ card.github_login }}{% endif %}{% if card.github_login and card.projects %} · {% endif %}{{ card.projects|join(" · ") }}</small>{% endif %}
+        <small>{{ card.reviews|length }} {{ plural(card.reviews|length, "review") }} waiting · {{ card.prs|length }} open {{ plural(card.prs|length, "PR") }}</small>
+      </span>
+      {% if card.overdue %}{{ sticker(dict(cls="warn", icon="▲", word=card.overdue ~ " overdue")) }}{% endif %}
+      <span class="chev" aria-hidden="true">›</span>
+    </summary>
+    <div class="person-body">
     {% if card.reviews and card.reviews[0].age is not none %}{% set oldest = card.reviews[0] %}
       <p class="muted">Oldest wait · {{ oldest.age }} {{ plural(oldest.age, 'working day') }} · {{ srclink(oldest.src) }}{% if oldest.carried %} · carried over{% endif %}</p>
     {% endif %}
@@ -36,10 +39,14 @@
     {{ entries('tasks in progress', card.in_work) }}
     {{ entries('late tasks', card.late) }}
     {{ entries('tasks due in the next 5 working days', card.due) }}
+    </div>
   </details>{% endfor %}
 </div>
-{% else %}<section class="tile t-surface empty"><h2>No people yet</h2>{% if scope %}<p>{{ scope.name }} has no team or recorded activity. <a href="/settings/project?p={{ scope.key }}&amp;tab=sources">Open project settings</a></p>{% else %}<p>Add a person in <a href="/settings/general">Settings</a>, or attach a name from the latest run below.</p>{% endif %}</section>{% endif %}
-<section id="unmatched-names" class="tile t-surface people-unmatched names-tile"><h2>Unmatched names</h2>
+{% else %}
+  {% if scope %}{{ empty_state("No people yet", scope.name ~ " has no team or recorded activity.", "Open project settings", with_query('/settings/project', p=scope.key, tab='sources')) }}
+  {% else %}{{ empty_state("No people yet", "Add a person in Settings or attach a name from the latest run below.", "Open Settings", "/settings/general") }}{% endif %}
+{% endif %}
+<section id="unmatched-names" class="card people-unmatched names-tile"><h2>Unmatched names</h2>
   {{ names(unmatched, people, "/people") }}
 </section>
 {% endblock %}

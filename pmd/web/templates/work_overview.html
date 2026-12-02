@@ -1,10 +1,10 @@
 {% extends "base.html" %}
 {% from "_ui.html" import sticker %}
-{% from "_work.html" import check_now, work_reason, path_to_close, work_badges %}
+{% from "_work.html" import check_now, work_reason, list_row %}
 {% block title %}My work · pm·dash{% endblock %}
 {% block main %}
-<div class="hero work-hero">
-  <div class="eyebrow">{{ day_text }}</div>
+<div class="work-hero">
+  <div class="section-title">{{ day_text }}</div>
   <h1>Your work.<br><em>{% if needs_count %}{{ needs_count }} {{ "thing needs" if needs_count == 1 else "things need" }} you.{% else %}Nothing needs you.{% endif %}</em></h1>
   <p>Pull requests {{ reads.pulls }} · Issues {{ reads.issues }}{% if modes %} · {{ modes|join(" · ") }}{% endif %}</p>
   {{ work_reason(reason, scope, manual_scope) }}
@@ -18,16 +18,18 @@
     </form>
   </div>
 </div>
-<div class="bento">
-  <section class="tile t-pink s5">
-    <h2 class="eyebrow">Needs you</h2>
-    <div class="kpi"><div class="v">{{ needs_count }}</div></div>
+<div class="layout-grid">
+  <section class="card s5">
+    <h2 class="section-title">Needs you</h2>
+    <div class="group needs-list">
     {% for entry in needs_rows %}
-    <div class="needrow">
+    <div class="row needrow">
       {% if entry.kind == "GATE" %}
-      <div>{{ sticker({"cls": "need", "icon": "⚑", "word": "Gate needs your call"}, extra="sm") }}
-        <div class="d">{{ entry.gate.project_key }} · {{ entry.gate.name }}</div></div>
-      <a class="pill sm ghost" href="{{ with_query('/today#project-' ~ entry.gate.project_id, p=entry.gate.project_key) }}">Today</a>
+      <a class="link-row" href="{{ with_query('/today#project-' ~ entry.gate.project_id, p=entry.gate.project_key) }}">
+        <strong>{{ "Gate needs your call" if entry.count == 1 else entry.count ~ " gates need your call" }} · {{ entry.gate.project_key }}</strong>
+        {% if entry.count == 1 %}<span class="d">{{ entry.gate.name }}</span>{% endif %}
+      </a>
+      <span class="chev" aria-hidden="true">›</span>
       {% else %}
       <div>
         {% if entry.kind == "ESCALATION" %}
@@ -40,56 +42,41 @@
         {% endif %}
         <div class="d">{{ entry.ref }} · {{ entry.item.title }}</div>
       </div>
-      {% if entry.url %}<a class="pill sm{% if entry.kind != 'ESCALATION' %} ghost{% endif %}" href="{{ entry.url }}">{{ "Open" if entry.kind == "ESCALATION" else "Open on GitHub" }}</a>{% endif %}
+      {% if entry.url %}<a class="btn {{ 'primary' if entry.kind == 'ESCALATION' else 'plain' }}" href="{{ entry.url }}">{{ "Open" if entry.kind == "ESCALATION" else "Open on GitHub" }}</a>{% endif %}
       {% endif %}
     </div>
     {% else %}<p class="work-empty">Nothing needs your attention.</p>{% endfor %}
+    </div>
   </section>
-  <section class="tile t-night s7">
-    <div class="row"><h2 class="eyebrow">My PRs</h2><span class="spacer"></span><a class="src" href="{{ with_query('/work/pulls', p=scope_key) }}">All pull requests ›</a></div>
-    <ul class="wlist">
-      {% for item in pull_rows %}
-      <li>
-        <span class="id">{% if item.url %}<a href="{{ item.url }}">{{ item.ref }}</a>{% else %}{{ item.ref }}{% endif %}</span>
-        <a class="t" href="{{ item.href }}">{{ item.title }}</a><span class="r">{{ work_badges(item) }}</span>
-        <span class="d">Turn: {{ item.turn_label }}{% if item.next_step %} · {{ item.next_step }}{% endif %}</span>
-      </li>
-      {% else %}<li class="work-empty">No PRs open.</li>{% endfor %}
-    </ul>
+  <section class="card s7">
+    <div class="row"><h2 class="section-title">My PRs</h2><span class="spacer"></span><a class="src" href="{{ with_query('/work/pulls', p=scope_key) }}">All pull requests ›</a></div>
+    <div class="group">
+      {% for item in pull_rows %}{{ list_row(item, "overview-pulls") }}
+      {% else %}<p class="work-empty">No PRs open.</p>{% endfor %}
+    </div>
   </section>
-  <section class="tile t-night s7">
-    <div class="row"><h2 class="eyebrow">My issues · path to close</h2><span class="spacer"></span><a class="src" href="{{ with_query('/work/issues', p=scope_key) }}">All issues ›</a></div>
-    <ul class="wlist">
-      {% for item in issue_rows %}
-      <li>
-        <span class="id">{% if item.url %}<a href="{{ item.url }}">{{ item.ref }}</a>{% else %}{{ item.ref }}{% endif %}</span>
-        <a class="t" href="{{ item.href }}">{{ item.title }}</a><span class="r">{{ work_badges(item) }}</span>
-        <div class="d">{{ path_to_close(item) }}{% if item.closing_ref %}<span>Closing PR {{ item.closing_ref }}</span>{% endif %}</div>
-      </li>
-      {% else %}<li class="work-empty">No open issues in My work.</li>{% endfor %}
-    </ul>
+  <section class="card s7">
+    <div class="row"><h2 class="section-title">My issues · path to close</h2><span class="spacer"></span><a class="btn plain" href="{{ with_query('/work/issues', p=scope_key) }}">All issues ›</a></div>
+    <div class="group">
+      {% for item in issue_rows %}{{ list_row(item, "overview-issues") }}
+      {% else %}<p class="work-empty">No open issues in My work.</p>{% endfor %}
+    </div>
   </section>
-  <section class="tile t-surface s5">
-    <div class="row"><h2 class="eyebrow">Reviews you owe</h2><span class="spacer"></span><a class="src" href="{{ with_query('/work/reviews', p=scope_key) }}">Reviews ›</a></div>
-    <div class="kpi"><div class="v">{{ work_counts.reviews }}</div></div>
-    <ul class="wlist">
-      {% for item in owed_rows %}
-      <li>
-        <span class="id">{{ item.ref }}</span>
-        {% if item.url %}<a class="t" href="{{ item.url }}">{{ item.title }}</a>{% else %}<span class="t">{{ item.title }}</span>{% endif %}
-        <span class="d">{{ item.author_raw or "Unknown author" }} · waiting since {{ item.waiting_since }}</span>
-      </li>
-      {% else %}<li class="work-empty">No reviews requested from you.</li>{% endfor %}
-    </ul>
+  <section class="card s5">
+    <div class="row"><h2 class="section-title">Reviews you owe</h2><span class="spacer"></span><a class="btn plain" href="{{ with_query('/work/reviews', p=scope_key) }}">Reviews ›</a></div>
+    <div class="group">
+      {% for item in owed_rows %}{{ list_row(item, "owed") }}
+      {% else %}<p class="work-empty">No reviews requested from you.</p>{% endfor %}
+    </div>
   </section>
-  <section class="tile t-surface s12">
-    <div class="row"><h2 class="eyebrow">Next gates</h2><span class="spacer"></span><a class="src" href="{{ with_query('/today', p=scope_key) }}">Today →</a></div>
+  <section class="card s12">
+    <div class="row"><h2 class="section-title">Next gates</h2><span class="spacer"></span><a class="src" href="{{ with_query('/today', p=scope_key) }}">Today →</a></div>
     <div class="gtags">
       {% for tag in gates %}
       {% set project = tag.project %}
       {% set gate = tag.gate %}
-      <a class="gtag {{ COLOUR_TILE[project.colour] }}" href="{{ with_query('/today#project-' ~ project.id, p=project.key) }}">
-        {{ project.name }}{% if gate %} · {{ gate.key }} · {{ gate.past ~ "d late" if gate.is_past else gate.left ~ "d left" }}
+      <a class="chip neutral gtag" href="{{ with_query('/today#project-' ~ project.id, p=project.key) }}">
+        <i aria-hidden="true">⚑</i>{{ project.name }}{% if gate %} · {{ gate.key }} · {{ gate.past ~ "d late" if gate.is_past else gate.left ~ "d left" }}
         {{ sticker(gate.status, extra="sm") }}{% if gate.needs_call %}<span class="small">proposed</span>{% endif %}
         {% else %} · No next gate{% endif %}
       </a>

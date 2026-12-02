@@ -1,30 +1,61 @@
-<div class="runs">
+{% from "_ui.html" import sticker %}
+{% macro limited_list(items, limit=20, problem_items=false) -%}
+  {{ caller(items[:limit]) }}
+  {% if limit is not none and items|length > limit %}
+  <details class="{{ 'problem-more' if problem_items else 'run-more' }}"{% if problem_items %} data-show-all{% endif %}>
+    <summary class="btn plain">Show all {{ items|length }}</summary>
+    {{ caller(items[limit:]) }}
+  </details>
+  {% endif %}
+{%- endmacro %}
+
+{% macro run_list(rows, selected=false) -%}
+<div class="runs group">
 {% for r in rows %}{% set run = r.row %}
-  <details class="run" {% if loop.first %}open{% endif %}>
-    <summary class="run-head">
+  <details class="run" {% if selected %}open{% endif %}>
+    <summary class="run-head row">
       <span><span class="when">{{ r.when }}</span><br><span class="meta">{{ run.feed|capitalize }} · {{ run.trigger|lower }}{% if run.scope %} · {{ run.scope }}{% endif %}</span></span>
-      <span><span class="sticker xs {{ r.look.cls }}"><i aria-hidden="true">{{ r.look.icon }}</i>{{ r.look.word }}</span></span>
+      <span>{{ sticker(r.look) }}</span>
       <span class="meta">{{ r.took }}</span>
       <span class="nums">
         <span><b>{{ r.counts.get("fact", 0) }}</b><i>facts</i></span>
         <span><b>{{ r.counts.get("task_state", 0) }}</b><i>tasks</i></span>
         <span><b>{{ r.counts.get("pr_state", 0) }}</b><i>PRs</i></span>
         <span><b>{{ r.counts.get("blocker", 0) }}</b><i>blockers</i></span>
-        <span><b>{{ r.problems|length }}</b><i>problems</i></span>
+        <span><b>{{ r.problem_count }}</b><i>problems</i></span>
       </span>
     </summary>
     <div class="run-body">
       {% if run.error %}<p class="note-line">{{ run.error }}</p>{% endif %}
       <h3 class="sub">Commits read</h3>
-      <ul class="clist">{% for s in r.sources %}<li><span><b>{{ s.project_key or "?" }}/{{ s.source_key or s.source_id }}</b> {{ s.branch }}</span><span class="d">{% if s.ok %}{{ s.commit_sha[:7] }} · {{ s.commit_date[:16]|replace("T", " ") }}{% else %}not read: {{ s.error }}{% endif %}</span></li>{% else %}<li><span class="d">none</span></li>{% endfor %}</ul>
-      {% if r.problems %}
-      <h3 class="sub">Problems</h3>
-      <ul class="clist">{% for p in r.problems %}<li><span>{{ p.reason }}</span><span class="d">{{ p.stage }}{% if p.adapter %} · {{ p.adapter }}{% endif %}{% if p.path %} · {{ p.path }}{% if p.line %}:{{ p.line }}{% endif %}{% endif %}</span></li>{% endfor %}</ul>
+      {% call(sources) limited_list(r.sources, limit=20 if selected else none) %}
+      <ul class="group list-rows">{% for s in sources %}<li><span><b>{{ s.project_key or "?" }}/{{ s.source_key or s.source_id }}</b> {{ s.branch }}</span><span class="d">{% if s.ok %}{{ s.commit_sha[:7] }} · {{ s.commit_date[:16]|replace("T", " ") }}{% else %}not read: {{ s.error }}{% endif %}</span></li>{% else %}<li><span class="d">none</span></li>{% endfor %}</ul>
+      {% endcall %}
+      {% if r.problem_groups %}
+      <h3 class="section-title">Problems · {{ r.problem_count }}</h3>
+      {% call(groups) limited_list(r.problem_groups) %}
+      <div class="group problems">
+        {% for entry in groups %}
+        <details class="problem-group">
+          <summary class="row"><span><strong>{{ entry.label }} · {{ entry["items"]|length }}</strong>
+            <span class="d">{{ entry.stage }}{% if entry.adapter %} · {{ entry.adapter }}{% endif %}</span></span>
+            <span class="chev" aria-hidden="true">›</span></summary>
+          {% call(items) limited_list(entry["items"], problem_items=true) %}
+          <ul class="group problem-items">{% for problem in items %}
+            <li class="row"><span>{{ problem.reason }}</span>{% if problem.path %}<code>{{ problem.path }}{% if problem.line %}:{{ problem.line }}{% endif %}</code>{% endif %}</li>
+          {% endfor %}</ul>
+          {% endcall %}
+        </details>
+        {% endfor %}
+      </div>
+      {% endcall %}
       {% endif %}
       {% if r.model_reads %}
       <h3 class="sub">Model activity</h3>
-      <ul class="clist">{% for call in r.model_reads %}<li><span>{{ call.project }} · {{ 'Prose' if call.stage == 'ST-4' else 'Gate health' }} · {{ {'codex': 'Codex fallback', 'claude': 'Claude', 'none': 'No model call'}[call.provider] }}</span>
+      {% call(activity) limited_list(r.model_reads, limit=20 if selected else none) %}
+      <ul class="group list-rows">{% for call in activity %}<li><span>{{ call.project }} · {{ 'Prose' if call.stage == 'ST-4' else 'Gate health' }} · {{ {'codex': 'Codex fallback', 'claude': 'Claude', 'none': 'No model call'}[call.provider] }}</span>
         <span class="d">{{ '%.1f'|format(call.seconds) }} s{% if call.cost %} · ${{ '%.3f'|format(call.cost) }} Claude usage{% endif %}{% if call.stage == 'ST-4' %} · {{ call.kept }} kept · {{ call.dropped }} dropped{% endif %}</span></li>{% endfor %}</ul>
+      {% endcall %}
       {% endif %}
       <p class="d">{{ r.counts.get("requests", 0) }} GitHub {{ plural(r.counts.get("requests", 0), "request") }}, all GET.</p>
       {% if not selected %}<a class="src" href="/runs/{{ run.id }}">{% if r.snapshot %}Open snapshot {{ r.snapshot.id }}{% else %}Open run {{ run.id }}{% endif %}</a>{% endif %}
@@ -33,3 +64,4 @@
   </details>
 {% endfor %}
 </div>
+{%- endmacro %}

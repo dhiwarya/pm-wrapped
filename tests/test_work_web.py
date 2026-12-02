@@ -110,11 +110,11 @@ def test_work_overview_matches_needs_you_and_sidebar(client, conn, saved_work):
     assert "Which behaviour?" in text and "Gate needs your call" in text and "Pilot review" in text
     assert f'href="{GITHUB}{API}/pull/12"' in text and "Review widget caching" in text
     assert "Pull requests read today 08:55 · Issues read today 08:50" in text and f"OFF on {API}, {WEB}" in text
-    sidebar = text.split('<aside class="side"', 1)[1].split("</aside>", 1)[0]
+    sidebar = text.split('id="page-sidebar"', 1)[1].split("</aside>", 1)[0]
     assert sidebar.index('href="/today?p=WIDGET"') < sidebar.index('href="/work/pulls?p=WIDGET"')
     assert sidebar.index('href="/timeline?p=WIDGET"') < sidebar.index('href="/graph?p=WIDGET"')
     assert all(label in sidebar for label in ("4 open pull requests", "1 open issue", "1 review owed"))
-    assert '<span class="own ag">agent</span>' in text
+    assert '<span class="chip work"><i aria-hidden="true">⟳</i>agent</span>' in text
 
 
 @pytest.mark.parametrize(("path", "query", "shown", "hidden"), [
@@ -142,7 +142,7 @@ def test_work_details_and_escalation_controls(client, saved_work):
                  "Keep the old behaviour", "Use the new behaviour · Recommended", "Closes", "References", SOURCE):
         assert word in text
     assert text.index("Updated the fixture") < text.index("Earlier comment")
-    assert '<span class="own ag">agent</span>' in text and '<span class="own">hand</span>' in text
+    assert '<span class="chip work"><i aria-hidden="true">⟳</i>agent</span>' in text and '<span class="chip neutral"><i aria-hidden="true">◌</i>hand</span>' in text
     assert "Do it this way" in text and "Dismiss" in text and "Pause" in text
 
     response = client.get(ISSUE + "?p=WIDGET")
@@ -262,8 +262,8 @@ def test_work_pages_follow_project_scope(client, saved_work, path, widget, lab):
 
 def test_reviews_links_to_github_and_to_owned_pr(client, saved_work):
     text = client.get("/work/reviews?p=WIDGET").text
-    assert f'href="{GITHUB}{API}/pull/31" class="lrow work-row"' in text
-    assert 'href="/work/pulls/web/13?p=WIDGET" class="lrow work-row"' in text
+    assert f'href="{GITHUB}{API}/pull/31" class="row lrow work-row"' in text
+    assert 'href="/work/pulls/web/13?p=WIDGET" class="row lrow work-row"' in text
     assert "Your pull requests waiting on others" in text and "Ready widget export" not in text
 
 

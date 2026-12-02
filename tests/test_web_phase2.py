@@ -1,6 +1,7 @@
 """Web flow of Phases 2 and 2b: add from a repository, review, run, read the views."""
 
 import json
+import re
 from datetime import UTC, datetime
 
 import pytest
@@ -85,7 +86,8 @@ def test_add_from_a_repository_review_and_run(live, conn):
     assert "Holding things back" in today and "Task late" in today and "linked" in today and "AI-DLC" in today
     assert "Snapshot today 09:" in today
     units = live.get("/units").text
-    assert "alpha" in units and "beta" in units and "Stale input." in units and "ucell w flag" in units
+    assert "alpha" in units and "beta" in units and "Stale input." in units
+    assert re.search(r'<td class="stage">\s*<span class="chip work flag"[^>]*><i aria-hidden="true">◐</i>In work</span>', units)
     timeline = live.get("/timeline?project=WIDGETS").text
     assert '<svg class="timeline"' in timeline and "d late" in timeline
     table = live.get("/timeline?project=WIDGETS&view=table").text

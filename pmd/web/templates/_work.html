@@ -26,24 +26,29 @@
 
 {% macro work_badges(item) -%}
 {{ sticker(item.look, extra="sm") }}
-{% if item.agent_last %}<span class="own ag">agent</span>{% endif %}
+{% if item.agent_last %}{{ sticker(dict(cls="work", icon="⟳", word="agent")) }}{% endif %}
 {%- endmacro %}
 
 {% macro list_row(item, page) -%}
 {% set owed = page == "owed" %}
-<{% if item.href %}a href="{{ item.href }}"{% else %}div{% endif %} class="lrow work-row">
-  <span class="ic {{ item.look.cls }}" aria-hidden="true">{{ "✎" if owed else item.look.icon }}</span>
-  <span class="t">{{ item.title }}</span>
+{% set source_link = page in ("overview-pulls", "overview-issues") and item.url %}
+{% set row_link = item.href and not source_link %}
+<{% if row_link %}a href="{{ item.href }}"{% else %}div{% endif %} class="row lrow work-row">
+  <span class="state-dot {{ 'warn' if owed else item.look.cls }}" aria-hidden="true"></span>
+  {% if source_link %}<a class="t clamp-two" href="{{ item.href }}">{{ item.title }}</a>
+  {% else %}<span class="t clamp-two">{{ item.title }}</span>{% endif %}
   <span class="r">
     {% if owed %}{{ sticker({"cls": "warn", "icon": "⧗", "word": "Review requested"}, extra="sm") }}
     {% else %}{{ work_badges(item) }}{% endif %}
   </span>
   {% if item.href %}<span class="chev" aria-hidden="true">›</span>{% endif %}
   <span class="meta">
-    <span>{{ item.ref }}</span>
+    <code>{% if source_link %}<a href="{{ item.url }}" aria-label="Open {{ item.ref }} on GitHub">{{ item.ref }}</a>{% else %}{{ item.ref }}{% endif %}</code>
     {% if owed %}
     · by {{ item.author_raw or "Unknown" }} · waiting since {{ item.waiting_since }}
-    {% elif page == "issues" %}
+    {% elif page == "overview-pulls" %}
+    · {{ item.turn_label }}{% if item.next_step %} · {{ item.next_step }}{% endif %} · updated {{ item.updated }}
+    {% elif page in ("issues", "overview-issues") %}
     · opened by {{ item.author_raw or "Unknown" }}{% if item.details.labels %} · {{ item.details.labels|join(", ") }}{% endif %}
     {% if item.closing_ref %} · closing PR {{ item.closing_ref }}{% endif %} · updated {{ item.updated }}
     {{ path_to_close(item) }}
@@ -53,5 +58,5 @@
     {% if page == "pulls" %} · checks {{ item.checks|lower }}{% endif %} · updated {{ item.updated }}
     {% endif %}
   </span>
-</{% if item.href %}a{% else %}div{% endif %}>
+</{% if row_link %}a{% else %}div{% endif %}>
 {%- endmacro %}

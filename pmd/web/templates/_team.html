@@ -1,7 +1,7 @@
 {% macro field(members=[]) -%}
 <div class="team-field field"><span class="lbl">Project team</span>
   {% if members %}
-  <div class="scroll"><table class="tbl"><thead><tr><th scope="col">Name</th><th scope="col">GitHub username</th><th scope="col">Role</th></tr></thead><tbody>
+  <div class="table-scroll" tabindex="0" role="region" aria-label="Current project team"><table class="table"><thead><tr><th scope="col">Name</th><th scope="col">GitHub username</th><th scope="col">Role</th></tr></thead><tbody>
   {% for member in members %}
     <tr><td>{{ member.display_name }}</td><td>{{ member.github_login or "—" }}</td><td>{{ member.role or "—" }}</td></tr>
   {% endfor %}
@@ -14,7 +14,7 @@
   <ul class="flash err" role="alert" data-team-errors hidden></ul>
   <div class="row">
     {% for template in ("people.md", "people.csv", "wbs.csv") %}
-    <a class="btn sm" href="/templates/{{ template }}" download><span aria-hidden="true">↓</span> Download {{ template }} template</a>
+    <a class="btn" href="/templates/{{ template }}" download><span aria-hidden="true">↓</span> Download {{ template }} template</a>
     {% endfor %}
   </div>
 </div>

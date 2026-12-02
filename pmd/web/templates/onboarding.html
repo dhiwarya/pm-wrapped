@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_ui.html" import srclink %}
+{% from "_ui.html" import srclink, badge, empty_state %}
 {% from "_selection.html" import toolbar %}
 {% set p = project %}
 {% from "_team.html" import field as team_field %}
@@ -9,43 +9,43 @@
 <div class="vhead"><h1>Setup review</h1><p><a href="/p/{{ p.key }}">{{ p.name }}</a> · the agent proposes, you decide</p></div>
 
 {% if starting is defined %}
-<section class="tile {{ tile }} empty"><div class="eyebrow">Starting</div><h2>The onboarding agent is starting…</h2>
+<section class="card {{ card }} empty"><div class="section-title">Starting</div><h2>The onboarding agent is starting…</h2>
   <p>This page refreshes by itself. If nothing changes within a minute, the process could not start: see <code>logs/onboard.log</code> in the data directory.</p></section>
 {% elif not onboarding %}
-<section class="tile {{ tile }} empty"><div class="eyebrow">No onboarding yet</div><h2>Let the agent read the sources.</h2>
-  <form method="post" action="/p/{{ p.key }}/onboard" enctype="multipart/form-data">{{ team_field(team) }}<button class="pill" type="submit">Look for new setup</button></form></section>
+<section class="card {{ card }} empty"><div class="section-title">No onboarding yet</div><h2>Let the agent read the sources.</h2>
+  <form class="group settings-form" method="post" action="/p/{{ p.key }}/onboard" enctype="multipart/form-data">{{ team_field(team) }}<button class="btn primary" type="submit">Look for new setup</button></form></section>
 {% elif onboarding.result == "RUNNING" %}
-<section class="tile {{ tile }} empty"><div class="eyebrow">Reading · started {{ started }}</div>
+<section class="card {{ card }} empty"><div class="section-title">Reading · started {{ started }}</div>
   <h2>{{ onboarding.progress or "Working" }}…</h2><p>This page refreshes by itself. The agent writes proposals only; nothing is stored until you accept it.</p></section>
 {% elif onboarding.result == "FAILED" %}
-<section class="tile t-red empty"><div class="eyebrow">Onboarding failed</div><h2>Nothing was proposed.</h2><p>{{ onboarding.error }}</p>
+<section class="card empty"><div class="section-title">Onboarding failed</div><h2>Nothing was proposed.</h2><p>{{ onboarding.error }}</p>
   {% for x in problems %}<p class="d">{{ x.stage }}: {{ x.reason }}</p>{% endfor %}
-  <form method="post" action="/p/{{ p.key }}/onboard" enctype="multipart/form-data">{{ team_field(team) }}<button class="pill" type="submit">Try again</button></form></section>
+  <form class="group settings-form" method="post" action="/p/{{ p.key }}/onboard" enctype="multipart/form-data">{{ team_field(team) }}<button class="btn primary" type="submit">Try again</button></form></section>
 {% else %}
 {% if not team %}<p class="note-line">Enter the project team before the next onboarding. <a href="/p/{{ p.key }}?tab=sources#project-onboarding">Set up the team</a></p>{% endif %}
-<div class="bento">
-  <div class="tile {{ tile }} s7">
+<div class="layout-grid">
+  <div class="card {{ card }} s7">
 
-    <div class="eyebrow">Onboarding {{ onboarding.id }} · {{ started }}</div>
-    <div class="n review-n" data-count="{{ open }}">{{ open }}</div>
-    <div class="what">{{ plural(open, "proposal") }} left to decide, of {{ total }}</div>
+    <div class="section-title">Onboarding {{ onboarding.id }} · {{ started }}</div>
+    <div class="review-n" data-count="{{ open }}">{{ open }}</div>
+    <div class="d">{{ plural(open, "proposal") }} left to decide, of {{ total }}</div>
     {% if problems|selectattr("adapter", "equalto", "wbs")|list %}<p>Timeline skipped. No readable WBS.csv mapping was found.</p>{% endif %}
     {% if open %}<p>Select proposals individually or by section. Editing a field selects that proposal. Accept saves the values shown.</p>{% endif %}
     <p class="soft">{% if onboarding.prose_read %}Prose read by the model. {{ onboarding.dropped }} {{ plural(onboarding.dropped, "proposal") }} dropped by the quote check. Claude usage ${{ "%.2f"|format(onboarding.model_cost) }}.{% else %}Only setup found by the program is shown.{% endif %}{% if onboarding.used_codex %} Codex fallback attempted.{% endif %} Took {{ took }}.</p>
   </div>
-  <div class="tile t-night s5">
-    <div class="eyebrow">Read</div>
-    <ul class="clist">{% for s in sources %}<li><span><b>{{ s.source_key }}</b> {{ s.branch }}</span><span class="d">{% if s.ok %}{{ s.commit_sha[:7] }}{% else %}{{ s.error }}{% endif %}</span></li>{% endfor %}</ul>
-    {% if problems %}<details><summary class="d">{{ problems|length }} {{ plural(problems|length, "note") }} on what was not read</summary><ul class="clist">{% for x in problems %}<li><span class="d">{{ x.path }} {{ x.reason }}</span></li>{% endfor %}</ul></details>{% endif %}
-    <div class="row-end"><a class="pill ghost" href="/p/{{ p.key }}">Back to the project</a>
-      <form method="post" action="/p/{{ p.key }}/baseline"><button class="pill" type="submit">Finish and run</button></form></div>
+  <div class="card s5">
+    <div class="section-title">Read</div>
+    <ul class="group list-rows">{% for s in sources %}<li><span><b>{{ s.source_key }}</b> {{ s.branch }}</span><span class="d">{% if s.ok %}{{ s.commit_sha[:7] }}{% else %}{{ s.error }}{% endif %}</span></li>{% endfor %}</ul>
+    {% if problems %}<details><summary class="d">{{ problems|length }} {{ plural(problems|length, "note") }} on what was not read</summary><ul class="group list-rows">{% for x in problems %}<li><span class="d">{{ x.path }} {{ x.reason }}</span></li>{% endfor %}</ul></details>{% endif %}
+    <div class="row-end"><a class="btn plain" href="/p/{{ p.key }}">Back to the project</a>
+      <form method="post" action="/p/{{ p.key }}/baseline"><button class="btn primary" type="submit">Finish and run</button></form></div>
   </div>
 </div>
 
 {% for kind, items in groups.items() if items %}
 {% set open_items = items|selectattr("open")|list %}
-<section class="tile {{ 't-butter' if kind == 'GATE' else 't-surface' }} proposals" id="k-{{ kind }}">
-  <div class="proposals-head"><h2>{{ kind_word[kind] }}</h2><span class="tag">{{ open_items|length }} open</span>
+<section class="card proposals" id="k-{{ kind }}">
+  <div class="proposals-head"><h2>{{ kind_word[kind] }}</h2><span class="chip neutral"><i aria-hidden="true">◌</i>{{ open_items|length }} open</span>
     {% if open_items %}<label class="pick"><input type="checkbox" data-all="proposals" data-group="k-{{ kind }}"> Select section</label>{% endif %}
   </div>
   {% if kind == "GATE" %}<p class="d">Check each proposed date against its source before accepting.</p>{% endif %}
@@ -54,7 +54,7 @@
     <li class="prop {% if not x.open %}decided{% endif %}" id="p-{{ x.id }}">
       {% if not x.open %}
         <span class="d">{{ (x.decision|lower).replace("edited", "accepted with your edits") }}: <b>{% if pl.key and pl.name %}{{ pl.key }} · {{ pl.name }}{% else %}{{ pl.key or pl.name or pl.display_name or pl.text or pl.path or pl.pattern or pl.date }}{% endif %}</b></span>
-        {% if x.decision == "REJECTED" %}<form data-inline method="post" action="/p/{{ p.key }}/proposals/{{ x.id }}"><input type="hidden" name="action" value="undo"><input type="hidden" name="back" value="/p/{{ p.key }}/onboarding/{{ onboarding.id }}#k-{{ kind }}"><button class="btn sm" type="submit">Undo</button></form>{% endif %}
+        {% if x.decision == "REJECTED" %}<form data-inline method="post" action="/p/{{ p.key }}/proposals/{{ x.id }}"><input type="hidden" name="action" value="undo"><input type="hidden" name="back" value="/p/{{ p.key }}/onboarding/{{ onboarding.id }}#k-{{ kind }}"><button class="btn" type="submit">Undo</button></form>{% endif %}
       {% else %}
       <form data-inline class="propform" method="post" action="/p/{{ p.key }}/proposals/{{ x.id }}">
         <input type="hidden" name="back" value="/p/{{ p.key }}/onboarding/{{ onboarding.id }}#k-{{ kind }}">
@@ -77,10 +77,10 @@
             <div class="field"><label for="ps{{ x.id }}">Scope</label><textarea id="ps{{ x.id }}" name="edit_scope_note" rows="3" maxlength="1000">{{ pl.scope_note }}</textarea></div>
           {% elif kind == "WBS" %}
             <p><b>{{ pl.path }}</b> · {{ pl.rows }} rows read · {{ pl.problems|length }} {{ plural(pl.problems|length, "problem") }}</p>
-            <div class="scroll"><table class="tbl mini"><tbody>{% for field, col in pl.mapping.columns.items() %}<tr><td>{{ field }}</td><td>← “{{ col }}”</td></tr>{% endfor %}
+            <div class="table-scroll" tabindex="0"><table class="table mini"><tbody>{% for field, col in pl.mapping.columns.items() %}<tr><td>{{ field }}</td><td>← “{{ col }}”</td></tr>{% endfor %}
               <tr><td>dates</td><td>{{ pl.mapping.date_format }}</td></tr>
               <tr><td>status words</td><td>{% for w, s in pl.mapping.status.items() %}“{{ w }}” → {{ s|lower }}{% if not loop.last %}, {% endif %}{% endfor %}</td></tr></tbody></table></div>
-            {% if pl.problems %}<details><summary class="d">Problems in the preview</summary><ul class="clist">{% for pr in pl.problems %}<li><span class="d">{{ pr }}</span></li>{% endfor %}</ul></details>{% endif %}
+            {% if pl.problems %}<details><summary class="d">Problems in the preview</summary><ul class="group list-rows">{% for pr in pl.problems %}<li><span class="d">{{ pr }}</span></li>{% endfor %}</ul></details>{% endif %}
           {% elif kind == "DASHBOARD_FILE" %}
             <p><b>{{ pl.path }}</b> in {{ pl.source_key }}</p>
           {% elif kind == "PATTERN" %}
@@ -93,12 +93,12 @@
             <div class="grid3"><div class="field"><label for="hd{{ x.id }}">Date</label><input id="hd{{ x.id }}" name="edit_date" type="date" value="{{ pl.date }}"></div>
               <div class="field span2"><label for="hl{{ x.id }}">Label</label><input id="hl{{ x.id }}" name="edit_label" value="{{ pl.label }}"></div></div>
           {% endif %}
-          <p class="origin">{% if x.read_by == "MODEL" %}<span class="m" title="Read by the model from prose">M</span> {% endif %}{{ x.origin.words }}{% if x.origin.url %} · <a class="src" href="{{ x.origin.url }}" target="_blank" rel="noreferrer noopener">open</a>{% endif %}</p>
+          <p class="origin">{% if x.read_by == "MODEL" %}{{ badge("Read by model") }} {% endif %}{{ x.origin.words }}{% if x.origin.url %} · <a class="src" href="{{ x.origin.url }}" target="_blank" rel="noreferrer noopener">open</a>{% endif %}</p>
           {% if x.quote %}<blockquote class="quote">{{ x.quote }}</blockquote>{% endif %}
         </div>
         <div class="propacts">
-          <button class="btn primary sm" name="action" value="accept" type="submit">Accept</button>
-          <button class="btn sm danger" name="action" value="reject" type="submit">Reject</button>
+          <button class="btn primary" name="action" value="accept" type="submit">Accept</button>
+          <button class="btn destructive" name="action" value="reject" type="submit">Reject</button>
         </div>
       </form>
       {% endif %}
@@ -108,6 +108,6 @@
 </section>
 {% endfor %}
 {% if open %}{{ toolbar("proposals", "/p/" ~ p.key ~ "/onboarding/" ~ onboarding.id ~ "/decide-selected", "/p/" ~ p.key ~ "/onboarding/" ~ onboarding.id, "Accept selected", "proposals", sticky=true) }}{% endif %}
-{% if total == 0 %}<section class="tile t-night empty"><div class="eyebrow">Nothing new</div><h2>The project already has everything the agent found.</h2></section>{% endif %}
+{% if total == 0 %}{{ empty_state("No new proposals", "The project already has everything the agent found.", "Open project settings", "/p/" ~ p.key) }}{% endif %}
 {% endif %}
 {% endblock %}

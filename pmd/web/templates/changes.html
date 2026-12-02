@@ -1,6 +1,49 @@
-{% extends 'base.html' %}
+{% extends "base.html" %}
+{% from "_ui.html" import empty_state %}
 {% block title %}Changes · pm·dash{% endblock %}
 {% block main %}
+{% if digest %}
+<div class="vhead"><div><div class="crumbs"><a href="/changes">Changes</a></div><h1>{{ short_date(digest.day) }} digest</h1></div>
+  <a class="btn" href="/story/{{ digest.day }}">▶ Play story</a>
+</div>
+<article class="reading">
+  {% for section in sections %}
+  <section class="card digest-section">
+    <h2>{{ section.title|safe }}</h2>
+    {% for kind, content in section.blocks %}
+    {% if kind == "note" %}
+      <div class="digest-note" data-expand-note>
+        <p class="digest-paragraph">{{ content|safe }}</p>
+      </div>
+    {% elif kind == "merged" %}
+      <ul class="group digest-items">{% for item in content[:8] %}<li class="row">{{ item|safe }}</li>{% endfor %}</ul>
+      {% if content|length > 8 %}
+      <details class="digest-more"><summary class="btn plain">Show all {{ content|length }}</summary>
+        <ul class="group digest-items">{% for item in content[8:] %}<li class="row">{{ item|safe }}</li>{% endfor %}</ul>
+      </details>
+      {% endif %}
+    {% else %}
+      <details class="digest-more"><summary class="btn plain">{{ content|length }} {{ plural(content|length, "problem") }}</summary>
+        <ul class="group digest-items">{% for item in content %}<li class="row">{{ item|safe }}</li>{% endfor %}</ul>
+      </details>
+    {% endif %}
+    {% endfor %}
+  </section>
+  {% endfor %}
+</article>
+{% else %}
 <div class="vhead"><h1>Changes</h1></div>
+<section>
+  <h2 class="section-title">Daily digests</h2>
+  {% if days %}
+  <ul class="group">
+    {% for day in days %}
+    <li><a class="row link-row" href="/changes/{{ day.day }}"><strong>{{ short_date(day.day) }}</strong>
+      <span class="soft">{{ day.total }} {{ plural(day.total, "change") }}</span><span class="chev" aria-hidden="true">›</span></a></li>
+    {% endfor %}
+  </ul>
+  {% else %}{{ empty_state("No digests yet", "The weekday digest appears after the first scheduled run.", "See schedules", "/settings/schedules") }}{% endif %}
+</section>
+{% endif %}
 {% include "_changes.html" %}
 {% endblock %}

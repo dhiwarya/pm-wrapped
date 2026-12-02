@@ -36,7 +36,7 @@
 
   function tick(now) {
     if (!dialog.open) return;
-    if (last && !paused && !pointer && !submitting && !document.hidden) {
+    if (last && !paused && !pointer && !submitting && !document.hidden && !cards[index].querySelector(".story-more[open]")) {
       elapsed += now - last;
       if (elapsed >= duration) show(index + 1);
       else bars[index].style.width = `${elapsed / duration * 100}%`;
@@ -57,7 +57,7 @@
     if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
       event.preventDefault();
       show(index + (event.key === "ArrowRight" ? 1 : -1));
-    } else if (event.code === "Space" && !reduce.matches && !event.target.closest("button,a")) {
+    } else if (event.code === "Space" && !reduce.matches && !event.target.closest("button,a,summary")) {
       event.preventDefault();
       pause();
     }
@@ -75,7 +75,7 @@
   dialog.querySelectorAll("[data-story-next]").forEach(button => button.addEventListener("click", () => show(index + 1)));
   cards.forEach(card => {
     card.addEventListener("pointerdown", event => {
-      if (event.target.closest("button,a") || !event.isPrimary) return;
+      if (event.target.closest("button,a,summary") || !event.isPrimary) return;
       pointer = { id: event.pointerId, x: event.clientX, y: event.clientY, at: performance.now() };
       card.setPointerCapture(event.pointerId);
     });

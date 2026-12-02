@@ -464,5 +464,6 @@ def test_graph_node_keeps_item_number_and_full_accessible_label(repo, number, vi
     group = link.find("{*}g")
     first_line, title_line = group.findall("{*}text")
     assert first_line.text == visible
-    assert title_line.text == title[:29] + "…"
+    assert title_line.text == title[:24] + "…"
+    assert title_line.attrib["clip-path"] == "url(#work-graph-label)"
     assert link.attrib["aria-label"] == group.findtext("{*}title") == f"{repository}#{number} · {title}"

@@ -29,6 +29,7 @@ from .. import __version__
 from ..config import Config
 from ..data import db, hand, retention, views, work
 from ..data.hand import InputError, TeamImportError
+from ..rules.changes import highlights
 from ..rules import schedule
 from ..run.lock import Busy, exclusive_run_inputs
 from . import people, present, reports, selection
@@ -57,6 +58,7 @@ templates.env.globals.update(
     SOURCE_ROLES=hand.SOURCE_ROLES,
     json_pretty=present.json_pretty,
     TASK_STATUS=present.TASK_STATUS,
+    digest_inline=present.digest_inline,
 )
 templates.env.filters["fromjson"] = json.loads
 
@@ -218,7 +220,9 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
         now = app.state.now()
         scope = scoped_project(conn, request)
         ctx = present.build_today(conn, now, present.header(conn, now), scope)
-        ctx.update(changes_context(conn, scope=scope))
+        digest = views.digest(conn)
+        if digest:
+            ctx.update(digest_summary(digest, scope))
         return render(request, "today.html", ctx, nav="today", conn=conn)
 
     @app.get("/pulls")
@@ -317,19 +321,33 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
                                  query.get("open"), query.get("gates"), query.get("view"))
         return render(request, "work_graph.html", {**ctx, "scope": scope}, nav="graph", conn=conn, scope_path="/graph")
 
-    def changes_context(conn, day=None, scope=None):
-        digest = views.digest(conn, day)
-        if day and digest is None:
-            raise StarletteHTTPException(status_code=404)
-        snapshot = views.current_snapshot(conn)
-        snapshot_id = snapshot["id"] if snapshot else None
-        repos = present.repos_of(conn)
+    def digest_summary(digest, scope):
+        rows = [row for row in json.loads(digest["changes"]) if scope is None or row["project_id"] == scope["id"]]
+        return {"digest_day": digest["day"], "digest_counts": {label: len(items) for label, items in highlights(rows).items()}}
+
+    def changes_context(conn, day, scope):
         names = {p["id"]: p["name"] for p in conn.execute("SELECT id, name FROM project")}
-        rows = json.loads(digest["changes"]) if day else [dict(row) for row in views.changes(conn, snapshot_id)]
-        changes = [dict(row, project=names.get(row["project_id"]) or "Dashboard", project_group=row["project_id"] or 0,
-                        src=present.src_link(json.loads(row.get("source", "{}")), repos)) for row in rows
-                   if scope is None or row["project_id"] == scope["id"]]
-        return {"digest": digest, "days": views.digest_days(conn), "changes": changes, "historical": bool(day)}
+        if not day:
+            days = conn.execute("""
+                SELECT d.day, (SELECT count(*) FROM json_each(d.changes) item
+                               WHERE :project IS NULL OR json_extract(item.value, '$.project_id') = :project) AS total
+                FROM digest d LEFT JOIN snapshot s ON s.id = d.snapshot_id
+                WHERE d.snapshot_id IS NULL OR s.published_at IS NOT NULL ORDER BY d.day DESC
+            """, {"project": scope["id"] if scope else None}).fetchall()
+            snapshot = views.current_snapshot(conn)
+            rows = [dict(row) for row in views.changes(conn, snapshot["id"])] if snapshot else []
+            return {"days": days, "changes": change_rows(conn, rows, names, scope)}
+        digest = views.digest(conn, day)
+        if digest is None:
+            raise StarletteHTTPException(status_code=404)
+        return {"digest": digest, "sections": present.digest_sections(digest["text"], names.values()),
+                "changes": change_rows(conn, json.loads(digest["changes"]), names, scope)}
+
+    def change_rows(conn, rows, names, scope):
+        repos = present.repos_of(conn)
+        return [dict(row, project=names.get(row["project_id"]) or "Dashboard", project_group=row["project_id"] or 0,
+                     src=present.src_link(json.loads(row.get("source", "{}")), repos)) for row in rows
+                if scope is None or row["project_id"] == scope["id"]]
 
     @app.get("/changes", response_class=HTMLResponse)
     @app.get("/changes/{day}", response_class=HTMLResponse)
@@ -533,7 +551,14 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
             with db.transaction(conn):
                 selecting = "owner_person_id" in f
                 if selecting:
-                    hand.set_project_owner(conn, pid, str(f["owner_person_id"]))
+                    selected_id = str(f["owner_person_id"])
+                    if selected_id:
+                        conn.execute("""
+                            INSERT INTO project_person(project_id, person_id)
+                            SELECT ?, id FROM person WHERE CAST(id AS TEXT) = ?
+                            ON CONFLICT(project_id, person_id) DO NOTHING
+                        """, (pid, selected_id))
+                    hand.set_project_owner(conn, pid, selected_id)
                 if "github_login" in f:
                     person_id = work.owner_person_id(conn, pid)
                     if person_id is None or str(person_id) != f.get("person_id", str(person_id) if selecting else None):
@@ -907,7 +932,7 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
 
         return await act(request, "/settings/schedules", do)
 
-    def run_rows(conn, items):
+    def run_rows(conn, items, *, detail=False):
         tz = present.zone(conn)
         now_ = app.state.now()
         ids = [r["id"] for r in items]
@@ -915,7 +940,8 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
         rows = []
         for r in items:
             rows.append({"row": r, "when": present.when_text(r["started_at"], tz, now_), "took": present.run_duration(r), "sources": srcs[r["id"]],
-                         "problems": probs[r["id"]], "counts": views.run_counts(conn, r["id"]), "look": present.RUN_RESULT[r["result"]],
+                         "problem_count": len(probs[r["id"]]), "counts": views.run_counts(conn, r["id"]), "look": present.RUN_RESULT[r["result"]],
+                         "problem_groups": present.group_problems(probs[r["id"]]) if detail else [],
                          "model_reads": views.model_reads(conn, r["id"]), "snapshot": views.kept_snapshot(conn, r["id"])})
         return rows
 
@@ -924,7 +950,7 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
         baseline = views.project_baseline(conn, project) if project else None
         tz, now_ = present.zone(conn), app.state.now()
         feeds = views.feed_status(conn)
-        partial_ids = [run["id"] for feed in feeds.values() if (run := feed["last_run"]) and run["result"] == "PARTIAL"]
+        last_ids = [run["id"] for feed in feeds.values() if (run := feed["last_run"])]
         budget = hand.get_setting(conn, "prose_daily_budget_usd", schedule.PROSE_DAILY_BUDGET)
         bounds = views.local_day_bounds(now_.astimezone(tz).date(), tz)
         return {"baseline_project": project, "baseline": baseline,
@@ -933,7 +959,7 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
                 "feeds": feeds, "feed_info": present.FEED_INFO,
                 "feed_times": {name: present.when_text(feed["last_run"]["started_at"], tz, now_)
                                for name, feed in feeds.items() if feed["last_run"]},
-                "feed_problems": views.run_problems(conn, partial_ids),
+                "feed_problem_counts": {run_id: len(problems) for run_id, problems in views.run_problems(conn, last_ids).items()},
                 "prose_daily_budget_usd": budget,
                 "prose_limit_reached": views.prose_limit_reached(conn, *bounds, budget),
                 "work_hours": hand.get_setting(conn, "work_hours", schedule.WORK_HOURS),
@@ -948,7 +974,7 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
         selected = views.run_record(conn, run_id)
         if selected is None:
             raise StarletteHTTPException(status_code=404)
-        rows = run_rows(conn, [selected])
+        rows = run_rows(conn, [selected], detail=True)
         history = None
         if rows[0]["snapshot"]:
             snapshot = rows[0]["snapshot"]

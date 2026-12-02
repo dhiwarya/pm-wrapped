@@ -1,27 +1,28 @@
 {% extends "base.html" %}
-{% from "_ui.html" import sticker, segbar, health_dialog, proposal_health, srclink %}
+{% from "_ui.html" import sticker, segbar, health_dialog, proposal_health, srclink, empty_state %}
 {% from "_selection.html" import toolbar %}
 {% from "_pull.html" import details as pull_details %}
 {% block title %}Today · pm·dash{% endblock %}
 {% block main %}
-<section class="hero"><div>
-  <div class="eyebrow muted">{{ day_text }}</div>
-  <h1>{{ count }} {{ plural(count, "project") }}.<br>
-    <em>{% if need %}{{ need }} {{ "needs" if need == 1 else "need" }} your call.{% elif pulls is defined and pulls.sources %}No gates need your call.{% else %}Nothing needs your call.{% endif %}</em></h1>
-  {% if snapshot %}
-  <p>Snapshot {{ snap_when }} · {{ sources_read }} {{ plural(sources_read, "source") }} read · {{ problems }} {{ plural(problems, "problem") }}{% if problems %} · <a href="/settings/schedules">see them</a>{% endif %}</p>
-  {% if prose_failed %}<p>Some project prose was not read. <a href="/settings/schedules">See the run details</a></p>{% endif %}
-  {% else %}
-  <p>No run yet. Projects with sources fill in after the first run; others are kept by hand.</p>
-  {% endif %}
-</div></section>
+<div class="vhead"><div><h1>Today</h1>
+  <p>{% if need %}{{ need }} {{ "needs" if need == 1 else "need" }} your call.{% elif pulls is defined and pulls.sources %}No gates need your call.{% else %}Nothing needs your call.{% endif %}</p>
+  <p>{{ day_text }}</p>
+</div></div>
+<div class="card stat-strip" aria-label="Dashboard summary">
+  {% for value, label in ((count, "Projects"), (need, "Gates need your call"), (sources_read, "Sources read"), (problems, "Run problems")) %}
+  <div class="stat"><b>{{ value }}</b><span>{{ label }}</span></div>
+  {% endfor %}
+</div>
+<p class="footnote">{% if snapshot %}Snapshot {{ snap_when }}{% if problems %} · <a href="/settings/schedules">See run problems</a>{% endif %}
+  {% if prose_failed %} · Some project prose was not read. <a href="/settings/schedules">See run details</a>{% endif %}
+  {% else %}Projects with sources fill in after the first run.{% endif %}</p>
 {% if pulls is defined and pulls.sources %}
-<section class="tile t-surface pr-summary">
+<section class="card pr-summary">
   <div class="row"><h2>Pull requests</h2><a class="btn" href="{{ with_query('/work/pulls', p=scope_key) }}">My pull requests</a></div>
   {% set attention = pulls.groups['Needs attention'] %}{% set ready = pulls.groups['Ready to merge'] %}
   {% for label, items in [('Needs attention', attention), ('Ready to merge', ready)] if items %}
     <h3>{{ label }} · {{ items|length }}</h3>
-    <div class="list">{% for item in items[:3] %}
+    <div class="group">{% for item in items[:3] %}
       {{ pull_details(item.pr, item.reviews, item.url, look=item.look, reason=item.reason) }}
     {% endfor %}</div>
   {% endfor %}
@@ -30,22 +31,16 @@
 </section>
 {% endif %}
 {% if not blocks %}
-<section class="tile t-lime empty">
-  <div class="eyebrow">Start here</div>
-  <h2>Add your first project.</h2>
-  <p>Point PM Dash at a GitHub repository or a git repository on this machine, and the onboarding agent proposes its gates, evidence and settings. Or keep it by hand.</p>
-  <a class="pill" href="/projects/new">Add project</a>
-</section>
+{{ empty_state("Add your first project", "Connect a repository to review proposed gates, evidence and settings, or set up the project by hand.", "Add project", "/projects/new") }}
 {% endif %}
-
 {% for b in blocks %}
 {% set p = b.project %}
-<article class="proj" id="project-{{ p.id }}">
+<article class="card proj" id="project-{{ p.id }}">
   <div class="proj-head">
     <h2><a href="/p/{{ p.key }}">{{ p.name }}</a></h2>
     <div class="tagrow">
-      {% if b.sources %}<span class="tag">linked</span>{% if b.aidlc %}<span class="tag">AI-DLC</span>{% endif %}<span class="tag">{{ b.sources }} {{ plural(b.sources, "source") }}</span>{% else %}<span class="tag">manual</span>{% endif %}
-      {% if p.state == "PAUSED" %}<span class="tag">paused</span>{% endif %}
+      {% if b.sources %}<span class="chip neutral"><i aria-hidden="true">◌</i>linked</span>{% if b.aidlc %}<span class="chip neutral"><i aria-hidden="true">◌</i>AI-DLC</span>{% endif %}<span class="chip neutral"><i aria-hidden="true">◌</i>{{ b.sources }} {{ plural(b.sources, "source") }}</span>{% else %}<span class="chip neutral"><i aria-hidden="true">◌</i>manual</span>{% endif %}
+      {% if p.state == "PAUSED" %}<span class="chip neutral"><i aria-hidden="true">◌</i>paused</span>{% endif %}
     </div>
     <span class="spacer"></span>
     {% if b.open_proposals %}<a class="btn primary" href="/p/{{ p.key }}/onboarding">{{ b.open_proposals }} setup {{ plural(b.open_proposals, "proposal") }} to review →</a>{% endif %}
@@ -53,39 +48,34 @@
   </div>
   {% if b.next %}
   {% set g = b.next %}
-  <div class="bento">
-    <div class="tile {{ b.tile }} days s4">
-      <div class="eyebrow">Next gate · {{ g.key }}</div>
-      {% if g.is_past %}
-        <div class="n sm" data-count="{{ g.past }}">{{ g.past }}</div>
-        <div class="what">{{ plural(g.past, "working day") }} past<br>{{ g.name }}</div>
-        <div class="when soft">{{ g.long }} · record the outcome</div>
-      {% else %}
-        <div class="n sm" data-count="{{ g.left }}">{{ g.left }}</div>
-        <div class="what">{{ plural(g.left, "working day") }} to<br>{{ g.name }}</div>
-        <div class="when soft">{{ g.long }}</div>
-      {% endif %}
-      {% if b.later %}<div class="later">{% for l in b.later %}<span>{{ l.key }} · {{ l.short }}</span>{% endfor %}</div>{% endif %}
-    </div>
-
-    <div class="tile {{ g.status.tile }} health s4">
+  <div class="group project-summary">
+    <div class="row project-summary-row"><div class="days">
+      <h3 class="section-title">Next gate</h3><strong>{{ g.name }}</strong>
+      <p class="d">{{ g.long }} · {% if g.is_past %}{{ g.past }} {{ plural(g.past, "working day") }} past · record the outcome{% else %}{{ g.left }} {{ plural(g.left, "working day") }} left{% endif %}</p>
+      <div class="tagrow">
+        <a class="chip neutral" href="/p/{{ p.key }}?tab=gates#g-{{ g.id }}"><i aria-hidden="true">⚑</i>{{ g.key }} · {{ g.short }}</a>
+        {% for l in b.later %}<a class="chip neutral" href="/p/{{ p.key }}?tab=gates#g-{{ l.id }}"><i aria-hidden="true">⚑</i>{{ l.key }} · {{ l.short }}</a>{% endfor %}
+        {% if b.more_gates %}<a class="btn plain" href="/p/{{ p.key }}?tab=gates">+ {{ b.more_gates }} more</a>{% endif %}
+      </div>
+    </div></div>
+    <div class="row project-summary-row"><div class="health">
       {% if g.proposal %}
         {{ proposal_health(p.key, g, "/today") }}
       {% elif g.confirmation %}
-        <div class="eyebrow">Health, set by you</div>
+        <div class="section-title">Health, set by you</div>
         <div class="row">{{ sticker(g.status, big=True) }}</div>
         <div class="was">Since {{ g.confirmed_on }}.{% if g.confirmation.note %} “{{ g.confirmation.note }}”{% endif %}</div>
-        <div class="row"><button class="pill ghost" type="button" data-open="health-{{ g.id }}">Change</button></div>
+        <div class="row"><button class="btn plain" type="button" data-open="health-{{ g.id }}">Change</button></div>
       {% else %}
-        <div class="eyebrow">Health</div>
+        <div class="section-title">Health</div>
         <div class="row">{{ sticker(STATUS.UNKNOWN, big=True) }}</div>
         <div class="was">You have not set a value yet.</div>
-        <div class="row"><button class="pill" type="button" data-open="health-{{ g.id }}">Set value</button></div>
+        <div class="row"><button class="btn primary" type="button" data-open="health-{{ g.id }}">Set value</button></div>
       {% endif %}
-    </div>
+    </div></div>
 
-    <div class="tile t-surface s4">
-      <div class="eyebrow">Acceptance evidence · {{ g.key }}</div>
+    <div class="row project-summary-row"><div>
+      <div class="section-title">Acceptance evidence · {{ g.key }}</div>
       {% if b.evidence.total %}
         {{ segbar(b.evidence) }}
         <p class="summary">{{ b.evidence.line }}</p>
@@ -94,12 +84,12 @@
         <p class="summary">No evidence items yet. Add the things that must be shown to pass this gate.</p>
         <a class="src" href="/p/{{ p.key }}?tab=gates#g-{{ g.id }}">Add evidence →</a>
       {% endif %}
-    </div>
+    </div></div>
 
     {% if b.blockers %}
-    <div class="tile t-pink s12">
-      <div class="eyebrow">Holding things back</div>
-      <h3 class="count-line">{{ b.blocker_count }} {{ plural(b.blocker_count, "thing") }}</h3>
+    <div class="row project-summary-row"><div>
+      <div class="section-title">Holding things back</div>
+      <h3>{{ b.blocker_count }} {{ plural(b.blocker_count, "thing") }}</h3>
       <ol class="blockers">
         {% for x in b.blockers %}
         <li><span class="k">{{ x.age }}</span><span><span class="t">{{ x.detail }}</span><br>
@@ -107,22 +97,22 @@
         {% endfor %}
       </ol>
       {% if b.blocker_count > b.blockers|length %}<p class="d">and {{ b.blocker_count - b.blockers|length }} more on the <a href="/timeline?project={{ p.key }}">timeline</a></p>{% endif %}
-    </div>
+    </div></div>
     {% endif %}
   </div>
   {{ health_dialog(p.key, g, "/today") }}
   {% else %}
-  <div class="bento">
-    <div class="tile {{ b.tile }} days s12">
-      <div class="eyebrow">No gate set</div>
-      <h3 class="big-line">{% if b.open_proposals %}Review the setup the agent proposed.{% else %}Add a gate to see days left.{% endif %}</h3>
-      {% if b.open_proposals %}<a class="pill" href="/p/{{ p.key }}/onboarding">Review proposals</a>{% else %}<a class="pill" href="/p/{{ p.key }}?tab=gates">Add a gate</a>{% endif %}
+  <div class="group project-summary">
+    <div class="row days">
+      <div class="section-title">No gate set</div>
+      <h3>{% if b.open_proposals %}Review the setup the agent proposed.{% else %}Add a gate to see days left.{% endif %}</h3>
+      {% if b.open_proposals %}<a class="btn primary" href="/p/{{ p.key }}/onboarding">Review proposals</a>{% else %}<a class="btn primary" href="/p/{{ p.key }}?tab=gates">Add a gate</a>{% endif %}
     </div>
   </div>
   {% endif %}
   {% if b.num_changes %}
-  <section class="tile t-lime since-tile">
-    <div class="row"><h3>Since the last snapshot</h3><a class="src" href="#changes-project-{{ p.id }}">{{ b.num_changes }} {{ plural(b.num_changes, 'change') }} →</a></div>
+  <section class="card since-tile">
+    <div class="row"><h3>Since the last snapshot</h3><a class="src" href="/changes#project-{{ p.id }}">{{ b.num_changes }} {{ plural(b.num_changes, 'change') }} →</a></div>
     <dl>{% for label, total in b.changes.items() %}<div><dt>{{ label }}</dt><dd>{{ total }}</dd></div>{% endfor %}</dl>
   </section>
   {% endif %}
@@ -131,6 +121,14 @@
 {% if blocks|selectattr("next")|map(attribute="next")|selectattr("needs_call")|rejectattr("proposal.value", "equalto", "UNKNOWN")|list %}{{ toolbar("health", "/health/confirm-selected", "/today", "Confirm selected gates", "health", sticky=true) }}{% endif %}
 <section aria-labelledby="since-yesterday">
   <h2 class="subh" id="since-yesterday">Since yesterday</h2>
-  {% include "_changes.html" %}
+  {% if digest_day %}
+  <div class="grid2 digest-summary">
+    <div class="card"><p class="section-title">{{ short_date(digest_day) }}</p><h3>Weekday story</h3><a class="btn plain" href="/story/{{ digest_day }}">▶ Play story</a></div>
+    <div class="card"><p class="section-title">{{ short_date(digest_day) }}</p><h3>Daily digest</h3>
+      <div class="digest-counts">{% for label, value in digest_counts.items() %}<span><b>{{ value }}</b> {{ label }}</span>{% endfor %}</div>
+      <div class="row"><a class="btn plain" href="/changes/{{ digest_day }}">Open digest</a><a class="btn plain" href="/changes">All digests</a></div>
+    </div>
+  </div>
+  {% else %}<p class="soft">The weekday digest appears after the first scheduled run. <a href="/changes">See changes</a></p>{% endif %}
 </section>
 {% endblock %}

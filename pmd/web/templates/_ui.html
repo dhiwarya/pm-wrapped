@@ -1,10 +1,21 @@
 {# Shared parts of the visual language (Design §6-9). #}
 
-{% macro sticker(status, big=False, extra="") -%}
-<span class="sticker {{ status.cls }}{% if big %} big{% endif %} {{ extra }}"><i aria-hidden="true">{{ status.icon }}</i>{{ status.word }}</span>
+{% macro sticker(status, big=False, extra="", title="") -%}
+<span class="chip {{ {"unk": "neutral", "dash": "neutral", "done": "neutral"}.get(status.cls, status.cls or "neutral") }}{% if extra and extra not in ("sm", "xs") %} {{ extra }}{% endif %}"{% if title %} title="{{ title }}"{% endif %}><i aria-hidden="true">{{ status.icon }}</i>{{ status.word }}</span>
 {%- endmacro %}
 
-{% macro badge(text) -%}<span class="own">{{ text }}</span>{%- endmacro %}
+{% macro badge(text) -%}
+{{ sticker(dict(cls="neutral", icon="◌", word=text)) }}
+{%- endmacro %}
+
+{% macro empty_state(title, message="", action="", href="", icon="◌") -%}
+<section class="card empty">
+  <span class="empty-icon" aria-hidden="true">{{ icon }}</span>
+  <h2>{{ title }}</h2>
+  {% if message %}<p>{{ message }}</p>{% endif %}
+  {% if action %}<a class="btn" href="{{ href }}">{{ action }}</a>{% endif %}
+</section>
+{%- endmacro %}
 
 {% macro segbar(summary, label="") -%}
 <div class="segbar" role="img" aria-label="{% for s in summary.segments %}{{ s.n }} {{ s.word|lower }}{% if not loop.last %}, {% endif %}{% endfor %}">
@@ -34,7 +45,7 @@
 {%- endmacro %}
 
 {% macro proposal_health(project_key, gate, back) -%}
-  <div class="eyebrow">{% if gate.needs_call %}Proposed by PM Dash{% else %}Confirmed{% endif %}</div>
+  <div class="section-title">{% if gate.needs_call %}Proposed by PM Dash{% else %}Confirmed{% endif %}</div>
   <div class="row">{{ sticker(gate.status, big=True) }}{% if gate.needs_call %}{{ proposal_badge(gate.proposal) }}{% endif %}</div>
   {% if gate.confirmation %}
     <p class="was">Confirmed {{ STATUS[gate.confirmation.value].word|lower }} · {{ gate.confirmed_on }}{% if gate.confirmation.note %} · {{ gate.confirmation.note }}{% endif %}</p>
@@ -46,9 +57,9 @@
     <form data-inline method="post" action="/p/{{ project_key }}/gates/{{ gate.id }}/health">
       <input type="hidden" name="back" value="{{ back }}"><input type="hidden" name="proposal_id" value="{{ gate.proposal.id }}">
       <label class="pick"><input type="checkbox" id="pick-health-{{ gate.id }}" data-pick="health" value="{{ gate.id }}" data-project="{{ project_key }}" aria-label="Select health proposal for {{ project_key }} {{ gate.key }}"> Select</label>
-      <button class="pill" type="submit" name="confirm" value="1">Confirm proposal</button>
+      <button class="btn primary" type="submit" name="confirm" value="1">Confirm proposal</button>
     </form>{% endif %}
-    <button class="pill ghost" type="button" data-open="health-{{ gate.id }}">{{ 'Override' if gate.needs_call else 'Change' }}</button>
+    <button class="btn plain" type="button" data-open="health-{{ gate.id }}">{{ 'Override' if gate.needs_call else 'Change' }}</button>
   </div>
 {%- endmacro %}
 

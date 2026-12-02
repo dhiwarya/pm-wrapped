@@ -2,7 +2,7 @@
 {% from '_ui.html' import srclink %}
 {% block title %}Source · pm·dash{% endblock %}
 {% block main %}
-<section class="tile t-surface">
+<section class="card">
   <h1>{{ fact.kind|replace('.', ' ')|replace('_',' ')|capitalize }}</h1>
   <p>{{ fact.subject_key }} · {{ 'Read by model' if fact.read_by == 'MODEL' else 'Read by program' }}{% if fact.fact_date %} · {{ fact.fact_date }}{% endif %}</p>
   {% if value.text %}<p>{{ value.text }}</p>{% endif %}

@@ -4,7 +4,7 @@
 {% block main %}
 <p><a href="/changes/{{ digest.day }}">Read the full digest</a></p>
 <dialog class="story-player" aria-labelledby="story-title" data-story data-slide="{{ slide }}">
-  <header class="story-toolbar">
+  <header class="story-toolbar glass">
     <h1 id="story-title">{{ short_date(digest.day) }} story</h1>
     <button type="button" class="btn" data-story-pause aria-pressed="false">Pause</button>
     <a class="btn" href="{{ with_query('/today', p=scope_key) }}" aria-label="Close story" data-story-close>Close</a>
@@ -13,26 +13,31 @@
   <div class="story-feedback" role="status"></div>
   <div class="story-count" data-story-count aria-live="polite"></div>
   {% for card in cards %}
-  <section class="tile slide story-card {{ {'OPENING':'t-lime', 'DAYS':'t-violet', 'DECISION':'t-butter', 'CHANGES':'t-blue', 'WAITING':'t-pink', 'AGENT':'t-lime', 'PROJECT':'t-mint', 'MORE':'t-tangerine', 'CLOSING':'t-night'}[card.kind] }}" id="story-card-{{ loop.index0 }}" data-story-card {% if loop.index0 != slide %}hidden{% endif %}>
+  <section class="card slide story-card {{ {'OPENING':'t-lime', 'DAYS':'t-violet', 'DECISION':'t-butter', 'CHANGES':'t-blue', 'WAITING':'t-pink', 'AGENT':'t-lime', 'PROJECT':'t-mint', 'MORE':'t-tangerine', 'CLOSING':'t-night'}[card.kind] }}" id="story-card-{{ loop.index0 }}" data-story-card {% if loop.index0 != slide %}hidden{% endif %}>
     {% if card.hero is defined %}<div class="huge" aria-hidden="true">{{ card.hero }}</div>{% endif %}
     <h2>{{ card.title }}</h2>
     {% if card.kind == 'DECISION' %}{{ sticker(STATUS[card.value], big=True) }}{% endif %}
-    {% for line in card.lines %}<p>{{ line }}</p>{% endfor %}
+    {% for line in card.lines[:8] %}<p>{{ digest_inline(line)|safe }}</p>{% endfor %}
+    {% if card.lines|length > 8 %}
+    <details class="story-more"><summary class="btn plain">Show all {{ card.lines|length }}</summary>
+      {% for line in card.lines[8:] %}<p>{{ digest_inline(line)|safe }}</p>{% endfor %}
+    </details>
+    {% endif %}
     {% if card.live_confirmation %}<p>Currently confirmed {{ card.live_confirmation|lower }}.</p>{% endif %}
     {% if card.can_confirm %}
     <div class="row">
       <form data-inline method="post" action="/p/{{ card.project_key }}/gates/{{ card.gate_id }}/health">
         <input type="hidden" name="proposal_id" value="{{ card.proposal_id }}">
         <input type="hidden" name="back" value="/story/{{ digest.day }}?slide={{ loop.index }}">
-        <button class="pill" type="submit" name="confirm" value="1">Confirm</button>
+        <button class="btn primary" type="submit" name="confirm" value="1">Confirm</button>
       </form>
-      <button type="button" class="pill ghost" data-story-next>Decide later</button>
+      <button type="button" class="btn plain" data-story-next>Decide later</button>
     </div>
     {% endif %}
-    {% if card.kind == 'CLOSING' %}<a class="pill" href="{{ with_query('/today', p=scope_key) }}">Open the dashboard</a>{% endif %}
+    {% if card.kind == 'CLOSING' %}<a class="btn primary" href="{{ with_query('/today', p=scope_key) }}">Open the dashboard</a>{% endif %}
   </section>
   {% endfor %}
-  <footer class="story-toolbar"><button type="button" class="btn" data-story-prev>Previous</button><button type="button" class="btn" data-story-next>Next</button></footer>
+  <footer class="story-toolbar glass"><button type="button" class="btn" data-story-prev>Previous</button><button type="button" class="btn" data-story-next>Next</button></footer>
 </dialog>
 <script src="/static/story.js?v={{ asset_versions['story.js'] }}" defer></script>
 {% endblock %}
