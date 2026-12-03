@@ -91,13 +91,13 @@ class AgentFixture:
     def current_head(self):
         return git(self.remote, "rev-parse", "refs/heads/" + self.pr["head"]["ref"]).strip() if self.remote else self.sha
 
-    def local_remote(self, root, *, conflicts=False):
+    def local_remote(self, root, *, conflicts=False, base_changes=None):
         seed = make_repo(root / "seed", {"item.txt": "original\n", **INSTRUCTIONS})
         self.topic = root / "owner-topic"
         git(seed, "worktree", "add", "-b", BRANCH, str(self.topic))
         commit(self.topic, {"item.txt": "owner\n"}, "Owner's first change")
         if conflicts:
-            commit(seed, {"item.txt": "base\n"}, "Base change")
+            commit(seed, {"item.txt": "base\n", **(base_changes or {})}, "Base change")
             self.pr.update(mergeable=False, mergeable_state="dirty")
         self.remote = root / "fixture.git"
         git(seed, "clone", "--bare", "--no-local", str(seed), str(self.remote))
@@ -334,6 +334,96 @@ def test_ask_prepares_sparse_merge_waits_for_push_and_preserves_answer(agent, tm
     assert all(WRITE_PLACEHOLDER not in path.read_text() for path in folder.rglob("*") if path.is_file())
 
 
+@pytest.fixture
+def large_base_merge(agent, tmp_path):
+    base_files = {f"base-example-{i}.txt": "base additions\n" * 25 for i in range(11)}
+    base_files.update({"CLAUDE.md": "updated base instructions\n", "uv.lock": "updated base lockfile\n",
+                       "base-example.bin": b"\0fixture", "base-placeholder.txt": "fixture sk-" + "x" * 32 + "\n",
+                       "certs/base-example.pem": "fixture certificate placeholder\n"})
+    agent.local_remote(tmp_path, conflicts=True, base_changes={"item.txt": "base\n" + "retained line\n" * 4, **base_files})
+    return base_files
+
+
+@pytest.mark.parametrize("mode", ["AUTO", "ASK"])
+def test_merge_checks_count_only_resolved_changes(agent, large_base_merge, mode):
+    agent.mode(mode)
+    original = agent.current_head()
+    base = git(agent.remote, "rev-parse", "main").strip()
+
+    def model(task, inputs, *, cwd, **kwargs):
+        result = resolving_model(task, inputs, cwd=cwd, **kwargs)
+        (cwd / "item.txt").write_text("base and owner\n" + "retained line\n" * 4)
+        return result
+
+    agent.tick(model)
+    action = agent.action()
+    assert (action["files_changed"], action["lines_changed"]) == (1, 2)
+    if mode == "ASK":
+        assert action["result"] == "PREPARED", action
+        assert agent.current_head() == original
+        assert agent.escalation()["kind"] == "APPROVE_PUSH"
+        agent.answer("Push")
+        agent.tick(model_that_must_not_run, minutes=15)
+        assert agent.escalation()["state"] == "ANSWERED"
+    assert agent.action()["result"] == "PUSHED", agent.action()
+    assert git(agent.remote, "show", "-s", "--format=%P", BRANCH).split() == [original, base]
+    for path, body in large_base_merge.items():
+        expected = body.decode() if isinstance(body, bytes) else body
+        assert git(agent.remote, "show", f"{BRANCH}:{path}") == expected
+    assert git(agent.remote, "show", f"{BRANCH}:item.txt") == "base and owner\n" + "retained line\n" * 4
+    patch = agent.config.data_dir / "actions" / str(action["id"]) / "diff.patch"
+    assert patch.read_text() == git(agent.remote, "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-renames",
+                                    original, BRANCH, "--")
+
+
+@pytest.mark.parametrize(("case", "rule", "question"), [
+    ("protected", "R-W6 case 2", "Changed protected paths: CLAUDE.md"),
+    ("large", "R-W6 case 3", "The diff exceeds 10 files or 200 changed lines."),
+    ("credential", "Credential scan", "The change contains something that looks like a credential in item.txt:1. Nothing was committed."),
+], ids=["protected", "large", "credential"])
+def test_merge_checks_still_guard_agent_edits(agent, large_base_merge, case, rule, question):
+    original = agent.current_head()
+
+    def model(task, inputs, *, cwd, **kwargs):
+        result = resolving_model(task, inputs, cwd=cwd, **kwargs)
+        if case == "protected":
+            (cwd / "CLAUDE.md").write_text("instructions edited by the model\n")
+        elif case == "large":
+            (cwd / "item.txt").write_text("resolution line\n" * 201)
+        else:
+            (cwd / "item.txt").write_text("fixture sk-" + "y" * 32 + "\n")
+        return result
+
+    agent.tick(model)
+    action = agent.action()
+    assert action["result"] == "ESCALATED", action
+    assert agent.escalation()["rule"] == rule
+    assert agent.escalation()["question"] == question
+    assert agent.current_head() == original and not agent.posts
+    if case == "large":
+        assert (action["files_changed"], action["lines_changed"]) == (1, 202)
+        agent.answer("Go ahead")
+        agent.tick(model_that_must_not_run, minutes=15)
+        assert agent.action()["result"] == "PUSHED", agent.action()
+        assert agent.escalation()["state"] == "ANSWERED"
+
+
+def test_prepared_merge_requires_original_pr_head_as_first_parent(agent, large_base_merge):
+    agent.mode("ASK")
+    agent.tick(resolving_model)
+    action = agent.action()
+    assert action["result"] == "PREPARED", action
+    item = work.agent_item(agent.conn, agent.item_id)
+    tree = agent.tree(agent.config, item)
+    prepared = action["prepared_sha"]
+    swapped = git(tree.path, "commit-tree", f"{prepared}^{{tree}}", "-p", f"{prepared}^2", "-p", f"{prepared}^1",
+                  "-m", "Fixture merge with parents swapped").strip()
+    tick = loop.WorkTick(agent.conn, agent.config, None, NOW, agent.factory)
+    with pytest.raises(BranchRefused, match="no longer matches the checked, unprotected diff"):
+        tick.deliver(item, dict(action, prepared_sha=swapped), tree, approved=agent.escalation())
+    assert agent.current_head() == item["head_sha"] and not agent.posts
+
+
 @pytest.mark.parametrize("protection", ["default", "protected"])
 def test_does_not_push_to_default_or_protected_branch(remote_agent, protection):
     agent = remote_agent
@@ -416,6 +506,70 @@ def test_outsider_input_is_never_sent_to_the_model(agent):
     assert agent.action()["result"] == "ESCALATED"
     assert agent.escalation()["rule"] == "R-W6 case 4"
     assert agent.posts == []
+
+
+def test_adding_reviewer_to_team_requeues_outside_input(agent, monkeypatch):
+    event_id = agent.review(actor="@Fixture-New-Reviewer", body="Use the updated example value")
+    agent.tick(model_that_must_not_run)
+    assert agent.escalation()["rule"] == "R-W6 case 4"
+    reviewer = agent.conn.execute("SELECT id FROM person WHERE display_name = 'Reviewer'").fetchone()[0]
+    hand.add_alias(agent.conn, reviewer, "GITHUB", "fixture-new-reviewer")
+    agent.observe()
+    assert agent.escalation()["state"] == "STALE"
+    assert tuple(agent.conn.execute("SELECT trusted, handled_by_action_id FROM work_event WHERE id = ?",
+                                    (event_id,)).fetchone()) == (0, None)
+
+    monkeypatch.setattr(WorkTree, "prepare", lambda self: None)
+    monkeypatch.setattr(WorkTree, "pr_files", lambda self: {"item.txt"})
+    monkeypatch.setattr(WorkTree, "pr_diff", lambda self: "")
+
+    def model(task, inputs, **kwargs):
+        assert [(event["event"], event["body"]) for event in inputs["events"]] == [(str(event_id), "Use the updated example value")]
+        return report(outcome="UNSURE")
+
+    agent.tick(model, minutes=15)
+    assert agent.action()["kind"] == "APPLY_INPUT"
+    assert agent.action()["model_asked"] == 1
+
+
+@pytest.mark.parametrize("case", ["other_outsider", "answered", "missing_event"])
+def test_outside_input_card_stays_open_without_all_pending_actors_trusted(agent, case):
+    agent.review(actor="fixture-new-reviewer")
+    if case in ("other_outsider", "missing_event"):
+        agent.comments.append(dict(agent.comments[0], id=52, user={"login": "fixture-other-reviewer"},
+                                   html_url=PR_URL + "#discussion_r52"))
+        agent.observe()
+    agent.tick(model_that_must_not_run)
+    assert agent.escalation()["rule"] == "R-W6 case 4"
+    if case == "answered":
+        agent.answer("Ignore this input")
+    elif case == "missing_event":
+        agent.conn.execute("DELETE FROM work_event WHERE github_id = 'review_comments:52'")
+        agent.comments.pop()
+    reviewer = agent.conn.execute("SELECT id FROM person WHERE display_name = 'Reviewer'").fetchone()[0]
+    hand.add_alias(agent.conn, reviewer, "GITHUB", "fixture-new-reviewer")
+    agent.observe()
+    assert agent.escalation()["state"] == "OPEN"
+    if case == "answered":
+        agent.tick(model_that_must_not_run, minutes=15)
+        assert agent.escalation()["state"] == "ANSWERED"
+
+
+def test_outside_issue_card_retires_when_author_joins_team(agent):
+    source = agent.conn.execute("SELECT * FROM source WHERE id = ?", (agent.sid,)).fetchone()
+    row = dict(number=7, title="Example issue", src_url="", state="OPEN")
+    raw = dict(state="open", user={"login": "Fixture-Reporter"}, assignees=[{"login": "fixture-owner"}])
+    work.update_item(agent.conn, source, row, raw, "ISSUE", {"fixture-owner"}, [], STAMP)
+    tick = loop.WorkTick(agent.conn, agent.config, None, NOW, agent.factory, model=model_that_must_not_run)
+    issue.run(tick, {(agent.sid, 7): raw})
+    assert agent.escalation()["rule"] == "R-W6 case 4"
+    item_id = agent.escalation()["work_item_id"]
+    assert json.loads(agent.escalation()["context"])["event_ids"] == []
+    reviewer = agent.conn.execute("SELECT id FROM person WHERE display_name = 'Reviewer'").fetchone()[0]
+    hand.add_alias(agent.conn, reviewer, "GITHUB", "@fixture-reporter")
+    work.update_item(agent.conn, source, row, raw, "ISSUE", {"fixture-owner"}, [], STAMP)
+    assert agent.escalation()["state"] == "STALE"
+    assert [(candidate.item["id"], candidate.kind) for candidate in queue.candidates(agent.conn, NOW)] == [(item_id, "PLAN_ISSUE")]
 
 
 def test_off_or_missing_credentials_do_not_act(agent):
@@ -662,6 +816,9 @@ def test_validation_gates_before_commit(agent, tmp_path, case, expected):
     class Candidate:
         path = tmp_path
 
+        def merge_parent(self, end=None):
+            return None
+
         def changed_paths(self):
             return {"uv.lock"} if case == "protected" else {"item.txt"}
 
@@ -680,7 +837,7 @@ def test_validation_gates_before_commit(agent, tmp_path, case, expected):
         def diff(self, end=None):
             return {"item.txt": 2000 if case == "size" else 2}, b"fixture diff\n"
 
-        def credential_diff(self, end=None):
+        def credential_diff(self, end=None, paths=None):
             if case.startswith("credential-"):
                 return b"diff --git a/item.txt b/item.txt\n--- a/item.txt\n+++ b/item.txt\n@@ -2 +2 @@\n-old\n+" + b"sk-" + b"x" * 32
             return self.diff(end)[1]

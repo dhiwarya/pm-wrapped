@@ -237,8 +237,18 @@ class WorkTree:
     def conflicts(self):
         return set(self._paths("diff", "--name-only", "-z", "--diff-filter=U", "--"))
 
-    def changed_paths(self):
-        start = self.item["head_sha"]
+    def merge_parent(self, end=None):
+        if end is None and not (self._linked_git_dir() / "MERGE_HEAD").is_file():
+            return None
+        ref = f"{end}^2" if end else "MERGE_HEAD"
+        result = self._run("rev-parse", "--verify", "--quiet", ref, statuses=(0, 1))
+        return result.stdout.decode().strip() if result.returncode == 0 else None
+
+    def first_parent(self, end):
+        return self._run("rev-parse", "--verify", f"{end}^1").stdout.decode().strip()
+
+    def changed_paths(self, start=None):
+        start = self.item["head_sha"] if start is None else start
         return set(self._paths("diff", "--no-renames", "--name-only", "-z", start, "--")
                    + self._paths("diff", "--cached", "--no-renames", "--name-only", "-z", start, "--")
                    + self._paths("ls-files", "--others", "--exclude-standard", "-z"))
@@ -267,20 +277,28 @@ class WorkTree:
     def staged_paths(self):
         return set(self._paths("diff", "--cached", "--no-renames", "--name-only", "-z", self.item["head_sha"], "--"))
 
-    def diff(self, end=None):
-        revision = [self.item["head_sha"], end] if end else ["--cached", self.item["head_sha"]]
-        raw = self._paths("diff", "--numstat", "--no-renames", "-z", *revision, "--")
+    def diff_changes(self, start, end=None):
+        revision = [start, end] if end else ["--cached", start]
         changes = {}
-        for line in raw:
+        for line in self._paths("diff", "--numstat", "--no-renames", "-z", *revision, "--"):
             added, removed, path = line.split("\t", 2)
             changes[path] = None if added == "-" or removed == "-" else int(added) + int(removed)
+        return changes
+
+    def diff(self, end=None):
+        start = self.item["head_sha"]
+        revision = [start, end] if end else ["--cached", start]
+        changes = self.diff_changes(start, end)
         patch = self._run("diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-renames", *revision, "--").stdout
         return changes, patch
 
-    def credential_diff(self, end=None):
+    def credential_diff(self, end=None, paths=None):
+        if paths is not None and not paths:
+            return b""
+        pathspecs = [] if paths is None else [f":(literal){path}" for path in sorted(paths)]
         revision = [self.item["head_sha"], end] if end else ["--cached", self.item["head_sha"]]
         return self._run("diff", "--text", "--no-ext-diff", "--no-textconv", "--no-renames",
-                         "--src-prefix=a/", "--dst-prefix=b/", "--unified=0", *revision, "--").stdout
+                         "--src-prefix=a/", "--dst-prefix=b/", "--unified=0", *revision, "--", *pathspecs).stdout
 
     def _identity(self):
         name, email = self.config.git_name.strip(), self.config.git_email.strip()

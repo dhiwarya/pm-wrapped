@@ -233,6 +233,7 @@ def test_outside_team_escalation_links_to_team_and_input(client, conn, saved_wor
     card = response.text.split(f'id="escalation-{escalation_id}"', 1)[1].split("</section>", 1)[0]
     body, details = card.split('<details class="esc-more">', 1)
     assert '<a href="/settings/project?p=WIDGET&amp;tab=sources#project-team">Add them to the project team</a>' in body
+    assert "This closes the card and the agent applies their input at its next run." in body
     assert "mock-reviewer is not on the project team." in body
     assert "Details · 1 input" in details
     assert "<b>mock-reviewer</b> · Comment" in details

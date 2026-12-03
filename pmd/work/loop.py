@@ -48,6 +48,23 @@ def _is_input_path(path):
     return path == ".pmd-input" or path.startswith(".pmd-input/")
 
 
+def _own_paths(head_paths, base_paths, conflicts):
+    return (head_paths & base_paths) | conflicts
+
+
+def _own_changes(tree, changes, merged_base, *, end=None, conflicts=frozenset()):
+    if merged_base is None:
+        return changes.keys(), changes
+    base_changes = tree.diff_changes(merged_base, end)
+    paths = _own_paths(changes.keys(), base_changes.keys(), conflicts)
+    counted = {}
+    for path in changes.keys() & paths:
+        # A conflict resolved to the base version has zero changed lines against it.
+        head_lines, base_lines = changes[path], base_changes.get(path, 0)
+        counted[path] = None if head_lines is None or base_lines is None else min(head_lines, base_lines)
+    return paths, counted
+
+
 def _merge_status(pr):
     status = pr.get("mergeable_state") or "unknown"
     if pr.get("mergeable") is False:
@@ -439,20 +456,25 @@ class WorkTick:
         fresh = self._authorize(item, action, approved=approved)
         action_id = action["id"]
         folder = self.folder(action_id)
+        end = action["prepared_sha"]
         try:
             saved = json.loads((folder / "output" / "checked.json").read_text())
-            changes, patch = tree.diff(action["prepared_sha"])
+            changes, patch = tree.diff(end)
+            merged_base = tree.merge_parent(end)
+            parent_matches = merged_base is None or tree.first_parent(end) == item["head_sha"]
+            paths, counted = _own_changes(tree, changes, merged_base, end=end, conflicts=set(saved.get("conflicts", ())))
             checked_patch = (folder / "diff.patch").read_bytes()
         except (OSError, ValueError, GitError):
             raise BranchRefused("The checked commit or its recorded validation is unavailable.") from None
-        if patch != checked_patch or decide.protected_paths(changes, fresh):
+        if not parent_matches or patch != checked_patch or decide.protected_paths(paths, fresh):
             raise BranchRefused("The prepared change no longer matches the checked, unprotected diff.")
         if (saved["check_command"], saved["check_network"]) != (fresh["check_command"], fresh["check_network"]):
             raise BranchRefused("The source check command changed. Request a new action to run the current checks.")
-        rule = decide.diff_rule(changes, set(saved["allowed"]), max_files=fresh["max_files"], max_lines=fresh["max_lines"])
+        rule = decide.diff_rule(counted, set(saved["allowed"]), max_files=fresh["max_files"], max_lines=fresh["max_lines"])
         if rule and not override:
             raise BranchRefused(rule)
-        if self.credential_block(item, action_id, tree.credential_diff(action["prepared_sha"]), prepared=True):
+        if self.credential_block(item, action_id, tree.credential_diff(end, paths=paths if merged_base else None),
+                                 prepared=True):
             if approved:
                 self._close(approved)
             return
@@ -689,6 +711,9 @@ class Attempt:
             self.tick.escalate(self.item, self.id, "CHECKS", "The source check command still fails.",
                                rule="R-W8", prepared=str(self.folder / "check.log"))
 
+    def _own_worktree_paths(self, paths, merged_base):
+        return _own_paths(paths, self.tree.changed_paths(merged_base), self.conflicts) if merged_base else paths
+
     def validate(self, report, answer):
         self.tick.step(self.id, "Checking the result")
         if report is None or report.plan is not None:
@@ -707,23 +732,29 @@ class Attempt:
         paths = self.tree.changed_paths() | self.conflicts
         if markers := self.tree.markers(paths):
             raise RetryCheck("markers", "Conflict markers remain in: " + ", ".join(markers))
+        merged_base = self.tree.merge_parent()
+        own = self._own_worktree_paths(paths, merged_base)
         staged = self.tree.staged_paths()
-        if any(_is_input_path(path) or SECRET_NAME.search(Path(path).name) for path in staged):
+        # A secret-like name that only came from the merged base is already on the base branch.
+        if (any(_is_input_path(path) for path in staged)
+                or any(SECRET_NAME.search(Path(path).name) for path in staged & own)):
             self.tick.finish(self.id, "FAILED", "An input or secret-pattern path is staged.", check_result="FAILED")
             return
-        if protected := decide.protected_paths(paths, self.item):
+        if protected := decide.protected_paths(own, self.item):
             self.escalate("RULE", "Changed protected paths: " + ", ".join(protected), "R-W6 case 2")
             return
         self.tree.stage()
         if self.tree.conflicts():
             raise RetryCheck("markers", "The index contains unresolved conflict entries.")
         changes, patch = self.tree.diff()
+        paths, counted = _own_changes(self.tree, changes, merged_base, conflicts=self.conflicts)
         allowed = self.allowed | self.tree.unmodified_merge_paths(self.merge_entries)
-        rule = decide.diff_rule(changes, allowed, max_files=self.item["max_files"], max_lines=self.item["max_lines"])
-        if self.tick.credential_block(self.item, self.id, self.tree.credential_diff()):
+        rule = decide.diff_rule(counted, allowed, max_files=self.item["max_files"], max_lines=self.item["max_lines"])
+        if self.tick.credential_block(self.item, self.id, self.tree.credential_diff(paths=paths if merged_base else None)):
             return
-        self._record_diff(changes, patch)
-        if any(_is_input_path(path) or SECRET_NAME.search(Path(path).name) for path in changes):
+        self._record_diff(counted, patch)
+        if (any(_is_input_path(path) for path in changes)
+                or any(SECRET_NAME.search(Path(path).name) for path in counted)):
             self.tick.finish(self.id, "FAILED", "An input or secret-pattern path is staged.", check_result="FAILED")
             return
         if rule:
@@ -778,14 +809,17 @@ class Attempt:
         if self.tree.remote_head() != self.item["head_sha"]:
             raise HeadMoved("The remote PR head moved before approval.")
         paths = self.tree.changed_paths()
+        merged_base = self.tree.merge_parent()
         if (not report or self.tree.conflicts() or self.tree.markers(paths)
-                or decide.protected_paths(paths, self.item) or any(_is_input_path(path) for path in paths)):
+                or decide.protected_paths(self._own_worktree_paths(paths, merged_base), self.item)
+                or any(_is_input_path(path) for path in paths)):
             raise BranchRefused("The rule-stopped change no longer passes the mandatory checks.")
         self.tree.stage()
         changes, patch = self.tree.diff()
         if patch != (self.folder / "diff.patch").read_bytes():
             raise BranchRefused("The rule-stopped diff changed before approval.")
-        if (self.tick.credential_block(self.item, self.id, self.tree.credential_diff())
+        paths, _ = _own_changes(self.tree, changes, merged_base, conflicts=self.conflicts)
+        if (self.tick.credential_block(self.item, self.id, self.tree.credential_diff(paths=paths if merged_base else None))
                 or not self.run_checks(patch) or self.review_questions(report)):
             self.tick._close(escalation)
             return
@@ -826,8 +860,10 @@ class Attempt:
         sha = self.tree.commit(self.id, report.summary, urls)
         if self.tree.diff(sha)[1] != (self.folder / "diff.patch").read_bytes():
             raise GitError("The commit differs from the checked diff.")
-        _json_file(self.folder / "output" / "checked.json",
-                   dict(allowed=sorted(allowed), check_command=self.item["check_command"], check_network=self.item["check_network"]))
+        checked = dict(allowed=sorted(allowed), check_command=self.item["check_command"], check_network=self.item["check_network"])
+        if self.conflicts:
+            checked["conflicts"] = sorted(self.conflicts)
+        _json_file(self.folder / "output" / "checked.json", checked)
         with transaction(self.tick.conn):
             self.tick.conn.execute("UPDATE agent_action SET prepared_sha = ?, summary = ? WHERE id = ?",
                                    (sha, report.summary, self.id))

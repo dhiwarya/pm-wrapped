@@ -258,15 +258,14 @@ def agent_control(conn, item):
 
 def agent_events(conn, item):
     # Trust can change between polling and delivery. Use the current hand data.
-    team = _team(conn, item["project_id"])
-    owners, _ = owner_logins(conn, item["project_id"])
+    trusted = trusted_logins(conn, item["project_id"])
     sent = {row[0] for row in conn.execute("""
         SELECT r.sent_url FROM work_reply r JOIN agent_action a ON a.id = r.action_id
         WHERE a.work_item_id = ? AND r.sent_url <> ''
     """, (item["id"],))}
     for event in _events(conn, item["id"]):
-        actor = event["actor_raw"].lower()
-        yield dict(event, trusted=actor in owners or team.get(actor, (None, False))[1], agent_reply=event["url"] in sent)
+        actor = event["actor_raw"].lower().removeprefix("@")
+        yield dict(event, trusted=actor in trusted, agent_reply=event["url"] in sent)
 
 
 def mark_handled(conn, action_id, event_ids):
@@ -375,10 +374,12 @@ def _belongs(item, owners):
     return author in owners or any(assignee.lower() in owners for assignee in details.get(field, ()))
 
 
-def _stale_escalations(conn, item, item_id, events, deleted, control, closing_pr, at):
+def _stale_escalations(conn, item, item_id, events, deleted, control, closing_pr, at, trusted):
     remaining = []
     removed = set(deleted)
+    event_actors = {}
     for event in events:
+        event_actors[str(event["id"])] = event["actor_raw"].lower().removeprefix("@")
         if event["github_id"] in deleted or event["github_id"] in control["dismissed"] or str(event["id"]) in control["dismissed"]:
             removed.update((str(event["id"]), event["github_id"]))
     for escalation in _open_escalations(conn, item_id):
@@ -398,6 +399,13 @@ def _stale_escalations(conn, item, item_id, events, deleted, control, closing_pr
                  or ((kind == "CHECKS" or escalation["action_kind"] == "FIX_CHECKS") and item["checks_state"] == "PASSING")
                  or (escalation["action_kind"] == "RESOLVE_CONFLICT" and item["merge_state"] in ("CLEAN", "BLOCKED"))
                  or (item["kind"] == "ISSUE" and closing_pr is not None))
+        if not stale and escalation["rule"] == "R-W6 case 4" and escalation["answered_at"] is None:
+            event_ids = context.get("event_ids", ())
+            if event_ids:
+                stale = all(str(event_id) in event_actors and event_actors[str(event_id)] in trusted
+                            for event_id in event_ids)
+            elif item["kind"] == "ISSUE":
+                stale = item["author_raw"].lower().removeprefix("@") in trusted
         if stale:
             conn.execute("UPDATE escalation SET state = 'STALE', closed_at = ? WHERE id = ?", (at, escalation["id"]))
             conn.execute("""
@@ -470,7 +478,8 @@ def update_item(conn, source, row, payload, kind, owners, reviews, at, *, closin
                 for raw in object_list(payload.get(field)) if raw.get("id")}
         deleted.update(set(previous_details.get("deleted_inputs", ())) - seen)
         details["deleted_inputs"] = sorted(deleted)
-    escalations = _stale_escalations(conn, item, item_id, events, deleted, control, closing_pr, at)
+    trusted = owners | {actor for actor, (_, is_team_member) in team.items() if is_team_member}
+    escalations = _stale_escalations(conn, item, item_id, events, deleted, control, closing_pr, at, trusted)
     actions = [dict(a) for a in conn.execute("SELECT * FROM agent_action WHERE work_item_id = ? ORDER BY id DESC", (item_id,))]
     mode = _agent_mode(conn, source["id"])
     if is_issue:
