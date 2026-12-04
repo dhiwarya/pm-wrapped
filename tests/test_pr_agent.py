@@ -532,6 +532,59 @@ def test_adding_reviewer_to_team_requeues_outside_input(agent, monkeypatch):
     assert agent.action()["model_asked"] == 1
 
 
+@pytest.mark.parametrize("prior_card", [False, True])
+def test_anyone_source_applies_outside_review_input(agent, monkeypatch, prior_card):
+    settings = {"mode": "AUTO", "confirm": "1", "input_from": "ANYONE"}
+    if not prior_card:
+        hand.save_source_agent(agent.conn, agent.sid, settings)
+    event_id = agent.review(actor="@Fixture-Stranger")
+    agent.comments.append(dict(agent.comments[0], id=52, user={"login": "fixture-owner"},
+                               html_url=PR_URL + "#discussion_r52"))
+    agent.observe()
+    if prior_card:
+        agent.tick(model_that_must_not_run)
+        assert (agent.escalation()["state"], agent.escalation()["rule"]) == ("OPEN", "R-W6 case 4")
+        hand.save_source_agent(agent.conn, agent.sid, settings)
+        agent.observe()
+        assert agent.escalation()["state"] == "STALE"
+    assert agent.conn.execute("SELECT trusted FROM work_event WHERE id = ?", (event_id,)).fetchone()[0] == int(not prior_card)
+
+    monkeypatch.setattr(WorkTree, "prepare", lambda self: None)
+    monkeypatch.setattr(WorkTree, "pr_files", lambda self: {"item.txt"})
+    monkeypatch.setattr(WorkTree, "pr_diff", lambda self: "")
+
+    def model(task, inputs, **kwargs):
+        assert [(event["event"], event["body"]) for event in inputs["events"]] == [(str(event_id), "Use a clearer value")]
+        return report(outcome="UNSURE")
+
+    agent.tick(model, minutes=15)
+    assert agent.action()["kind"] == "APPLY_INPUT"
+    assert agent.action()["model_asked"] == 1
+    assert not agent.conn.execute("SELECT 1 FROM escalation WHERE rule = 'R-W6 case 4' AND state = 'OPEN'").fetchone()
+
+
+def test_switching_to_anyone_keeps_an_answered_outside_input_card_open(agent):
+    agent.review(actor="fixture-stranger")
+    agent.tick(model_that_must_not_run)
+    agent.answer("Ignore this input")
+    hand.save_source_agent(agent.conn, agent.sid, {"mode": "AUTO", "confirm": "1", "input_from": "ANYONE"})
+    agent.observe()
+    assert (agent.escalation()["state"], agent.escalation()["rule"]) == ("OPEN", "R-W6 case 4")
+    agent.tick(model_that_must_not_run, minutes=15)
+    assert agent.escalation()["state"] == "ANSWERED"
+
+
+def test_anyone_trust_is_limited_to_its_source(agent):
+    other_source = hand.add_source(agent.conn, agent.pid, "https://github.com/invented-agent/another", key="another")
+    event_id = agent.review(actor="fixture-stranger")
+    hand.save_source_agent(agent.conn, agent.sid, {"mode": "AUTO", "confirm": "1", "input_from": "ANYONE"})
+    item = work.agent_item(agent.conn, agent.item_id)
+    event = next(event for event in work.agent_events(agent.conn, item) if event["id"] == event_id)
+    assert event["trusted"] and item["input_from"] == "ANYONE"
+    assert "" not in work.trusted_logins(agent.conn, agent.pid, agent.sid)
+    assert event["actor_raw"] not in work.trusted_logins(agent.conn, agent.pid, other_source)
+
+
 @pytest.mark.parametrize("case", ["other_outsider", "answered", "missing_event"])
 def test_outside_input_card_stays_open_without_all_pending_actors_trusted(agent, case):
     agent.review(actor="fixture-new-reviewer")
@@ -952,9 +1005,10 @@ def test_check_command_uses_clean_environment_and_reports_network_fallback(tmp_p
     assert checks.check(tree, item) == (True, b"clean\n", "network not isolated")
 
 
-def test_answer_is_applied_once_without_changing_the_hand_row(agent):
-    event_id = agent.review()
-    agent.mode("ASK")
+@pytest.mark.parametrize(("input_from", "actor"), [("TEAM", "fixture-reviewer"), ("ANYONE", "fixture-stranger")])
+def test_answer_is_applied_once_without_changing_the_hand_row(agent, input_from, actor):
+    hand.save_source_agent(agent.conn, agent.sid, {"mode": "ASK", "confirm": "1", "input_from": input_from})
+    event_id = agent.review(actor=actor)
     item = work.agent_item(agent.conn, agent.item_id)
     tick = loop.WorkTick(agent.conn, agent.config, None, NOW, agent.factory)
     action_id = tick.action(item, "APPLY_INPUT")

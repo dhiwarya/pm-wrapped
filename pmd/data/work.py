@@ -218,15 +218,29 @@ def _team(conn, project_id):
     )}
 
 
-def trusted_logins(conn, project_id):
+class _TrustedLogins:
+    def __init__(self, members=(), *, anyone=False):
+        self.members = members
+        self.anyone = anyone
+
+    def __contains__(self, actor):
+        actor = actor.strip().lower().removeprefix("@")
+        return bool(actor) and (self.anyone or actor in self.members)
+
+
+def trusted_logins(conn, project_id, source_id):
+    row = conn.execute("SELECT input_from FROM source_agent WHERE source_id = ?", (source_id,)).fetchone()
+    if row and row[0] == "ANYONE":
+        return _TrustedLogins(anyone=True)
     owners, _ = owner_logins(conn, project_id)
-    return owners | {actor for actor, (_, trusted) in _team(conn, project_id).items() if trusted}
+    return _TrustedLogins(owners | {actor for actor, (_, trusted) in _team(conn, project_id).items() if trusted})
 
 
 def agent_item(conn, item_id, *, include_off=False):
     row = conn.execute("""
         SELECT w.*, s.key AS source_key, s.github_repo AS repository, s.project_id, p.key AS project_key,
-               coalesce(a.mode, 'OFF') AS mode, a.check_command, a.check_network, a.protected_paths, a.branch_prefix,
+               coalesce(a.mode, 'OFF') AS mode, coalesce(a.input_from, 'TEAM') AS input_from,
+               a.check_command, a.check_network, a.protected_paths, a.branch_prefix,
                coalesce(a.max_lines, 200) AS max_lines, coalesce(a.max_files, 10) AS max_files
         FROM work_item w JOIN source s ON s.id = w.source_id
         JOIN project p ON p.id = s.project_id LEFT JOIN source_agent a ON a.source_id = s.id
@@ -258,14 +272,13 @@ def agent_control(conn, item):
 
 def agent_events(conn, item):
     # Trust can change between polling and delivery. Use the current hand data.
-    trusted = trusted_logins(conn, item["project_id"])
+    trusted = trusted_logins(conn, item["project_id"], item["source_id"])
     sent = {row[0] for row in conn.execute("""
         SELECT r.sent_url FROM work_reply r JOIN agent_action a ON a.id = r.action_id
         WHERE a.work_item_id = ? AND r.sent_url <> ''
     """, (item["id"],))}
     for event in _events(conn, item["id"]):
-        actor = event["actor_raw"].lower().removeprefix("@")
-        yield dict(event, trusted=actor in trusted, agent_reply=event["url"] in sent)
+        yield dict(event, trusted=event["actor_raw"] in trusted, agent_reply=event["url"] in sent)
 
 
 def mark_handled(conn, action_id, event_ids):
@@ -328,12 +341,13 @@ def refresh_issue_turn(conn, item_id, *, at):
     """, (result.state, result.turn, owner, result.state, at, item_id))
 
 
-def _observed_events(item, previous, payload, team, owners):
+def _observed_events(item, previous, payload, team, trusted):
     def event(github_id, kind, raw, *, body="", actor=None):
         actor = actor or raw.get("user") or raw.get("actor") or {}
-        person_id, trusted = team.get(login(actor), (None, False))
+        actor_login = login(actor)
+        person_id, _ = team.get(actor_login, (None, False))
         return {"github_id": github_id, "kind": kind, "actor_raw": actor.get("login") or "",
-                "actor_person_id": person_id, "trusted": int(trusted or login(actor) in owners),
+                "actor_person_id": person_id, "trusted": int(actor_login in trusted),
                 "body": body or raw.get("body") or "", "path": raw.get("path") or "",
                 "line": raw.get("line") or raw.get("original_line"), "url": raw.get("html_url") or item["url"],
                 "at": raw.get("submitted_at") or raw.get("created_at") or item["checked_at"]}
@@ -379,7 +393,7 @@ def _stale_escalations(conn, item, item_id, events, deleted, control, closing_pr
     removed = set(deleted)
     event_actors = {}
     for event in events:
-        event_actors[str(event["id"])] = event["actor_raw"].lower().removeprefix("@")
+        event_actors[str(event["id"])] = event["actor_raw"]
         if event["github_id"] in deleted or event["github_id"] in control["dismissed"] or str(event["id"]) in control["dismissed"]:
             removed.update((str(event["id"]), event["github_id"]))
     for escalation in _open_escalations(conn, item_id):
@@ -405,7 +419,7 @@ def _stale_escalations(conn, item, item_id, events, deleted, control, closing_pr
                 stale = all(str(event_id) in event_actors and event_actors[str(event_id)] in trusted
                             for event_id in event_ids)
             elif item["kind"] == "ISSUE":
-                stale = item["author_raw"].lower().removeprefix("@") in trusted
+                stale = item["author_raw"] in trusted
         if stale:
             conn.execute("UPDATE escalation SET state = 'STALE', closed_at = ? WHERE id = ?", (at, escalation["id"]))
             conn.execute("""
@@ -461,8 +475,9 @@ def update_item(conn, source, row, payload, kind, owners, reviews, at, *, closin
             "active": (owner_issue(raw, owners) if is_issue else owner_pull(raw, owners) if kind == "PR" else active)}
     item_id = upsert_item(conn, item)
     team = _team(conn, source["project_id"])
+    trusted = trusted_logins(conn, source["project_id"], source["id"])
     if observed:
-        insert_events(conn, item_id, _observed_events(item, previous, payload, team, owners))
+        insert_events(conn, item_id, _observed_events(item, previous, payload, team, trusted))
     events = _events(conn, item_id)
     control = state.controls(_controls(conn, item), paused=conn.execute(
         "SELECT 1 FROM setting WHERE key = 'agent_paused' AND lower(value) IN ('1', 'true', 'on', 'yes')"
@@ -478,7 +493,6 @@ def update_item(conn, source, row, payload, kind, owners, reviews, at, *, closin
                 for raw in object_list(payload.get(field)) if raw.get("id")}
         deleted.update(set(previous_details.get("deleted_inputs", ())) - seen)
         details["deleted_inputs"] = sorted(deleted)
-    trusted = owners | {actor for actor, (_, is_team_member) in team.items() if is_team_member}
     escalations = _stale_escalations(conn, item, item_id, events, deleted, control, closing_pr, at, trusted)
     actions = [dict(a) for a in conn.execute("SELECT * FROM agent_action WHERE work_item_id = ? ORDER BY id DESC", (item_id,))]
     mode = _agent_mode(conn, source["id"])
@@ -503,6 +517,7 @@ def update_item(conn, source, row, payload, kind, owners, reviews, at, *, closin
 
 _WORK_SCOPE = """SELECT w.*, s.key AS source_key, s.github_repo AS repository,
                        p.key AS project_key, p.name AS project, p.id AS project_id, ps.colour,
+                       coalesce(a.input_from, 'TEAM') AS input_from,
                        coalesce(a.mode, 'OFF') AS agent_mode, person.display_name AS turn_person
                 FROM work_item w JOIN source s ON s.id = w.source_id
                 JOIN project p ON p.id = s.project_id JOIN project_setting ps ON ps.project_id = p.id

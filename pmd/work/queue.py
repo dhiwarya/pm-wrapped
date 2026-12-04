@@ -97,7 +97,7 @@ def approved_plan(conn, item):
 
 
 def trusted_authors(conn, item):
-    return work.trusted_logins(conn, item["project_id"])
+    return work.trusted_logins(conn, item["project_id"], item["source_id"])
 
 
 def _issue_choice(conn, item, approved):
@@ -201,7 +201,7 @@ def _candidate(conn, item, now, provider, available, max_attempts):
             # The tick still takes a slot to record its existing escalation.
             reason = {"R-W6 case 4": "Outside the project team", "R-W6 case 9": "USD budget left below 1 cent",
                       "R-W8": "Today's attempt limit reached"}[blocked[1]]
-        elif issue and item["author_raw"].lower() not in trusted_authors(conn, item):
+        elif issue and item["author_raw"] not in trusted_authors(conn, item):
             reason = "Outside the project team"
     return Candidate(priority, kind, item, events, record, reason, escalation_id, take_slot and item["mode"] != "OFF")
 

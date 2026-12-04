@@ -116,6 +116,7 @@ def save_source_agent(conn, source_id, fields):
     mode = _choice(fields.get("mode"), ("OFF", "ASK", "AUTO"), "Agent mode")
     if mode != "OFF" and fields.get("confirm") != "1":
         raise InputError("Confirm the agent's write permissions before saving ASK or AUTO.")
+    input_from = _choice(fields.get("input_from", "TEAM"), ("TEAM", "ANYONE"), "Act on input from")
     prefix = _text(fields.get("branch_prefix", "pmd/"), "Branch prefix", required=True, max_len=100)
     if not re.fullmatch(r"(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)+", prefix) or ".." in prefix or any(
         part.endswith((".", ".lock")) for part in prefix.rstrip("/").split("/")
@@ -135,12 +136,13 @@ def save_source_agent(conn, source_id, fields):
         _one(conn, "SELECT id FROM source WHERE id = ? AND github_repo <> ''", (source_id,))
         conn.execute("""
             INSERT INTO source_agent(source_id, mode, check_command, protected_paths, branch_prefix,
-                                     max_lines, max_files, check_network)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                     max_lines, max_files, check_network, input_from)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(source_id) DO UPDATE SET mode = excluded.mode, check_command = excluded.check_command,
               protected_paths = excluded.protected_paths, branch_prefix = excluded.branch_prefix,
-              max_lines = excluded.max_lines, max_files = excluded.max_files, check_network = excluded.check_network
-        """, (source_id, mode, command, json.dumps(paths), prefix, lines, files, int(network)))
+              max_lines = excluded.max_lines, max_files = excluded.max_files, check_network = excluded.check_network,
+              input_from = excluded.input_from
+        """, (source_id, mode, command, json.dumps(paths), prefix, lines, files, int(network), input_from))
 
 
 def save_agent_model(conn, fields):

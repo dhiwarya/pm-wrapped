@@ -27,7 +27,7 @@ PLACEHOLDER = "example-placeholder"
 
 
 @pytest.fixture
-def issue_feed(config, conn, monkeypatch):
+def issue_feed(config, conn, monkeypatch, request):
     config = replace(config, git_name="Fixture Owner", git_email="fixture@example.invalid")
     project = hand.create_project(conn, "ISSUE", "Issue fixture")
     source = hand.add_source(conn, project, f"https://github.com/{REPO}", key="fixture", role="CODE")
@@ -41,8 +41,14 @@ def issue_feed(config, conn, monkeypatch):
         path.touch(mode=0o600)
         path.write_text(PLACEHOLDER, encoding="utf-8")
     person = {"login": "fixture-owner"}
-    issue = dict(number=41, title="Adjust the example", body="Use the new value.", state="open", user=person,
-                 assignees=[person], html_url=ISSUE_URL, updated_at=NOW.isoformat(), comments=0)
+    author = {"login": getattr(request, "param", person["login"])}
+    comments = [] if author == person else [
+        dict(id=1, user={"login": "fixture-commenter"}, body="An example from the fixture.",
+             html_url=ISSUE_URL + "#issuecomment-1", created_at=NOW.isoformat()),
+        dict(id=2, user=person, body="Owner's note", html_url=ISSUE_URL + "#issuecomment-2", created_at=NOW.isoformat()),
+    ]
+    issue = dict(number=41, title="Adjust the example", body="Use the new value.", state="open", user=author,
+                 assignees=[person], html_url=ISSUE_URL, updated_at=NOW.isoformat(), comments=len(comments))
     posts = []
     remote = {}
 
@@ -55,7 +61,9 @@ def issue_feed(config, conn, monkeypatch):
             return httpx.Response(200, json=[issue])
         if path == f"{API}/issues/41":
             return httpx.Response(200, json=issue)
-        assert path in {f"{API}/issues/41/{name}" for name in ("comments", "timeline", "sub_issues")} | {f"{API}/pulls"}
+        if path == f"{API}/issues/41/comments":
+            return httpx.Response(200, json=comments)
+        assert path in {f"{API}/issues/41/{name}" for name in ("timeline", "sub_issues")} | {f"{API}/pulls"}
         return httpx.Response(200, json=[])
 
     def write(request):
@@ -147,6 +155,46 @@ def test_issue_plan_then_approved_work_opens_draft(conn, client, tmp_path, monke
     poll(45)
     assert len(requests) == 1
     assert conn.execute("SELECT state FROM work_item WHERE kind = 'ISSUE'").fetchone()[0] == "PR_OPEN"
+
+
+@pytest.mark.parametrize("issue_feed", ["fixture-reporter"], indirect=True)
+@pytest.mark.parametrize("prior_card", [False, True])
+def test_anyone_source_plans_outside_issue(conn, tmp_path, monkeypatch, issue_feed, prior_card):
+    hand.set_setting(conn, "agent_provider", "claude")
+    source, requests, remote, poll = issue_feed
+    remote["path"] = tmp_path
+    settings = {"mode": "AUTO", "confirm": "1"}
+    if prior_card:
+        hand.save_source_agent(conn, source, settings)
+        poll(0)
+        assert tuple(conn.execute("SELECT state, rule FROM escalation").fetchone()) == ("OPEN", "R-W6 case 4")
+    hand.save_source_agent(conn, source, dict(settings, input_from="ANYONE"))
+
+    def prepare_issue(tree, base):
+        tree.path.mkdir(parents=True, exist_ok=True)
+        tree.item.update(base=base, head_sha="1" * 40)
+        return tree.item["head_sha"]
+
+    def model(prompt, schema, *, cwd, **kwargs):
+        inputs = json.loads((cwd / ".pmd-input" / "action.json").read_text())
+        assert inputs["number"] == 41
+        assert [comment["body"] for comment in inputs["comments"]] == ["An example from the fixture.", "Owner's note"]
+        return cli.CliResult({
+            "outcome": "CHANGED", "summary": "Adjust example", "inputs": [], "conflicts": [], "doubts": [],
+            "plan": {"steps": ["Write the new value"], "files": ["example.txt"], "check": "Read the file", "size": "S"},
+        })
+
+    monkeypatch.setattr(WorkTree, "prepare_issue", prepare_issue)
+    monkeypatch.setattr(WorkTree, "visible_files", lambda self: {"example.txt"})
+    monkeypatch.setattr(WorkTree, "changed_paths", lambda self: set())
+    monkeypatch.setattr(WorkTree, "head", lambda self: self.item["head_sha"])
+    monkeypatch.setattr(cli, "call", model)
+    poll(15)
+    assert tuple(conn.execute("SELECT kind, model_asked FROM agent_action ORDER BY id DESC").fetchone()) == ("PLAN_ISSUE", 1)
+    assert conn.execute("SELECT kind FROM escalation WHERE state = 'OPEN'").fetchone()[0] == "PLAN"
+    assert [row[0] for row in conn.execute("SELECT state FROM escalation WHERE rule = 'R-W6 case 4'")] == (
+        ["STALE"] if prior_card else [])
+    assert not requests
 
 
 def test_new_issue_in_off_source_gets_no_plan(conn, issue_feed):

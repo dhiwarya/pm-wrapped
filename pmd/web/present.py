@@ -667,6 +667,12 @@ def work_read_times(conn, project_key):
     return stamps
 
 
+def work_escalation_question(row, item):
+    if row.get("rule") == "R-W6 case 4" and item["input_from"] == "ANYONE":
+        return "This repository now accepts input from anyone who can comment."
+    return row["question"]
+
+
 def work_overview(conn, now, scope):
     project_key = scope["key"] if scope else None
     lists = work_lists(conn, project_key)
@@ -687,7 +693,9 @@ def work_overview(conn, now, scope):
         if item:
             url = https_url(item["url"])
             if entry["kind"] == "ESCALATION" and item["kind"] != "REVIEW_OWED":
-                url = f"{work.work_href(item)}#escalation-{entry['escalation']['id']}"
+                escalation = entry["escalation"]
+                url = f"{work.work_href(item)}#escalation-{escalation['id']}"
+                entry = dict(entry, escalation=dict(escalation, question=work_escalation_question(escalation, item)))
             entry = dict(entry, ref=work_ref(item["repository"], item["number"]), url=url)
         rows.append(entry)
     prs = sorted(filter(open_work, lists["pulls"]["items"]), key=lambda item: PR_ORDER.get(item["state"], len(PR_ORDER)))
@@ -713,6 +721,7 @@ def agent_settings(conn, config, project_key):
 
     sources = conn.execute("""
         SELECT s.id, s.github_repo, p.name AS project, coalesce(a.mode, 'OFF') AS mode,
+               coalesce(a.input_from, 'TEAM') AS input_from,
                coalesce(a.check_command, '') AS check_command, coalesce(a.protected_paths, '[]') AS protected_paths,
                coalesce(a.branch_prefix, 'pmd/') AS branch_prefix, coalesce(a.max_lines, 200) AS max_lines,
                coalesce(a.max_files, 10) AS max_files, coalesce(a.check_network, 0) AS check_network
@@ -841,7 +850,7 @@ def work_escalation(conn, row, events, item, trusted, artifact):
     kind_label = ESCALATION_KIND_LABELS.get(kind, kind.replace("_", " ").capitalize())
     reason = ESCALATION_REASONS.get(rule, "")
     team_href = ""
-    if rule == "R-W6 case 4":
+    if rule == "R-W6 case 4" and item["input_from"] == "TEAM":
         reason = outside_team_reason(inputs, item, trusted)
         project_key = item.get("project_key")
         project_query = f"p={url_quote(project_key, safe='')}&" if project_key else ""
@@ -859,9 +868,10 @@ def work_escalation(conn, row, events, item, trusted, artifact):
                 source_urls=list(dict.fromkeys(url for value in urls if isinstance(value, str) and (url := https_url(value)))),
                 editable=kind in ("PLAN", "CLOSE", "QUESTION"),
                 prepared="" if prepared.endswith(("/diff.patch", "/check.log")) else prepared,
-                kind_label=kind_label,
+                kind_label=kind_label, question=work_escalation_question(row, item),
                 reason=reason, team_href=team_href, choices=choices, instruction=instruction,
-                also_asked=[question for case in context.get("cases", ()) if (question := case.get("question")) and question.strip()],
+                also_asked=[work_escalation_question(case, item) for case in context.get("cases", ())
+                            if (case.get("question") or "").strip()],
                 inputs=inputs, head_short=context.get("head_sha", "")[:7])
 
 
@@ -914,7 +924,8 @@ def work_detail(conn, now, detail, artifact):
     activity.sort(key=lambda entry: (datetime.fromisoformat(entry["at"]), entry["id"]), reverse=True)
     events = {str(event["id"]): event for event in detail["events"]}
     escalation_rows = detail["open_escalations"]
-    trusted = work.trusted_logins(conn, item["project_id"]) if any(row["rule"] == "R-W6 case 4" for row in escalation_rows) else set()
+    trusted = (work.trusted_logins(conn, item["project_id"], item["source_id"])
+               if any(row["rule"] == "R-W6 case 4" for row in escalation_rows) else set())
     escalations = [work_escalation(conn, row, events, item, trusted, artifact) for row in escalation_rows]
     return {"item": item, "links": links, "activity": activity, "escalations": escalations, "closing_url": closing_url,
             "item_control": control}

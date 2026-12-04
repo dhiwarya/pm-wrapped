@@ -240,6 +240,25 @@ def test_outside_team_escalation_links_to_team_and_input(client, conn, saved_wor
     assert f'<a class="src" href="{SOURCE}">Open on GitHub</a>' in details
 
 
+def test_open_outside_team_escalation_uses_current_source_setting(client, conn, saved_work):
+    item_id, event_id = conn.execute("SELECT work_item_id, id FROM work_event").fetchone()
+    question = "An input came from outside the project team."
+    escalation_id = conn.execute(
+        "INSERT INTO escalation (work_item_id, kind, rule, question, context, options, recommended, created_at) "
+        "VALUES (?, 'RULE', 'R-W6 case 4', ?, ?, ?, 0, ?)",
+        (item_id, question, json.dumps({"event_ids": [event_id]}), json.dumps(["Ignore this input"]), WHEN),
+    ).lastrowid
+    hand.save_source_agent(conn, saved_work, {"mode": "OFF", "input_from": "ANYONE"})
+
+    detail = client.get(PR + "?p=WIDGET").text
+    card = detail.split(f'id="escalation-{escalation_id}"', 1)[1].split("</section>", 1)[0]
+    for page in (card, client.get("/?p=WIDGET").text):
+        assert "This repository now accepts input from anyone who can comment." in page
+        assert question not in page
+    assert "mock-reviewer is not on the project team." not in card
+    assert "Add them to the project team" not in card
+
+
 @pytest.mark.parametrize(("authors", "kind", "author", "trusted", "reason"), [
     (["mock-a"], "PR", "mock-opener", set(), "mock-a is not on the project team."),
     (["mock-a", "mock-b"], "PR", "", set(), "mock-a and mock-b are not on the project team."),
@@ -271,9 +290,16 @@ def test_agent_settings_validate_and_save(client, conn, saved_work):
     assert "Agent source settings saved." in post(client, endpoint, dict(fields, confirm="1")).text
     row = dict(conn.execute("SELECT * FROM source_agent").fetchone())
     assert row["mode"] == "ASK" and row["check_command"] == fields["check_command"]
+    assert row["input_from"] == "TEAM"
     assert json.loads(row["protected_paths"]) == ["docs/", "**/schema.yml"]
     assert (row["branch_prefix"], row["max_lines"], row["max_files"], row["check_network"]) == ("pmd/fixture/", 120, 6, 1)
-    assert "selected>ASK" in client.get("/settings/agent").text
+    page = client.get("/settings/agent").text
+    assert "selected>ASK" in page and '<option value="TEAM" selected>Project team only</option>' in page
+    assert "Act on input from is not a valid choice." in post(client, endpoint, dict(fields, confirm="1", input_from="ALL")).text
+    assert "Agent source settings saved." in post(client, endpoint, dict(fields, confirm="1", input_from="ANYONE")).text
+    assert conn.execute("SELECT input_from FROM source_agent").fetchone()[0] == "ANYONE"
+    source_form = client.get("/settings/agent").text.split(f'action="{endpoint}"', 1)[1].split("</form>", 1)[0]
+    assert '<option value="ANYONE" selected>Anyone who can comment</option>' in source_form
     limits = {"agent_daily_budget_usd": "8.50", "agent_action_budget_usd": "1.75", "agent_actions_per_tick": "4",
               "agent_attempts_per_day": "1"}
     assert "positive dollar amount" in post(client, "/settings/agent/limits", dict(limits, agent_action_budget_usd="NaN")).text
