@@ -726,7 +726,10 @@ def agent_settings(conn, config, project_key):
                coalesce(a.input_from, 'TEAM') AS input_from,
                coalesce(a.check_command, '') AS check_command, coalesce(a.protected_paths, '[]') AS protected_paths,
                coalesce(a.branch_prefix, 'pmd/') AS branch_prefix, coalesce(a.max_lines, 200) AS max_lines,
-               coalesce(a.max_files, 10) AS max_files, coalesce(a.check_network, 0) AS check_network
+               coalesce(a.max_files, 10) AS max_files, coalesce(a.check_network, 0) AS check_network,
+               coalesce(a.merge_approved, 0) AS merge_approved, coalesce(a.merge_method, 'SQUASH') AS merge_method,
+               coalesce(a.merge_exclude_bases, '[]') AS merge_exclude_bases, coalesce(a.merge_wait_minutes, 10) AS merge_wait_minutes,
+               coalesce(a.delete_branch, 0) AS delete_branch, coalesce(a.rerequest_review, 1) AS rerequest_review
         FROM source s JOIN project p ON p.id = s.project_id LEFT JOIN source_agent a ON a.source_id = s.id
         WHERE p.state <> 'ARCHIVED' AND s.github_repo <> '' AND (? IS NULL OR p.key = ?)
         ORDER BY p.name, s.github_repo
@@ -737,7 +740,8 @@ def agent_settings(conn, config, project_key):
     model = work.agent_model(conn)
     cli_status, isolation_error = codex_editor.status(config, model["provider"])
     suggestions = dict(codex=work.AGENT_MODEL_DEFAULTS["model"], claude=config.claude_model or "")
-    return {"agent_sources": [dict(row, protected_paths="\n".join(json.loads(row["protected_paths"]))) for row in sources],
+    return {"agent_sources": [dict(row, protected_paths="\n".join(json.loads(row["protected_paths"])),
+                                  merge_exclude_bases="\n".join(json.loads(row["merge_exclude_bases"]))) for row in sources],
             "agent_limits": limits,
             "agent_model": model, "model_suggestions": suggestions, "agent_cli_status": cli_status,
             "agent_isolation_error": isolation_error,
@@ -775,6 +779,7 @@ ESCALATION_KIND_LABELS = {
     "RULE": "Needs your OK",
     "QUESTION": "A reviewer asked",
     "APPROVE_PUSH": "Approve the push",
+    "APPROVE_MERGE": "Approve the merge",
     "CHECKS": "Checks still fail",
     "LIMIT": "Today's limit reached",
     "PLAN": "Approve the plan",
@@ -932,7 +937,8 @@ def work_detail(conn, now, detail, artifact):
                if any(row["rule"] == "R-W6 case 4" for row in escalation_rows) else set())
     escalations = [work_escalation(conn, row, events, item, trusted, artifact) for row in escalation_rows]
     return {"item": item, "links": links, "activity": activity, "escalations": escalations, "closing_url": closing_url,
-            "item_control": control}
+            "item_control": control,
+            "agent_next_step": queue.pr_next_step(conn, item["id"], now.astimezone(tz)) if item["kind"] == "PR" else ""}
 
 
 def work_graph(conn, project_key, scope, open_filter, gates_filter, view):

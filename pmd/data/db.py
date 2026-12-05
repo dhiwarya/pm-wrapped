@@ -121,16 +121,27 @@ def migrate(conn: sqlite3.Connection) -> list[int]:
         if version in done:
             continue
         sql = f.read_text(encoding="utf-8")
+        rebuild = sql.startswith("-- rebuild referenced tables\n")
+        # A table rebuild preserves the IDs referenced by other tables. Disable cascades
+        # during the rebuild and check the references before committing it.
+        foreign_keys = rebuild and conn.execute("PRAGMA foreign_keys").fetchone()[0]
+        if foreign_keys:
+            conn.execute("PRAGMA foreign_keys = OFF")
         try:
-            conn.executescript(
-                f"BEGIN IMMEDIATE;\n{sql}\nINSERT INTO schema_version(version) VALUES ({version});\nCOMMIT;"
-            )
+            conn.executescript(f"BEGIN IMMEDIATE;\n{sql}")
+            if rebuild and conn.execute("PRAGMA foreign_key_check").fetchone():
+                raise sqlite3.IntegrityError("Migration left an invalid foreign key.")
+            conn.execute("INSERT INTO schema_version(version) VALUES (?)", (version,))
+            conn.execute("COMMIT")
         except sqlite3.Error:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
             if conn.execute("SELECT 1 FROM schema_version WHERE version = ?", (version,)).fetchone():
                 continue  # another process finished this migration while we waited
             raise
+        finally:
+            if foreign_keys:
+                conn.execute("PRAGMA foreign_keys = ON")
         applied.append(version)
     with transaction(conn):
         ensure_change_log_triggers(conn)

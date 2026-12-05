@@ -18,6 +18,8 @@ ACTION_WORDS = {
     "RESOLVE_CONFLICT": "Resolve conflicts",
     "APPLY_INPUT": "Apply review feedback",
     "FIX_CHECKS": "Fix failing checks",
+    "UPDATE_BRANCH": "Update branch",
+    "MERGE": "Merge",
     "PLAN_ISSUE": "Plan issue",
     "WORK_ISSUE": "Implement issue plan",
     "OPEN_PR": "Open draft PR",
@@ -118,6 +120,47 @@ def _issue_choice(conn, item, approved):
     return None
 
 
+def pr_version(details):
+    return json.dumps(details.get("merge_version"), separators=(",", ":"))
+
+
+def next_github_action(conn, item, details, now):
+    """Return the next GitHub action, an applicable merge answer, or the reason to wait."""
+    if not details.get("active") or details.get("fork"):
+        return None, None, "Waiting for an eligible owner PR", None
+    if details.get("raw_merge_status") == "behind" and item["mode"] != "OFF" and item["head_sha"]:
+        update = conn.execute("""
+            SELECT result FROM agent_action WHERE work_item_id = ? AND kind = 'UPDATE_BRANCH' AND start_sha = ?
+        """, (item["id"], item["head_sha"])).fetchone()
+        if update:
+            reason = ("Waiting for GitHub to update the branch" if update["result"] in ("PUSHED", None)
+                      else "Waiting for the PR head to change before asking GitHub to update the branch")
+            return None, None, reason, None
+        return "UPDATE_BRANCH", None, "", None
+    if reason := decide.merge_hold(item, details, now):
+        return None, None, reason, None
+    open_cards = conn.execute("""
+        SELECT e.*, a.choice FROM escalation e LEFT JOIN escalation_answer a ON a.escalation_id = e.id
+        WHERE e.work_item_id = ? AND e.state = 'OPEN' ORDER BY e.kind = 'APPROVE_MERGE', e.id
+    """, (item["id"],)).fetchall()
+    if open_cards:
+        card = dict(open_cards[0])
+        context = json.loads(card["context"])
+        if (len(open_cards) == 1 and card["kind"] == "APPROVE_MERGE" and card["choice"]
+                and work.answer_choice(card["kind"], card["choice"]) == "merge"
+                and context.get("head_sha") == item["head_sha"] and context.get("base") == item["base"]):
+            return "MERGE", card, "", None
+        return "MERGE", None, "Waiting for your answer", card["id"]
+    previous = conn.execute("""
+        SELECT result, pr_version FROM agent_action WHERE work_item_id = ? AND kind = 'MERGE' ORDER BY id DESC LIMIT 1
+    """, (item["id"],)).fetchone()
+    if previous and previous["result"] == "MERGED":
+        return None, None, "Merged", None
+    if previous and previous["pr_version"] == pr_version(details):
+        return None, None, "Waiting for the PR to change before merging", None
+    return "MERGE", None, "", None
+
+
 @dataclass
 class Candidate:
     priority: int
@@ -140,15 +183,16 @@ def _candidate(conn, item, now, provider, available, max_attempts):
     elif item["author_raw"].lower() not in owners:
         return None
     control = work.agent_control(conn, item)
-    answered = answers(conn, item)
+    answered = [answer for answer in answers(conn, item) if answer["kind"] != "APPROVE_MERGE"]
     waiting = conn.execute("""
-        SELECT id, state FROM escalation WHERE work_item_id = ?
+        SELECT id, state FROM escalation WHERE work_item_id = ? AND kind <> 'APPROVE_MERGE'
           AND (state = 'OPEN' OR json_extract(context, '$.wait_day') = ?)
         ORDER BY state = 'OPEN' DESC, id LIMIT 1
     """, (item["id"], now.date().isoformat())).fetchone()
     lower = not issue and stacked(conn, item)
     fork = not issue and details.get("fork", False)
     events, record = [], None
+    github_reason, github_escalation = "", None
     if issue:
         if answered:
             priority, kind, record = 0, "ANSWER", answered[0]
@@ -172,10 +216,12 @@ def _candidate(conn, item, now, provider, available, max_attempts):
         """, (item["id"],)).fetchone()
         kind = decide.choose_action(item, events, has_answer=bool(answered), has_reply=bool(pending),
                                     control={"paused": False, "owner_takes": False})
+        record = answered[0] if kind == "ANSWER" else dict(pending) if kind == "SEND_REPLY" else None
         if not kind:
-            return None
+            kind, record, github_reason, github_escalation = next_github_action(conn, item, details, now)
+            if not kind:
+                return None
         priority = decide.ORDER[kind]
-        record = answered[0] if answered else dict(pending) if pending else None
 
     reason, escalation_id, take_slot = "", None, True
     if control["paused"]:
@@ -190,6 +236,8 @@ def _candidate(conn, item, now, provider, available, max_attempts):
             reason, escalation_id = "Waiting for your answer", waiting["id"]
         else:
             reason = "Waiting until tomorrow"
+    elif github_reason:
+        reason, escalation_id, take_slot = github_reason, github_escalation, False
     elif kind not in ("ANSWER", "SEND_REPLY") and lower:
         reason, take_slot = "Waiting for a lower stacked PR", False
     elif kind in ("PLAN_ISSUE", "WORK_ISSUE", "RESOLVE_CONFLICT", "APPLY_INPUT", "FIX_CHECKS"):
@@ -204,6 +252,31 @@ def _candidate(conn, item, now, provider, available, max_attempts):
         elif issue and item["author_raw"] not in trusted_authors(conn, item):
             reason = "Outside the project team"
     return Candidate(priority, kind, item, events, record, reason, escalation_id, take_slot and item["mode"] != "OFF")
+
+
+def pr_next_step(conn, item_id, now):
+    item = work.agent_item(conn, item_id, include_off=True)
+    if not item:
+        return ""
+    owners, _ = work.owner_logins(conn, item["project_id"])
+    if item["author_raw"].lower() not in owners:
+        return ""
+    control = work.agent_control(conn, item)
+    if control["paused"] or control["owner_takes"]:
+        return "Paused" if control["paused"] else "You took it over"
+    daily, spent, _ = spend(conn, now)
+    candidate = _candidate(conn, item, now, work.agent_model(conn)["provider"], budget(conn, daily, spent), attempt_limit(conn))
+    if candidate and candidate.reason:
+        return candidate.reason
+    if item["mode"] == "OFF":
+        return "Merging is off for this repository"
+    if not candidate:
+        return next_github_action(conn, item, json.loads(item["details"]), now)[2]
+    if candidate.kind == "UPDATE_BRANCH":
+        return f"Will update the branch with `{item['base']}`"
+    if candidate.kind == "MERGE":
+        return "Will ask you to approve merging" if item["mode"] == "ASK" and not candidate.record else f"Will merge into `{item['base']}`"
+    return ACTION_WORDS[candidate.kind]
 
 
 def candidates(conn, now, *, item_ids=None, financials=None):
@@ -356,7 +429,7 @@ def snapshot(conn, now, *, data_dir=None, project_key=None):
     status["sources"] = [source for source in sources if in_scope(source)]
     off = [dict(source, count=off_counts[source["id"]]) for source in status["sources"] if source["mode"] == "OFF"]
     done, failed = conn.execute("""
-        SELECT count(*) FILTER (WHERE result IN ('PUSHED', 'NO_CHANGE')),
+        SELECT count(*) FILTER (WHERE result IN ('PUSHED', 'MERGED', 'NO_CHANGE')),
                count(*) FILTER (WHERE result = 'FAILED')
         FROM agent_action WHERE ended_at >= ? AND ended_at < ?
           AND work_item_id IN (SELECT value FROM json_each(?))

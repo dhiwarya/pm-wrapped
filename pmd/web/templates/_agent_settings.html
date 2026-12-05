@@ -38,6 +38,21 @@
         <label class="row setting-row"><span>Changed lines</span><input type="number" name="max_lines" min="1" max="100000" value="{{ source.max_lines }}" required></label>
         <label class="row setting-row"><span>Changed files</span><input type="number" name="max_files" min="1" max="10000" value="{{ source.max_files }}" required></label>
         <label class="row setting-row"><span>Check network</span><input class="switch" type="checkbox" name="check_network" value="1"{% if source.check_network %} checked{% endif %}></label>
+      <fieldset>
+        <legend>Merging</legend>
+        <label class="row setting-row"><span>Merge approved PRs</span><input class="switch" type="checkbox" name="merge_approved" value="1"{% if source.merge_approved %} checked{% endif %}></label>
+        <label class="row setting-row"><span>Merge method</span><select name="merge_method">
+          {% for value, label in (("MERGE", "Merge"), ("SQUASH", "Squash"), ("REBASE", "Rebase")) %}
+          <option value="{{ value }}"{% if value == source.merge_method %} selected{% endif %}>{{ label }}</option>
+          {% endfor %}
+        </select></label>
+        <label class="row setting-row"><span>Don't merge into</span><textarea name="merge_exclude_bases" rows="2" placeholder="One pattern per line">{{ source.merge_exclude_bases }}</textarea></label>
+        <label class="row setting-row"><span>Wait after the approval (minutes)</span><input type="number" name="merge_wait_minutes" min="0" max="1440" value="{{ source.merge_wait_minutes }}" required></label>
+        <label class="row setting-row"><span>Delete the branch after merging</span><input class="switch" type="checkbox" name="delete_branch" value="1"{% if source.delete_branch %} checked{% endif %}></label>
+        <input type="hidden" name="rerequest_review" value="0">
+        <label class="row setting-row"><span>Ask reviewers again after a fix</span><input class="switch" type="checkbox" name="rerequest_review" value="1"{% if source.rerequest_review %} checked{% endif %}></label>
+      </fieldset>
+      <p class="hint">The GitHub write token needs Contents and Pull requests write access to merge and to ask for reviews.</p>
       <div class="row-end"><button type="submit" class="btn primary">Save</button></div>
     </form>
   </section>

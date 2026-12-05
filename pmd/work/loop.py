@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 
+from ..adapters.github import merge_observation
 from ..data import work
 from ..data.db import transaction
 from ..model import editor
@@ -29,6 +30,7 @@ OPTIONS = {
     "RULE": ["Do it this way: …", "Ignore this input", "I'll do it myself"],
     "QUESTION": ["Send", "I'll answer myself"],
     "APPROVE_PUSH": ["Push", "Change it: …", "Drop it"],
+    "APPROVE_MERGE": ["Merge", "Not now"],
     "CHECKS": ["Try again with: …", "I'll do it myself"],
     "LIMIT": ["Wait for tomorrow", "Raise today's limit to …"],
     "PLAN": ["Approve", "Change the plan: …", "Not for the agent"],
@@ -125,17 +127,19 @@ class WorkTick:
         self.cycle.remaining -= 1
         return True
 
-    def action(self, item, kind, events=(), answer=None, *, selection=None):
-        model = selection or (work.agent_model(self.conn) if kind != "SEND_REPLY" else {"provider": "", "model": ""})
-        step = "Posting replies" if kind == "SEND_REPLY" else "Preparing the work tree"
+    def action(self, item, kind, events=(), answer=None, *, selection=None, pr_version=""):
+        model_free = kind == "SEND_REPLY" or kind in decide.GITHUB_ACTIONS
+        model = selection or ({"provider": "", "model": ""} if model_free else work.agent_model(self.conn))
+        step = {"SEND_REPLY": "Posting replies", "UPDATE_BRANCH": "Asking GitHub to update the branch",
+                "MERGE": "Checking merge requirements"}.get(kind, "Preparing the work tree")
         at = work.stamp(self.now + timedelta(seconds=time.monotonic() - self.started))
         return self.conn.execute("""
             INSERT INTO agent_action(work_item_id, tick_id, kind, answers_event_ids, answers_escalation_id,
-                                     started_at, start_sha, branch, provider, model, step)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
+                                     started_at, start_sha, branch, provider, model, step, pr_version)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
         """, (item["id"], self.tick_id, kind, json.dumps([event["id"] for event in events]),
               answer["id"] if answer else None, at, item["head_sha"], item["head"], model["provider"], model["model"],
-              step)).fetchone()[0]
+              step, pr_version)).fetchone()[0]
 
     def folder(self, action_id):
         return self.config.data_dir / "actions" / str(action_id)
@@ -219,12 +223,15 @@ class WorkTick:
 
     def run(self, observed, *, before_action=None, handed_off=None):
         self._recover(observed)
+        skipped = set()
         while self.cycle.remaining > 0:
             payloads = {item["id"]: payload for item, payload in self.observed_items(observed)}
             for candidate in queue.candidates(self.conn, self.now, item_ids=payloads):
                 if not candidate.take_slot:
                     continue
                 item, kind = candidate.item, candidate.kind
+                if (item["id"], kind) in skipped:
+                    continue
                 control = work.agent_control(self.conn, item)
                 if control["paused"] or control["owner_takes"]:
                     continue
@@ -240,6 +247,11 @@ class WorkTick:
                     self.answer(item, payloads[item["id"]], candidate.events, candidate.record)
                 elif kind == "SEND_REPLY":
                     self.retry_replies(item, candidate.record)
+                elif kind in decide.GITHUB_ACTIONS:
+                    if not self.act_on_github(item, payloads[item["id"]], kind):
+                        skipped.add((item["id"], kind))
+                        self.cycle.remaining += 1
+                        continue
                 else:
                     self.act(item, payloads[item["id"]], kind, candidate.events if kind == "APPLY_INPUT" else [])
                 if fresh := work.agent_item(self.conn, item["id"]):
@@ -250,8 +262,7 @@ class WorkTick:
                 return
 
     def _recover(self, observed):
-        # A process can die after recording the commit but before recording the
-        # push result. Only reconcile commits on which delivery was started.
+        # A process can exit after starting delivery but before saving the result.
         for action in self.conn.execute("""
             SELECT a.*, w.source_id, w.number FROM agent_action a JOIN work_item w ON w.id = a.work_item_id
             WHERE a.result IS NULL AND w.kind = 'PR'
@@ -261,10 +272,93 @@ class WorkTick:
                 continue
             self.start_artifacts(action["id"])
             head = (payload["pr"].get("head") or {}).get("sha")
-            if action["pushed_sha"] or (action["prepared_sha"] and head == action["prepared_sha"]):
-                self.pushed(action, action["pushed_sha"] or head)
+            if action["kind"] in decide.GITHUB_ACTIONS:
+                self.recover_github_action(action, payload["pr"])
+            elif action["pushed_sha"] or (action["prepared_sha"] and head == action["prepared_sha"]):
+                pushed_sha = action["pushed_sha"] or head
+                if action["kind"] == "APPLY_INPUT" and head == pushed_sha:
+                    if item := work.agent_item(self.conn, action["work_item_id"]):
+                        self.rerequest_review(item, action, payload["pr"])
+                self.pushed(action, pushed_sha)
             else:
                 self.finish(action["id"], "FAILED", "The previous action ended before recording a result.")
+
+    def recover_github_action(self, action, pr):
+        status = self.conn.execute("""
+            SELECT status FROM work_request WHERE action_id = ? AND method = 'PUT' ORDER BY rowid DESC LIMIT 1
+        """, (action["id"],)).fetchone()
+        status = status[0] if status else None
+        if action["kind"] == "MERGE" and status == 200 and (pr.get("merged_at") or pr.get("merged") is True):
+            result, summary = "MERGED", f"Merged #{action['number']}."
+        elif action["kind"] == "UPDATE_BRANCH" and status == 202:
+            base = (pr.get("base") or {}).get("ref", "")
+            result, summary = "PUSHED", f"Asked GitHub to update the branch with `{base}`"
+        elif status in (405, 409, 422):
+            result, summary = "NO_CHANGE", f"GitHub refused the write ({status})."
+        else:
+            result, summary = "FAILED", "The previous action ended before recording a result."
+        if action["answers_escalation_id"]:
+            self._close({"id": action["answers_escalation_id"]})
+        self.finish(action["id"], result, summary)
+
+    def act_on_github(self, item, payload, kind):
+        pr = payload["pr"]
+        if (pr.get("number") != item["number"] or pr.get("state") != "open"
+                or not decide.pull_repository(pr, item["repository"])
+                or (pr.get("head") or {}).get("ref") != item["head"]
+                or (pr.get("base") or {}).get("ref") != item["base"]):
+            return False
+        try:
+            fresh = write_item(self.conn, item["id"])
+        except WriteRefused:
+            return False
+        details = json.loads(fresh["details"])
+        if (any(fresh[key] != item[key] for key in ("repository", "head", "base", "head_sha"))
+                or fresh["head_sha"] != (pr.get("head") or {}).get("sha")
+                or bool(fresh["draft"]) != bool(pr.get("draft"))
+                or details.get("merge_version") != merge_observation(payload)["merge_version"]):
+            return False
+        selected, answer, reason, _ = queue.next_github_action(self.conn, fresh, details, self.now)
+        if selected != kind or reason:
+            return False
+        action_id = self.action(fresh, kind, answer=answer, pr_version=queue.pr_version(details))
+        self.start_artifacts(action_id)
+        writer = GitHubWriter(self.conn, self.config.data_dir, transport=self.transport)
+        merging = kind == "MERGE"
+        if merging and fresh["mode"] == "ASK" and not answer:
+            question = f"Merge #{fresh['number']} into `{fresh['base']}`?"
+            with transaction(self.conn):
+                self.escalate(fresh, action_id, "APPROVE_MERGE", question, context={"base": fresh["base"]})
+                self.finish(action_id, "ESCALATED", question)
+            return True
+        if answer:
+            self._close(answer)
+        try:
+            if merging:
+                self.step(action_id, "Merging on GitHub")
+                result = writer.merge_pull(action_id, fresh)
+                if result.get("merged") is not True:
+                    self.finish(action_id, "NO_CHANGE", result.get("message") or "GitHub did not merge the pull request.")
+                    return True
+                self.finish(action_id, "MERGED", f"Merged #{fresh['number']} into `{fresh['base']}`.")
+            else:
+                writer.update_branch(action_id, fresh["id"], fresh["head_sha"])
+                self.finish(action_id, "PUSHED", f"Asked GitHub to update the branch with `{fresh['base']}`")
+        except PostError as exc:
+            refused = exc.status in ((405, 409, 422) if merging else (422,))
+            self.finish(action_id, "NO_CHANGE" if refused else "FAILED", str(exc))
+            return True
+        except (WriteRefused, OSError) as exc:
+            self.finish(action_id, "FAILED", str(exc))
+            return True
+        if merging and fresh["delete_branch"]:
+            try:
+                with self.read_client(action_id) as gh:
+                    writer.delete_merged_branch(action_id, fresh["id"], reader=gh)
+                self.note(action_id, f"Deleted branch {fresh['head']}.")
+            except (GitHubError, PostError, ValueError, OSError) as exc:
+                self.note(action_id, f"Branch kept: {exc}")
+        return True
 
     def act(self, item, payload, kind, events, *, answer=None, owner_text=""):
         selection = work.agent_model(self.conn)
@@ -512,9 +606,11 @@ class WorkTick:
             if approved:
                 self._close(approved)
             try:
-                self.post_replies(item, action, gh, expected_head=action["prepared_sha"])
-                if not self.conn.execute("SELECT 1 FROM work_reply WHERE action_id = ?", (action_id,)).fetchone():
-                    self._reread(item, gh, action["prepared_sha"])
+                pr = self._reread(item, gh, action["prepared_sha"])
+                try:
+                    self.post_replies(item, action, gh, expected_head=action["prepared_sha"], pr=pr)
+                finally:
+                    self.rerequest_review(item, action, pr)
             except (GitHubError, PostError, GitError, ValueError, OSError) as exc:
                 self.note(action_id, f"Follow-up pending: {exc}")
             finally:
@@ -541,14 +637,51 @@ class WorkTick:
         if expected_head != item["head_sha"]:
             status = _merge_status(pr)
             details = json.loads(item["details"])
-            details.update(merge_status=status, approved_head=False, ci_unread=False)
+            details.update(merge_status=status, raw_merge_status=pr.get("mergeable_state"), merge_version=None,
+                           approved_head=False, approved_at="", ci_unread=False)
             self.conn.execute("UPDATE work_item SET head_sha = ?, merge_state = ?, checks_state = 'PENDING', details = ? "
                               "WHERE id = ? AND head_sha = ?", (expected_head, state.merge_state(status), json.dumps(details),
                                                                item["id"], item["head_sha"]))
+        return pr
 
-    def post_replies(self, item, action, gh, *, expected_head):
+    def rerequest_review(self, item, action, pr):
+        if action["kind"] != "APPLY_INPUT":
+            return
+        fresh = work.agent_item(self.conn, item["id"])
+        if not fresh or not fresh["rerequest_review"]:
+            return
+        owners, _ = work.owner_logins(self.conn, item["project_id"])
+        if (pr.get("state") != "open" or login(pr.get("user")) not in owners
+                or not decide.pull_repository(pr, fresh["repository"])
+                or (pr.get("head") or {}).get("ref") != fresh["head"]):
+            return
+        path = f"/repos/{fresh['repository']}/pulls/{fresh['number']}/requested_reviewers"
+        if self.conn.execute("""
+            SELECT 1 FROM work_request WHERE action_id = ? AND method = 'POST' AND path = ?
+        """, (action["id"], path)).fetchone():
+            return
+        requested = {login(user) for user in pr.get("requested_reviewers") or ()}
+        actors = self.conn.execute("""
+            SELECT DISTINCT actor_raw FROM work_event WHERE work_item_id = ?
+              AND id IN (SELECT value FROM json_each(?))
+        """, (item["id"], action["answers_event_ids"]))
+        logins = {row[0].strip().lower().removeprefix("@") for row in actors}
+        reviewers = sorted({actor for actor in logins if actor and not actor.endswith("[bot]")} - owners - requested)
+        if not reviewers:
+            return
+        try:
+            writer = GitHubWriter(self.conn, self.config.data_dir, transport=self.transport)
+            writer.request_review(action["id"], item["id"], reviewers)
+        except (PostError, WriteRefused, OSError) as exc:
+            message = f"Could not ask reviewers again: {exc}"
+            self.note(action["id"], message)
+            self.conn.execute("UPDATE agent_action SET summary = trim(summary || ' ' || ?) WHERE id = ?",
+                              (_safe_text(message), action["id"]))
+
+    def post_replies(self, item, action, gh, *, expected_head, pr=None):
         action_id = action["id"]
-        self._reread(item, gh, expected_head)
+        if pr is None:
+            self._reread(item, gh, expected_head)
         writer = GitHubWriter(self.conn, self.config.data_dir, transport=self.transport)
         rows = self.conn.execute("SELECT * FROM work_reply WHERE action_id = ? AND sent_url IS NULL ORDER BY id",
                                  (action_id,)).fetchall()

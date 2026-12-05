@@ -9,6 +9,7 @@ from datetime import UTC, date, datetime
 from urllib.parse import quote
 
 from ..adapters import object_list
+from ..adapters.github import merge_observation
 from ..adapters.links import endpoints, identity, item_url
 from ..sources.github import login, owner_issue, owner_pull, review_owed
 from ..work import state
@@ -241,7 +242,11 @@ def agent_item(conn, item_id, *, include_off=False):
         SELECT w.*, s.key AS source_key, s.github_repo AS repository, s.project_id, p.key AS project_key,
                coalesce(a.mode, 'OFF') AS mode, coalesce(a.input_from, 'TEAM') AS input_from,
                a.check_command, a.check_network, a.protected_paths, a.branch_prefix,
-               coalesce(a.max_lines, 200) AS max_lines, coalesce(a.max_files, 10) AS max_files
+               coalesce(a.max_lines, 200) AS max_lines, coalesce(a.max_files, 10) AS max_files,
+               coalesce(a.rerequest_review, 1) AS rerequest_review, coalesce(a.merge_approved, 0) AS merge_approved,
+               coalesce(a.merge_method, 'SQUASH') AS merge_method, coalesce(a.delete_branch, 0) AS delete_branch,
+               coalesce(a.merge_exclude_bases, '[]') AS merge_exclude_bases,
+               coalesce(a.merge_wait_minutes, 10) AS merge_wait_minutes
         FROM work_item w JOIN source s ON s.id = w.source_id
         JOIN project p ON p.id = s.project_id LEFT JOIN source_agent a ON a.source_id = s.id
         WHERE w.id = ? AND w.github_state = 'OPEN' AND s.enabled AND p.state = 'ACTIVE'
@@ -420,8 +425,9 @@ def _stale_escalations(conn, item, item_id, events, deleted, control, closing_pr
             continue
         stale = (item["github_state"] != "OPEN" or control["owner_takes"] or not item["active"]
                  or bool(_event_ids(escalation) & removed)
-                 or (item["kind"] == "PR" and (kind == "APPROVE_PUSH" or escalation["action_kind"] == "RESOLVE_CONFLICT") and head
+                 or (item["kind"] == "PR" and (kind in ("APPROVE_PUSH", "APPROVE_MERGE") or escalation["action_kind"] == "RESOLVE_CONFLICT") and head
                      and item["head_sha"] != head)
+                 or (kind == "APPROVE_MERGE" and (item["base"] != context.get("base") or item["draft"]))
                  or ((kind == "CHECKS" or escalation["action_kind"] == "FIX_CHECKS") and item["checks_state"] == "PASSING")
                  or (escalation["action_kind"] == "RESOLVE_CONFLICT" and item["merge_state"] in ("CLEAN", "BLOCKED"))
                  or (item["kind"] == "ISSUE" and closing_pr is not None))
@@ -471,8 +477,8 @@ def update_item(conn, source, row, payload, kind, owners, reviews, at, *, closin
                "closing_pr": closing_pr["item"] if closing_pr else None, "updated_at": raw.get("pmd_updated_at") or raw.get("updated_at") or "",
                "additions": raw.get("additions"), "deletions": raw.get("deletions"), "changed_files": raw.get("changed_files")}
     if kind == "PR":
-        details.update(merge_status=row.get("merge_status", "unknown"), ci_unread=row.get("ci_unread", False),
-                       approved_head=row.get("approved_head", False), fork=not owner_pull(raw, {author}),
+        details.update(merge_observation(payload), merge_status=row.get("merge_status", "unknown"),
+                       ci_unread=row.get("ci_unread", False), fork=not owner_pull(raw, {author}),
                        assignees=sorted(detail_logins))
     item = {"source_id": source["id"], "kind": kind, "number": number, "title": row["title"],
             "url": row["src_url"] or item_url(source["github_repo"], "ISSUE" if is_issue else "PR", number),

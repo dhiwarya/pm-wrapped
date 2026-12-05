@@ -3,12 +3,15 @@
 import fnmatch
 import json
 import re
+from datetime import datetime, timedelta
 from pathlib import PurePosixPath
 
 from ..sources.git import EXCLUDED_NAMES, SECRET_NAME
 
 INPUT_KINDS = {"REVIEW", "REVIEW_COMMENT", "COMMENT"}
-ORDER = {"ANSWER": 0, "SEND_REPLY": 1, "RESOLVE_CONFLICT": 2, "APPLY_INPUT": 3, "FIX_CHECKS": 4}
+ORDER = {"ANSWER": 0, "SEND_REPLY": 1, "RESOLVE_CONFLICT": 2, "APPLY_INPUT": 3, "FIX_CHECKS": 4,
+         "UPDATE_BRANCH": 5, "MERGE": 6}
+GITHUB_ACTIONS = {"UPDATE_BRANCH", "MERGE"}
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 CI_FILES = {".gitlab-ci.yml", ".gitlab-ci.yaml", ".travis.yml", "azure-pipelines.yml", "azure-pipelines.yaml",
             "bitbucket-pipelines.yml", "appveyor.yml", "jenkinsfile", ".drone.yml", ".drone.yaml", "buildspec.yml",
@@ -55,6 +58,32 @@ def choose_action(item, events, *, has_answer=False, has_reply=False, waiting=Fa
     if item["checks_state"] == "FAILING":
         return "FIX_CHECKS"
     return None
+
+
+def merge_hold(item, details, now):
+    if item["mode"] == "OFF" or not item["merge_approved"]:
+        return "Merging is off for this repository"
+    if item["draft"]:
+        return "Waiting for the PR to leave draft"
+    if details.get("changes_requested"):
+        return "Waiting for reviewers who requested changes"
+    if not details.get("approved_head") or not item["head_sha"] or not details.get("approved_at"):
+        return "Waiting for an approval on the latest commit"
+    if not details.get("mergeable") or details.get("raw_merge_status") not in ("clean", "unstable", "has_hooks"):
+        return "Waiting for GitHub: required checks or branch rules"
+    if any(fnmatch.fnmatchcase(item["base"], pattern) for pattern in json.loads(item["merge_exclude_bases"])):
+        return f"Merging into {item['base']} is excluded"
+    minutes = item["merge_wait_minutes"]
+    try:
+        at = datetime.fromisoformat(details["approved_at"])
+    except ValueError:
+        return "Waiting for an approval on the latest commit"
+    if at.tzinfo is None:
+        return "Waiting for an approval on the latest commit"
+    ready = at + timedelta(minutes=minutes)
+    if now < ready:
+        return f"Merges at {ready.astimezone(now.tzinfo):%H:%M} ({minutes} minutes after the approval)"
+    return ""
 
 
 def pending_inputs(events, *, owners, dismissed, deleted):

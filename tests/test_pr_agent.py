@@ -13,7 +13,7 @@ import httpx
 import pytest
 
 from pmd.cli import doctor_checks
-from pmd.data import hand, work
+from pmd.data import db, hand, work
 from pmd.model import cli, codex_editor, editor
 from pmd.sources.git import GitError
 from pmd.work import queue
@@ -68,6 +68,10 @@ class AgentFixture:
         self.default_branch = "main"
         self.requests = []
         self.posts = []
+        self.writes = []
+        self.write_status = {}
+        self.reviews = []
+        self.branch_bases = []
         self.comments = []
         self.pr = {
             "number": 12, "title": "Fixture", "body": "Change the example result", "state": "open",
@@ -79,16 +83,22 @@ class AgentFixture:
         self.item_id = self.observe()
 
     def observe(self, *, checks_state="NONE"):
-        row = dict(number=12, title="Fixture", src_url=PR_URL, state="OPEN", head=self.pr["head"]["ref"],
+        row = dict(number=12, title="Fixture", src_url=PR_URL, state=self.pr["state"].upper(), head=self.pr["head"]["ref"],
                    head_sha=self.current_head(), base=self.pr["base"]["ref"], merge_status=self.pr["mergeable_state"],
-                   checks_state=checks_state, review_state="NONE", draft=False, ci_unread=False, approved_head=False)
+                   checks_state=checks_state, review_state="NONE", draft=self.pr.get("draft", False), ci_unread=False)
         source = self.conn.execute("SELECT * FROM source WHERE id = ?", (self.sid,)).fetchone()
         work.update_item(self.conn, source, row, self.payload(), "PR", {"fixture-owner"}, [], STAMP)
         return self.conn.execute("SELECT id FROM work_item WHERE source_id = ? AND kind = 'PR'", (self.sid,)).fetchone()[0]
 
     def payload(self):
         head = dict(self.pr["head"], sha=self.current_head())
-        return dict(pr=dict(self.pr, head=head, review_comments=len(self.comments)), review_comments=self.comments)
+        return dict(pr=dict(self.pr, head=head, review_comments=len(self.comments)), review_comments=self.comments,
+                    reviews=self.reviews)
+
+    def approval(self, *, actor="fixture-reviewer", state="APPROVED", sha=None, minutes=-15):
+        self.reviews.append({"id": 70 + len(self.reviews), "user": {"login": actor}, "state": state,
+                             "commit_id": sha or self.current_head(), "submitted_at": work.stamp(NOW + timedelta(minutes=minutes))})
+        self.observe()
 
     def current_head(self):
         return git(self.remote, "rev-parse", "refs/heads/" + self.pr["head"]["ref"]).strip() if self.remote else self.sha
@@ -119,7 +129,7 @@ class AgentFixture:
         if path == API:
             value = {"default_branch": self.default_branch}
         elif path == f"{API}/branches/{self.pr['head']['ref']}":
-            value = {"protected": self.protected, "name": self.pr["head"]["ref"]}
+            value = {"protected": self.protected, "name": self.pr["head"]["ref"], "commit": {"sha": self.current_head()}}
         elif path == f"{API}/pulls/12":
             value = self.payload()["pr"]
         elif path == f"{API}/pulls/comments/51":
@@ -131,14 +141,29 @@ class AgentFixture:
             value = {"statuses": []}
         elif path in (f"{API}/pulls/12/comments", f"{API}/issues/12/comments"):
             value = []
+        elif path == f"{API}/pulls":
+            assert request.url.params["state"] == "all" and request.url.params["base"] == self.pr["head"]["ref"]
+            value = self.branch_bases
         else:
             raise AssertionError(path)
         return httpx.Response(200, json=value)
 
     def handle_post(self, request):
-        assert request.url.host == "api.github.com" and request.method == "POST"
+        assert request.url.host == "api.github.com"
         assert request.headers["authorization"] == f"Bearer {WRITE_PLACEHOLDER}"
-        self.posts.append((request.url.path, json.loads(request.content)))
+        path = request.url.path
+        data = json.loads(request.content) if request.content else None
+        self.writes.append((request.method, path, data))
+        if request.method == "POST":
+            self.posts.append((path, data))
+        if status := self.write_status.get(path):
+            return httpx.Response(status, json={"message": "Fixture request refused"})
+        if path.endswith("/update-branch"):
+            return httpx.Response(202)
+        if path.endswith("/merge"):
+            return httpx.Response(200, json={"merged": True})
+        if request.method == "DELETE":
+            return httpx.Response(204)
         return httpx.Response(201, json={"html_url": f"{PR_URL}#comment-{len(self.posts)}"})
 
     def factory(self, token, log):
@@ -210,6 +235,9 @@ def test_write_client_only_permits_named_requests(agent):
     writer = GitHubWriter(agent.conn, agent.config.data_dir, transport=httpx.MockTransport(agent.handle_post))
     for name in ("get", "post", "request", "put", "patch", "delete", "merge", "review", "approve", "edit"):
         assert not hasattr(writer, name)
+    for operation in ("PATCH", "POST", "GET", "pulls/12/reviews", "issues/12", "git/refs/heads/main"):
+        with pytest.raises(WriteRefused):
+            writer._send(action, work.agent_item(agent.conn, agent.item_id), operation)
     for comment_id in (3, "51/replies", "https://outside.invalid/51"):
         with pytest.raises(WriteRefused):
             writer.reply(action, agent.item_id, comment_id, "PMD agent: Applied.")
@@ -256,6 +284,249 @@ def test_draft_writer_requires_owner_issue_prefix_and_closes(agent):
     assert agent.posts == [(f"{API}/pulls", args | {"draft": True})]
 
 
+@pytest.mark.parametrize("status", [201, 422, None])
+def test_applied_input_push_requests_review(agent, status):
+    agent.review()
+    for comment_id, actor in enumerate(("Fixture-Reviewer", "fixture-owner", "fixture-check[bot]",
+                                       "fixture-requested", "fixture-second-reviewer"), 52):
+        agent.comments.append(dict(agent.comments[0], id=comment_id, user={"login": actor}))
+    agent.pr["requested_reviewers"] = [{"login": "Fixture-Requested"}]
+    hand.save_source_agent(agent.conn, agent.sid, {"mode": "AUTO", "confirm": "1", "input_from": "ANYONE",
+                                                  "rerequest_review": "0" if status is None else "1"})
+    agent.observe()
+    tick = loop.WorkTick(agent.conn, agent.config, None, NOW, agent.factory,
+                         transport=httpx.MockTransport(agent.handle_post))
+    item = work.agent_item(agent.conn, agent.item_id)
+    events = work.agent_events(agent.conn, item)
+    action_id = tick.action(item, "APPLY_INPUT", [event for event in events if event["kind"] == "REVIEW_COMMENT"])
+    folder = tick.start_artifacts(action_id)
+    (folder / "output" / "checked.json").write_text(json.dumps({
+        "allowed": ["item.txt"], "check_command": "", "check_network": 0,
+    }))
+    head = "2" * 40
+    agent.conn.execute("UPDATE agent_action SET prepared_sha = ? WHERE id = ?", (head, action_id))
+    tree = SimpleNamespace(diff=lambda end: ({"item.txt": 1}, b""), merge_parent=lambda end: None,
+                           credential_diff=lambda end, **kw: b"", push=lambda *args, **kw: setattr(agent, "sha", head))
+    path = f"{API}/pulls/12/requested_reviewers"
+    if status == 422:
+        agent.write_status[path] = status
+    tick.deliver(item, agent.action(), tree)
+    assert agent.action()["result"] == "PUSHED"
+    assert agent.writes == ([] if status is None else [
+        ("POST", path, {"reviewers": ["fixture-reviewer", "fixture-second-reviewer"]}),
+    ])
+    writes = [tuple(row) for row in agent.conn.execute("SELECT method, path, status FROM work_request WHERE method <> 'GET'")]
+    assert writes == ([] if status is None else [("POST", path, status)])
+    if status == 422:
+        assert "Fixture request refused" in agent.action()["summary"]
+
+
+@pytest.mark.parametrize("status", [202, 422])
+def test_update_branch_uses_the_observed_sha_once_even_in_ask(agent, status):
+    agent.mode("ASK")
+    agent.pr["mergeable_state"] = "behind"
+    agent.observe()
+    path = f"{API}/pulls/12/update-branch"
+    if status != 202:
+        agent.write_status[path] = status
+    agent.tick(model_that_must_not_run)
+    agent.tick(model_that_must_not_run, minutes=1)
+    action = agent.action()
+    assert agent.writes == [("PUT", path, {"expected_head_sha": agent.sha})]
+    assert (action["kind"], action["result"], action["provider"]) == (
+        "UPDATE_BRANCH", "PUSHED" if status == 202 else "NO_CHANGE", "",
+    )
+    assert ("Asked GitHub to update the branch with " if status == 202 else "Fixture request refused") in action["summary"]
+    assert [tuple(row) for row in agent.conn.execute("SELECT method, path, status FROM work_request")] == [
+        ("PUT", path, status),
+    ]
+    assert not agent.conn.execute("SELECT 1 FROM escalation").fetchone()
+
+
+@pytest.mark.parametrize("status,method", [("clean", "SQUASH"), ("unstable", "REBASE"), ("has_hooks", "MERGE")])
+def test_merge_uses_the_observed_sha_and_method(agent, status, method):
+    agent.conn.execute("UPDATE source_agent SET merge_approved = 1, merge_method = ?", (method,))
+    agent.pr["mergeable_state"] = status
+    agent.approval()
+    agent.tick(model_that_must_not_run)
+    agent.tick(model_that_must_not_run, minutes=1)
+    path = f"{API}/pulls/12/merge"
+    assert agent.writes == [("PUT", path, {"sha": agent.sha, "merge_method": method.lower()})]
+    assert (agent.action()["kind"], agent.action()["result"], agent.action()["provider"]) == ("MERGE", "MERGED", "")
+    assert [tuple(row) for row in agent.conn.execute("SELECT method, path, status FROM work_request")] == [
+        ("PUT", path, 200),
+    ]
+
+
+@pytest.mark.parametrize("case", [
+    "setting-off", "ask", "draft", "no-approval", "old-approval", "author-approved", "changes-requested",
+    "blocked", "dirty", "behind", "not-mergeable", "excluded-base", "waiting", "escalation", "paused",
+    "taken-over", "other-author", "fork", "closed", "stale-observation",
+])
+def test_merge_holds_until_every_requirement_is_met(agent, case, monkeypatch):
+    agent.conn.execute("UPDATE source_agent SET merge_approved = ?", (case != "setting-off",))
+    if case not in ("no-approval", "author-approved"):
+        agent.approval(sha="0" * 40 if case == "old-approval" else None)
+    if case == "author-approved":
+        agent.approval(actor="fixture-owner")
+    if case == "ask":
+        agent.mode("ASK")
+    if case == "draft":
+        agent.pr["draft"] = True
+    if case == "changes-requested":
+        agent.pr["requested_reviewers"] = [{"login": "fixture-second-reviewer"}]
+        agent.approval(actor="fixture-second-reviewer", state="CHANGES_REQUESTED")
+    if case in ("blocked", "dirty", "behind"):
+        agent.pr["mergeable_state"] = case
+    if case == "dirty":
+        monkeypatch.setattr(loop.WorkTick, "act", lambda *_: None)
+    if case == "not-mergeable":
+        agent.pr["mergeable"] = False
+    if case == "excluded-base":
+        agent.pr["base"]["ref"] = "release/fixture"
+        agent.conn.execute("UPDATE source_agent SET merge_exclude_bases = ?", (json.dumps(["release/*"]),))
+    if case == "waiting":
+        agent.approval(actor="fixture-second-reviewer", minutes=-9)
+    if case == "other-author":
+        agent.pr["assignees"] = [{"login": "fixture-owner"}]
+        agent.pr["user"]["login"] = "fixture-colleague"
+    if case == "fork":
+        agent.pr["head"]["repo"]["full_name"] = "fixture-colleague/fixture"
+    if case == "closed":
+        agent.pr["state"] = "closed"
+    agent.observe()
+    if case == "stale-observation":
+        agent.reviews = []
+    if case == "escalation":
+        agent.conn.execute("""
+            INSERT INTO escalation(work_item_id, kind, question, recommended, created_at)
+            VALUES (?, 'UNSURE', 'Review fixture change?', 0, ?)
+        """, (agent.item_id, STAMP))
+    if case in ("paused", "taken-over"):
+        item = work.agent_item(agent.conn, agent.item_id)
+        hand.control_work(agent.conn, item, "PAUSED" if case == "paused" else "OWNER_TAKES")
+    agent.tick(model_that_must_not_run)
+    assert all(not path.endswith("/merge") for _, path, _ in agent.writes)
+    if case == "behind":
+        assert agent.action()["kind"] == "UPDATE_BRANCH"
+
+
+@pytest.mark.parametrize("status", [405, 409, 422])
+def test_merge_refusal_waits_for_a_changed_pr(agent, status):
+    agent.conn.execute("UPDATE source_agent SET merge_approved = 1")
+    agent.approval()
+    path = f"{API}/pulls/12/merge"
+    agent.write_status[path] = status
+    agent.tick(model_that_must_not_run)
+    agent.tick(model_that_must_not_run, minutes=1)
+    assert len(agent.writes) == 1
+    assert agent.action()["result"] == "NO_CHANGE"
+    assert "Fixture request refused" in agent.action()["summary"]
+    agent.pr["base"]["sha"] = "2" * 40
+    agent.observe()
+    del agent.write_status[path]
+    agent.tick(model_that_must_not_run, minutes=2)
+    assert len(agent.writes) == 2 and agent.action()["result"] == "MERGED"
+
+
+@pytest.mark.parametrize("choice", ["Merge", "Not now", "Changed head"])
+def test_ask_merge_uses_one_card_and_revalidates(agent, choice):
+    agent.conn.execute("UPDATE source_agent SET merge_approved = 1, mode = 'ASK'")
+    agent.approval()
+    agent.tick(model_that_must_not_run)
+    agent.tick(model_that_must_not_run, minutes=1)
+    card = agent.escalation()
+    assert (card["kind"], card["question"], json.loads(card["options"])) == (
+        "APPROVE_MERGE", "Merge #12 into `main`?", ["Merge", "Not now"],
+    )
+    assert agent.conn.execute("SELECT count(*) FROM escalation").fetchone()[0] == 1
+    assert not agent.writes
+    hand.answer_escalation(agent.conn, work.agent_item(agent.conn, agent.item_id), card["id"],
+                          "Merge" if choice == "Changed head" else choice)
+    if choice == "Not now":
+        assert agent.escalation()["state"] == "ANSWERED"
+    if choice == "Changed head":
+        agent.sha = "2" * 40
+        agent.observe()
+    agent.tick(model_that_must_not_run, minutes=2)
+    agent.tick(model_that_must_not_run, minutes=3)
+    assert agent.escalation()["state"] == ("STALE" if choice == "Changed head" else "ANSWERED")
+    assert bool(agent.writes) == (choice == "Merge")
+    if choice == "Merge":
+        assert agent.action()["result"] == "MERGED"
+
+
+@pytest.mark.parametrize("case", ["delete", "off", "default", "protected", "another-base", "moved"])
+def test_delete_only_an_eligible_merged_head(agent, case, monkeypatch):
+    agent.conn.execute("UPDATE source_agent SET merge_approved = 1, delete_branch = ?", (case != "off",))
+    if case == "default":
+        agent.default_branch = BRANCH
+    if case == "protected":
+        agent.protected = True
+    if case == "another-base":
+        agent.branch_bases = [{"number": 13, "base": {"ref": BRANCH, "repo": {"full_name": REPO}}}]
+    if case == "moved":
+        handle = agent.handle_post
+
+        def move_branch(request):
+            response = handle(request)
+            agent.sha = "2" * 40
+            return response
+
+        monkeypatch.setattr(agent, "handle_post", move_branch)
+    agent.approval()
+    agent.tick(model_that_must_not_run)
+    assert agent.action()["result"] == "MERGED"
+    deletes = [write for write in agent.writes if write[0] == "DELETE"]
+    path = f"{API}/git/refs/heads/{BRANCH}"
+    assert deletes == ([("DELETE", path, None)] if case == "delete" else [])
+    assert [tuple(row) for row in agent.conn.execute("SELECT path, status FROM work_request WHERE method = 'DELETE'")] == (
+        [(path, 204)] if case == "delete" else []
+    )
+
+
+def test_merge_migration_keeps_action_escalation_and_request_history(config, monkeypatch):
+    migrations = list(db.resources.files("pmd.data.migrations").iterdir())
+    earlier = [path for path in migrations if not path.name.startswith("0017_")]
+    with monkeypatch.context() as patch:
+        patch.setattr(db.resources, "files", lambda _: SimpleNamespace(iterdir=lambda: earlier))
+        conn = db.open_store(config.db_path)
+        agent = AgentFixture(config, conn)
+        event_id = agent.review()
+        action_id = conn.execute("""
+            INSERT INTO agent_action(work_item_id, kind, started_at) VALUES (?, 'APPLY_INPUT', ?)
+        """, (agent.item_id, STAMP)).lastrowid
+        card_id = conn.execute("""
+            INSERT INTO escalation(work_item_id, action_id, kind, question, recommended, created_at)
+            VALUES (?, ?, 'QUESTION', 'Which example value?', 0, ?)
+        """, (agent.item_id, action_id, STAMP)).lastrowid
+        agent.answer("Send")
+        reply_id = conn.execute("""
+            INSERT INTO agent_action(work_item_id, kind, started_at, answers_escalation_id) VALUES (?, 'SEND_REPLY', ?, ?)
+        """, (agent.item_id, STAMP, card_id)).lastrowid
+        conn.execute("INSERT INTO work_reply(action_id, event_id, body) VALUES (?, ?, 'Use the example value.')",
+                     (reply_id, event_id))
+        work.mark_handled(conn, action_id, [event_id])
+        work.log_request(conn, action_id=reply_id, method="POST", host="api.github.com", path=f"{API}/issues/12/comments",
+                         status=201)
+
+    try:
+        assert db.migrate(conn) == [17]
+        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert conn.execute("SELECT action_id FROM escalation").fetchone()[0] == action_id
+        assert conn.execute("SELECT escalation_id FROM escalation_answer").fetchone()[0] == card_id
+        assert conn.execute("SELECT answers_escalation_id FROM agent_action WHERE id = ?", (reply_id,)).fetchone()[0] == card_id
+        assert conn.execute("SELECT handled_by_action_id FROM work_event WHERE id = ?", (event_id,)).fetchone()[0] == action_id
+        assert conn.execute("SELECT action_id FROM work_reply").fetchone()[0] == reply_id
+        assert conn.execute("SELECT action_id FROM work_request").fetchone()[0] == reply_id
+        assert tuple(conn.execute("SELECT merge_approved, merge_method, merge_wait_minutes, rerequest_review FROM source_agent").fetchone()) == (
+            0, "SQUASH", 10, 1,
+        )
+    finally:
+        conn.close()
+
+
 @pytest.mark.parametrize(("case", "expected"), [
     ("clean", "PUSHED"), ("markers", "UNSURE"), ("protected", "RULE"),
     ("large", "RULE"), ("doubt", "UNSURE"), ("form", "UNSURE"), ("input-staged", "FAILED"),
@@ -288,6 +559,7 @@ def test_wk5_diffs_and_reports(remote_agent, case, expected):
         assert agent.current_head() != original
         assert agent.posts[0][0] == f"{API}/pulls/12/comments/51/replies"
         assert agent.posts[0][1]["body"].startswith("PMD agent: applied in ")
+        assert agent.posts[1] == (f"{API}/pulls/12/requested_reviewers", {"reviewers": ["fixture-reviewer"]})
         assert PR_URL + "#discussion_r51" in git(agent.remote, "log", "-1", "--format=%B", BRANCH)
     else:
         assert agent.current_head() == original and agent.posts == []
@@ -1282,6 +1554,8 @@ class ServiceGitHub:
             value = by_number[path.rsplit("/", 1)[-1]]
         elif path == f"{API}/pulls/12/comments":
             value = self.agent.comments
+        elif path == f"{API}/pulls/12/reviews":
+            value = self.agent.reviews
         elif path.endswith(("/reviews", "/timeline", "/comments")):
             value = []
         elif path.endswith("/check-runs"):
@@ -1306,7 +1580,29 @@ class ServiceGitHub:
             return ReadOnlyGitHub(token, log=log, transport=httpx.MockTransport(self.handle))
 
         assert run_service(self.agent.config, github_factory=factory, model=model, once=once, sleep=wait,
+                           transport=httpx.MockTransport(self.agent.handle_post),
                            clock=lambda: self.now, tree_factory=self.agent.tree) == 0
+
+
+@pytest.mark.parametrize("withdrawn", [False, True])
+def test_service_refreshes_the_approval_when_the_merge_wait_expires(agent, withdrawn):
+    github = ServiceGitHub(agent)
+    github.now = NOW
+    agent.conn.execute("UPDATE source_agent SET merge_approved = 1")
+    agent.approval(minutes=-10)
+    agent.reviews[0]["submitted_at"] = work.stamp(NOW - timedelta(minutes=10) + timedelta(seconds=5))
+
+    def review_changes():
+        if withdrawn:
+            agent.reviews[0]["state"] = "DISMISSED"
+
+    github.run(on_wait=review_changes)
+    assert [status for path, status in github.calls if path == f"{API}/pulls/12/reviews"][:2] == [
+        200, 200 if withdrawn else 304,
+    ]
+    assert bool(agent.writes) == (not withdrawn)
+    if not withdrawn:
+        assert agent.action()["result"] == "MERGED"
 
 
 def test_service_reads_new_review_input_and_acts_on_saturday(agent, monkeypatch):

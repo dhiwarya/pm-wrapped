@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 
 from . import Result, object_list, object_ref
+from ..sources.github import login
 
 REVIEW_STATES = {"APPROVED": "APPROVED", "CHANGES_REQUESTED": "CHANGES_REQUESTED", "COMMENTED": "COMMENTED", "DISMISSED": "DISMISSED"}
 
@@ -30,6 +31,37 @@ def unit_of_branch(branch: str, patterns: list[re.Pattern]) -> str:
     return ""
 
 
+def latest_reviews(entry):
+    newest = {}
+    for review in sorted(object_list(entry.get("reviews")), key=lambda r: r.get("submitted_at") or ""):
+        reviewer = login(review.get("user"))
+        if reviewer and review.get("state") in REVIEW_STATES:
+            if review["state"] == "COMMENTED" and reviewer in newest:
+                continue
+            newest[reviewer] = review
+    return newest
+
+
+def head_approvals(newest, head_sha, author):
+    return [review for reviewer, review in newest.items() if reviewer != author and head_sha
+            and review["state"] == "APPROVED" and review.get("commit_id") == head_sha]
+
+
+def merge_observation(entry):
+    pr = entry["pr"]
+    head = pr.get("head") or {}
+    base = pr.get("base") or {}
+    newest = latest_reviews(entry)
+    approvals = head_approvals(newest, head.get("sha"), login(pr.get("user")))
+    return dict(raw_merge_status=pr.get("mergeable_state") or "unknown", mergeable=pr.get("mergeable") is True,
+                approved_head=bool(approvals), approved_at=max((r.get("submitted_at") or "" for r in approvals), default=""),
+                changes_requested=any(r["state"] == "CHANGES_REQUESTED" for r in newest.values()),
+                merge_version=[pr.get("updated_at"), head.get("sha"), base.get("ref"), base.get("sha"), pr.get("draft"),
+                               pr.get("mergeable"), pr.get("mergeable_state"), entry.get("checks"),
+                               [[reviewer, r.get("id"), r["state"], r.get("commit_id"), r.get("submitted_at")]
+                                for reviewer, r in sorted(newest.items())]])
+
+
 def pull_rows(entry, *, base, patterns, task_rx):
     """Convert one PR observation into the PR row and its review rows."""
     source_id = base["source_id"]
@@ -49,13 +81,7 @@ def pull_rows(entry, *, base, patterns, task_rx):
     keys = [k if isinstance(k, str) else k[0] for k in keys]
     unit = unit_of_branch(head, patterns)
     # The newest review of each reviewer counts; requested reviewers with no review are PENDING.
-    newest: dict[str, dict] = {}
-    for review in sorted(object_list(entry.get("reviews")), key=lambda r: r.get("submitted_at") or ""):
-        login = ((review.get("user") or {}).get("login") or "").lower()
-        if login and review.get("state") in REVIEW_STATES:
-            if review["state"] == "COMMENTED" and login in newest:
-                continue
-            newest[login] = review
+    newest = latest_reviews(entry)
     requested = {u["login"].lower(): "" for u in pr.get("requested_reviewers") or [] if u.get("login")}
     for req in entry.get("requests", []):
         login = (req.get("login") or "").lower()
@@ -69,8 +95,7 @@ def pull_rows(entry, *, base, patterns, task_rx):
     elif any(r["state"] == "APPROVED" for r in newest.values()):
         overall = "APPROVED"
     author = (pr.get("user") or {}).get("login") or ""
-    approved_head = bool(head_sha and any(r["state"] == "APPROVED" and r.get("commit_id") == head_sha and login != author.lower()
-                                         for login, r in newest.items()))
+    approved_head = bool(head_approvals(newest, head_sha, author.lower()))
     row = {**base, "number": number, "title": pr.get("title", "")[:300], "author_raw": author,
            "head_sha": head_sha, "approved_head": int(approved_head), "merge_status": merge_status,
            "ci_unread": int(bool(entry.get("ci_unread"))),

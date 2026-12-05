@@ -677,7 +677,9 @@
     }
     if (form.hasAttribute("data-agent-source") && ["ASK", "AUTO"].includes(data.get("mode"))) {
       const mode = data.get("mode");
-      if (!window.confirm(`Save ${mode}? The agent may then push commits to your PR branches, post marked replies, and open draft PRs. It never merges.`)) return;
+      const merge = data.get("merge_approved") === "1" ? " It may also merge approved PRs." : "";
+      const remove = merge && data.get("delete_branch") === "1" ? " It may delete the branch after merging." : "";
+      if (!window.confirm(`Save ${mode}? The agent may push commits to your PR branches, update them on GitHub, post replies, request reviews, and open draft PRs.${merge}${remove}`)) return;
       data.set("confirm", "1");
     }
     try {

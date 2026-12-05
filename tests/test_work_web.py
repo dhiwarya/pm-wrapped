@@ -300,6 +300,28 @@ def test_agent_settings_validate_and_save(client, conn, saved_work):
     assert conn.execute("SELECT input_from FROM source_agent").fetchone()[0] == "ANYONE"
     source_form = client.get("/settings/agent").text.split(f'action="{endpoint}"', 1)[1].split("</form>", 1)[0]
     assert '<option value="ANYONE" selected>Anyone who can comment</option>' in source_form
+    for label in ("Merging", "Merge approved PRs", "Merge method", "Don't merge into",
+                  "Wait after the approval (minutes)", "Delete the branch after merging", "Ask reviewers again after a fix",
+                  "The GitHub write token needs Contents and Pull requests write access to merge and to ask for reviews."):
+        assert label in source_form
+    for field, value, warning in (
+        ("merge_approved", "2", "Merge approved PRs is not a valid choice."),
+        ("merge_method", "FAST_FORWARD", "Merge method is not a valid choice."),
+        ("merge_exclude_bases", "/release/*", "Enter branch patterns"),
+        ("merge_wait_minutes", "-1", "Wait after approval must be between 0 and 1440."),
+        ("merge_wait_minutes", "1441", "Wait after approval must be between 0 and 1440."),
+        ("delete_branch", "2", "Delete the branch after merging is not a valid choice."),
+        ("rerequest_review", "2", "Ask reviewers again after a fix is not a valid choice."),
+    ):
+        assert warning in post(client, endpoint, dict(fields, confirm="1", **{field: value})).text
+    merging = {"merge_approved": "1", "merge_method": "REBASE", "merge_exclude_bases": "release/*\n deploy",
+               "merge_wait_minutes": "0", "delete_branch": "1", "rerequest_review": "0"}
+    assert "Agent source settings saved." in post(client, endpoint, dict(fields, confirm="1", **merging)).text
+    row = conn.execute("""
+        SELECT merge_approved, merge_method, merge_exclude_bases, merge_wait_minutes, delete_branch, rerequest_review
+        FROM source_agent
+    """).fetchone()
+    assert tuple(row) == (1, "REBASE", '["release/*", "deploy"]', 0, 1, 0)
     limits = {"agent_daily_budget_usd": "8.50", "agent_action_budget_usd": "1.75", "agent_actions_per_tick": "4",
               "agent_attempts_per_day": "1", "agent_poll_seconds": "15", "agent_refresh_minutes": "30"}
     assert "positive dollar amount" in post(client, "/settings/agent/limits", dict(limits, agent_action_budget_usd="NaN")).text
@@ -314,6 +336,22 @@ def test_agent_settings_validate_and_save(client, conn, saved_work):
             assert hand.get_setting(conn, field) == "10"
     assert "Agent limits saved." in post(client, "/settings/agent/limits", limits).text
     assert {key: hand.get_setting(conn, key) for key in limits} == limits
+
+
+def test_pr_detail_shows_the_next_github_action(client, conn, saved_work):
+    url = "/work/pulls/api/12"
+    assert "Merging is off for this repository" in client.get(url).text
+    hand.save_source_agent(conn, saved_work, {"mode": "AUTO", "confirm": "1", "merge_approved": "1"})
+    conn.execute("UPDATE work_item SET head_sha = 'fixture-head', base = 'dev' WHERE source_id = ? AND number = 12",
+                 (saved_work,))
+    assert "Waiting for an approval on the latest commit" in client.get(url).text
+    details = {"active": True, "approved_head": True, "approved_at": WHEN, "mergeable": True, "raw_merge_status": "blocked"}
+    for raw_status, line in (("blocked", "Waiting for GitHub: required checks or branch rules"),
+                             ("clean", "Merges at 09:10 (10 minutes after the approval)"),
+                             ("behind", "Will update the branch with `dev`")):
+        details["raw_merge_status"] = raw_status
+        conn.execute("UPDATE work_item SET details = ? WHERE source_id = ? AND number = 12", (json.dumps(details), saved_work))
+        assert line in client.get(url).text
 
 
 def test_pause_item_dismiss_and_answer_once(client, conn, saved_work):

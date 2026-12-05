@@ -19,6 +19,7 @@
   </form>
   {% endif %}
 </div>
+{% if agent_next_step %}<p class="hint">{{ agent_next_step }}</p>{% endif %}
 <div class="layout-grid">
   {% for escalation in escalations %}
   <section class="card esc s12" id="escalation-{{ escalation.id }}">

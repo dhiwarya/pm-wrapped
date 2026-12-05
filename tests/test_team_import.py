@@ -147,7 +147,7 @@ def test_migration_copies_only_an_existing_global_owner(global_id):
                      "(2, 'P2', 'Second fixture', 'PAUSED')")
         conn.execute("INSERT INTO project_person(project_id, person_id) VALUES (1, 1)")
         conn.execute("INSERT INTO setting(key, value) VALUES ('owner_person_id', ?)", (global_id,))
-        assert db.migrate(conn) == [10, 11, 12, 13, 14, 15, 16]
+        assert db.migrate(conn) == [10, 11, 12, 13, 14, 15, 16, 17]
         assert [row[0] for row in conn.execute("SELECT owner_person_id FROM project ORDER BY id")] == [
             int(global_id) if global_id == "1" else None] * 2
         assert conn.execute("SELECT role FROM project_person").fetchone()[0] == ""

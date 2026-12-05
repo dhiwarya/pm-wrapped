@@ -132,17 +132,31 @@ def save_source_agent(conn, source_id, fields):
     lines = _agent_integer(fields.get("max_lines", "200"), "Changed lines", 100000)
     files = _agent_integer(fields.get("max_files", "10"), "Changed files", 10000)
     network = _choice(fields.get("check_network", "0"), ("0", "1"), "Check network")
+    merge_approved = _choice(fields.get("merge_approved", "0"), ("0", "1"), "Merge approved PRs")
+    merge_method = _choice(fields.get("merge_method", "SQUASH"), ("MERGE", "SQUASH", "REBASE"), "Merge method")
+    bases = _text(fields.get("merge_exclude_bases"), "Base branch patterns", max_len=4000).splitlines()
+    bases = [line.strip() for line in bases if line.strip()]
+    if any(re.search(r"[\x00-\x20\x7f\\]", pattern) or any(part in ("", ".", "..") for part in pattern.split("/"))
+           for pattern in bases):
+        raise InputError("Enter branch patterns such as release/*, one per line.")
+    wait = _agent_integer(fields.get("merge_wait_minutes", "10"), "Wait after approval", 1440, minimum=0)
+    delete_branch = _choice(fields.get("delete_branch", "0"), ("0", "1"), "Delete the branch after merging")
+    rerequest = _choice(fields.get("rerequest_review", "1"), ("0", "1"), "Ask reviewers again after a fix")
     with transaction(conn):
         _one(conn, "SELECT id FROM source WHERE id = ? AND github_repo <> ''", (source_id,))
         conn.execute("""
             INSERT INTO source_agent(source_id, mode, check_command, protected_paths, branch_prefix,
-                                     max_lines, max_files, check_network, input_from)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                     max_lines, max_files, check_network, input_from, merge_approved, merge_method,
+                                     merge_exclude_bases, merge_wait_minutes, delete_branch, rerequest_review)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(source_id) DO UPDATE SET mode = excluded.mode, check_command = excluded.check_command,
               protected_paths = excluded.protected_paths, branch_prefix = excluded.branch_prefix,
               max_lines = excluded.max_lines, max_files = excluded.max_files, check_network = excluded.check_network,
-              input_from = excluded.input_from
-        """, (source_id, mode, command, json.dumps(paths), prefix, lines, files, int(network), input_from))
+              input_from = excluded.input_from, merge_approved = excluded.merge_approved, merge_method = excluded.merge_method,
+              merge_exclude_bases = excluded.merge_exclude_bases, merge_wait_minutes = excluded.merge_wait_minutes,
+              delete_branch = excluded.delete_branch, rerequest_review = excluded.rerequest_review
+        """, (source_id, mode, command, json.dumps(paths), prefix, lines, files, int(network), input_from,
+              int(merge_approved), merge_method, json.dumps(bases), wait, int(delete_branch), int(rerequest)))
 
 
 def save_agent_model(conn, fields):
@@ -200,7 +214,8 @@ def answer_escalation(conn, item, escalation_id, choice, instruction="", draft="
             raise InputError("This escalation already has an answer.")
         if row["state"] != "OPEN":
             raise InputError("This escalation is no longer open.")
-        choice = _choice(choice, (*work.escalation_options(row), "TEXT"), "Answer")
+        options = work.escalation_options(row)
+        choice = _choice(choice, tuple(options) if row["kind"] == "APPROVE_MERGE" else (*options, "TEXT"), "Answer")
         meaning = work.answer_choice(row["kind"], choice)
         if meaning in work.INSTRUCTION_CHOICES:
             text = _text(instruction or (draft if meaning == "change the plan" else ""), "Instruction",
@@ -216,6 +231,8 @@ def answer_escalation(conn, item, escalation_id, choice, instruction="", draft="
                      (escalation_id, choice, text, stamp))
         if meaning == "i'll do it myself":
             _insert_work_control(conn, item, "OWNER_TAKES", "", stamp)
+        if row["kind"] == "APPROVE_MERGE" and meaning == "not now":
+            conn.execute("UPDATE escalation SET state = 'ANSWERED', closed_at = ? WHERE id = ?", (stamp, escalation_id))
 
 
 # ---------------------------------------------------------------- projects
