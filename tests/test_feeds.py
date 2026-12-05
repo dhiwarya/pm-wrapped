@@ -480,7 +480,7 @@ def test_migration_marks_existing_digest_snapshots_daily():
                      (records.stamp(WED), records.stamp(WED)))
         conn.execute("INSERT INTO digest(snapshot_id, day, text, cards) VALUES (2, ?, 'Invented', '[]')",
                      (WED.date().isoformat(),))
-        assert db.migrate(conn) == [7, 8, 9, 10, 11, 12, 13, 14, 15]
+        assert db.migrate(conn) == [7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         assert [r[0] for r in conn.execute("SELECT feed FROM run ORDER BY id")] == ["BASELINE", "BASELINE"]
         assert [r[0] for r in conn.execute("SELECT daily FROM snapshot ORDER BY id")] == [0, 1]
 
@@ -491,7 +491,7 @@ def test_pulls_feed_invokes_work_after_snapshot_publication(config, conn, monkey
     mock, factory, _, _ = setup_linked(conn, monkeypatch)
     calls = []
 
-    def run_tick(db, settings, run_id, *, now, observed, github_factory, part, cycle):
+    def run_tick(db, settings, run_id, *, now, observed, github_factory, part, cycle, service_now):
         with exclusive(config.data_dir / "locks" / "snapshot.lock", "test the released snapshot lock"):
             assert db.execute("SELECT result FROM run WHERE id = ?", (run_id,)).fetchone()[0] == "OK"
             assert db.execute("SELECT 1 FROM current_snapshot").fetchone()
@@ -503,6 +503,24 @@ def test_pulls_feed_invokes_work_after_snapshot_publication(config, conn, monkey
     result = controller.feed(config, "pulls", trigger="hand", now=WED, github_factory=factory)
     assert result.result == "OK"
     assert calls == [(result.run_id, "PULLS", {entry["pr"]["number"] for entry in mock["pulls"]})]
+
+
+def test_pulls_publication_keeps_newer_agent_work_observation(config, conn, monkeypatch):
+    mock, factory, _, _ = setup_linked(conn, monkeypatch)
+    owner = hand.add_person(conn, "Fixture owner")
+    hand.add_alias(conn, owner, "GITHUB", "rani-p")
+    hand.set_setting(conn, "owner_person_id", str(owner))
+    prefix = "/repos/example-fixtures/demo"
+    mock["github_answers"] = {f"{prefix}/issues/12/comments": ([], ""), f"{prefix}/pulls/12/comments": ([], "")}
+    assert controller.feed(config, "pulls", trigger="hand", now=WED, github_factory=factory).result == "OK"
+    polled_at = records.stamp(WED + timedelta(minutes=16))
+    hand.set_setting(conn, "agent_service_polled_at", polled_at)
+    conn.execute("UPDATE work_item SET title = 'New agent observation', checked_at = ? WHERE kind = 'PR' AND number = 12",
+                 (polled_at,))
+    outcome = controller.feed(config, "pulls", trigger="hand", now=WED + timedelta(minutes=15), github_factory=factory)
+    assert outcome.result == "OK"
+    assert next(row["title"] for row in rows(conn, "pr_state", outcome.snapshot_id) if row["number"] == 12) == mock["pulls"][0]["pr"]["title"]
+    assert conn.execute("SELECT title FROM work_item WHERE kind = 'PR' AND number = 12").fetchone()[0] == "New agent observation"
 
 
 def test_digest_uses_pull_readiness_from_the_snapshot_it_freezes(config, conn, client, monkeypatch):

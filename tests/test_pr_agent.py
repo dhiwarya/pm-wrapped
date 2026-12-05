@@ -1,6 +1,7 @@
 """Phase 6, with invented GitHub responses, a bare remote, and a stub editor."""
 
 import json
+import signal
 import subprocess
 import time
 from dataclasses import replace
@@ -20,6 +21,7 @@ from pmd.work.actions import issue
 from pmd.sources.github import ReadOnlyGitHub
 from pmd.work import decide, loop
 from pmd.work.actions import checks
+from pmd.work.service import run_service
 from pmd.work.tree import BranchRefused, WorkTree
 from pmd.work.writer import GitHubWriter, WriteRefused
 
@@ -1248,3 +1250,232 @@ def test_next_agent_tick_uses_feed_cadence_work_hours_and_configured_zone(agent)
     assert queue.next_tick(conn, NOW).isoformat() == "2026-11-24T16:45:00+07:00"
     hand.set_setting(conn, "feed.pulls.enabled", "0")
     assert queue.next_tick(conn, NOW) is None
+
+
+class ServiceGitHub:
+    def __init__(self, agent):
+        self.agent = agent
+        self.now = NOW + timedelta(days=4, hours=13)  # Saturday, 22:00 UTC
+        self.tip = "fixture-base"
+        self.other_pulls = []
+        self.calls = []
+        self.delays = []
+        self.limit = None
+        (agent.config.data_dir / "secrets" / "github-token").write_text("example-read-placeholder")
+
+    def handle(self, request):
+        path = unquote(request.url.path)
+        pr = self.agent.payload()["pr"]
+        pulls = [pr, *self.other_pulls]
+        by_number = {str(pull["number"]): pull for pull in pulls}
+        if path == f"{API}/pulls":
+            assert {key: request.url.params[key] for key in ("state", "sort", "direction")} == {
+                "state": "open", "sort": "updated", "direction": "desc"}
+            if self.limit is not None:
+                headers = {"x-ratelimit-remaining": "0", **self.limit}
+                return httpx.Response(403, headers=headers)
+            value = [{key: pull[key] for key in ("number", "state", "user", "head", "base", "updated_at")}
+                     for pull in pulls if pull["state"] == "open"]
+        elif path == f"{API}/branches/main":
+            value = {"commit": {"sha": self.tip}}
+        elif path.startswith(f"{API}/pulls/") and path.rsplit("/", 1)[-1] in by_number:
+            value = by_number[path.rsplit("/", 1)[-1]]
+        elif path == f"{API}/pulls/12/comments":
+            value = self.agent.comments
+        elif path.endswith(("/reviews", "/timeline", "/comments")):
+            value = []
+        elif path.endswith("/check-runs"):
+            value = {"check_runs": [], "total_count": 0}
+        else:
+            return self.agent.handle_read(request)
+        etag = str(hash(json.dumps(value, sort_keys=True)))
+        status = 304 if request.headers.get("if-none-match") == etag else 200
+        self.calls.append((path, status))
+        return httpx.Response(status, headers={"etag": etag}, json=value if status == 200 else None)
+
+    def run(self, *, once=False, model=model_that_must_not_run, on_wait=None):
+        def wait(seconds):
+            self.delays.append(seconds)
+            self.now += timedelta(seconds=seconds)
+            if on_wait is not None and len(self.delays) == 1:
+                on_wait()
+            else:
+                signal.raise_signal(signal.SIGTERM)
+
+        def factory(token, log):
+            return ReadOnlyGitHub(token, log=log, transport=httpx.MockTransport(self.handle))
+
+        assert run_service(self.agent.config, github_factory=factory, model=model, once=once, sleep=wait,
+                           clock=lambda: self.now, tree_factory=self.agent.tree) == 0
+
+
+def test_service_reads_new_review_input_and_acts_on_saturday(agent, monkeypatch):
+    github = ServiceGitHub(agent)
+    hand.set_setting(agent.conn, "work_hours", "08:00-16:00")
+    hand.set_setting(agent.conn, "agent_poll_seconds", "7")
+    monkeypatch.setattr(WorkTree, "prepare", lambda self: None)
+    monkeypatch.setattr(WorkTree, "pr_files", lambda self: {"item.txt"})
+    monkeypatch.setattr(WorkTree, "pr_diff", lambda self: "")
+    received = []
+
+    def new_comment():
+        at = work.stamp(github.now)
+        agent.pr["updated_at"] = at
+        agent.comments.append(dict(id=51, user={"login": "fixture-reviewer"}, path="item.txt",
+                                   body="Use the updated fixture value", created_at=at))
+        assert agent.conn.execute("SELECT count(*) FROM work_event WHERE kind = 'REVIEW_COMMENT'").fetchone()[0] == 0
+
+    def model(task, inputs, **kwargs):
+        received.extend(event["body"] for event in inputs["events"])
+        assert work.agent_service_age(agent.conn, github.now) == 0
+        return report(outcome="UNSURE")
+
+    github.run(model=model, on_wait=new_comment)
+    assert github.now.weekday() == 5 and github.now.hour == 22
+    assert received == ["Use the updated fixture value"]
+    assert agent.action()["kind"] == "APPLY_INPUT"
+    assert github.delays == [7, 7]
+    assert [status for path, status in github.calls if path == f"{API}/pulls"] == [200, 200, 304]
+    assert [status for path, status in github.calls if path == f"{API}/pulls/12"] == [200, 200]
+
+
+def test_service_skips_unchanged_pr_and_closes_it_once_when_it_disappears(agent):
+    github = ServiceGitHub(agent)
+    github.run(on_wait=lambda: None)
+    assert [status for path, status in github.calls if path == f"{API}/pulls"] == [200, 304]
+    assert [status for path, status in github.calls if path == f"{API}/branches/main"] == [200, 304]
+    assert github.calls.count((f"{API}/pulls/12", 200)) == 1
+    assert (agent.config.data_dir / "github-cache" / "agent" / f"{agent.sid}.json").is_file()
+    assert not agent.conn.execute("SELECT 1 FROM agent_action").fetchone()
+
+    github.calls.clear()
+    github.delays.clear()
+    agent.pr.update(state="closed", merged_at=work.stamp(github.now))
+    interrupted = loop.WorkTick(agent.conn, agent.config, None, github.now, agent.factory)
+    action_id = interrupted.action(work.agent_item(agent.conn, agent.item_id), "APPLY_INPUT")
+    agent.conn.execute("UPDATE agent_action SET prepared_sha = ? WHERE id = ?", (agent.sha, action_id))
+    github.run(on_wait=lambda: None)
+    assert [status for path, status in github.calls if path == f"{API}/pulls/12"] == [200]
+    assert agent.conn.execute("SELECT github_state FROM work_item WHERE id = ?", (agent.item_id,)).fetchone()[0] == "MERGED"
+    assert agent.action()["result"] == "PUSHED"
+
+
+def test_service_rechecks_mergeability_after_base_branch_moves(agent, monkeypatch):
+    github = ServiceGitHub(agent)
+    acted = []
+
+    def move_base():
+        github.tip = "new-fixture-base"
+        agent.pr.update(mergeable=False, mergeable_state="dirty")
+
+    def act(tick, item, payload, kind, events):
+        acted.append((kind, payload["pr"]["mergeable"]))
+        signal.raise_signal(signal.SIGINT)
+
+    monkeypatch.setattr(loop.WorkTick, "act", act)
+    github.run(on_wait=move_base)
+    assert acted == [("RESOLVE_CONFLICT", False)]
+    assert github.calls.count((f"{API}/pulls/12", 200)) == 2
+
+
+def test_service_selects_one_action_in_queue_order_and_skips_other_authors(agent, monkeypatch):
+    github = ServiceGitHub(agent)
+    agent.pr.update(mergeable=False, mergeable_state="dirty")
+    github.other_pulls = [dict(agent.pr, number=13), dict(agent.pr, number=14, user={"login": "fixture-other"})]
+    acted = []
+    monkeypatch.setattr(loop.WorkTick, "act", lambda tick, item, payload, kind, events: acted.append((item["number"], kind)))
+    github.run(once=True)
+    assert acted == [(12, "RESOLVE_CONFLICT")]
+    assert (f"{API}/pulls/13", 200) in github.calls
+    assert not any(path.startswith(f"{API}/pulls/14") for path, _ in github.calls)
+    agent.mode("OFF")
+    github.calls.clear()
+    github.run(once=True)
+    assert github.calls == []
+
+
+def test_service_rereads_queued_pr_even_when_listing_is_unchanged(agent, monkeypatch):
+    github = ServiceGitHub(agent)
+    acted = []
+
+    def enable_candidate():
+        agent.review()
+        agent.pr["title"] = "Updated fixture PR detail"
+
+    def act(tick, item, payload, kind, events):
+        acted.append((kind, payload["pr"]["title"]))
+        signal.raise_signal(signal.SIGTERM)
+
+    monkeypatch.setattr(loop.WorkTick, "act", act)
+    github.run(on_wait=enable_candidate)
+    assert acted == [("APPLY_INPUT", "Updated fixture PR detail")]
+    assert [status for path, status in github.calls if path == f"{API}/pulls"] == [200, 304]
+    assert github.calls.count((f"{API}/pulls/12", 200)) == 2
+
+
+@pytest.mark.parametrize("reset_delay", (None, 42))
+def test_service_waits_for_github_rate_limit_reset(agent, reset_delay):
+    github = ServiceGitHub(agent)
+    github.limit = {} if reset_delay is None else {"x-ratelimit-reset": str(int(github.now.timestamp()) + reset_delay)}
+    github.run()
+    assert github.delays == [60 if reset_delay is None else reset_delay]
+    assert work.setting(agent.conn, "agent_service_error") == f"{REPO}: GitHub rate limit reached"
+
+
+def test_service_continues_after_one_source_fails(agent, monkeypatch):
+    github = ServiceGitHub(agent)
+    failing_repo = "invented-agent/unavailable"
+    agent.conn.execute("UPDATE source SET github_repo = ? WHERE id = ?", (failing_repo, agent.sid))
+    project = hand.create_project(agent.conn, "OTHER", "Other fixture")
+    sid = hand.add_source(agent.conn, project, f"https://github.com/{REPO}", key="other")
+    agent.conn.execute("INSERT INTO source_agent(source_id, mode) VALUES (?, 'ASK')", (sid,))
+    original = github.handle
+
+    def handle(request):
+        if request.url.path == f"/repos/{failing_repo}/pulls":
+            return httpx.Response(503)
+        return original(request)
+
+    monkeypatch.setattr(github, "handle", handle)
+    github.run(once=True)
+    assert work.setting(agent.conn, "agent_service_error") == f"{failing_repo}: GitHub answered 503 for /repos/{failing_repo}/pulls"
+    assert agent.conn.execute("SELECT github_state FROM work_item WHERE source_id = ? AND number = 12", (sid,)).fetchone()[0] == "OPEN"
+
+
+def test_feed_hands_pr_actions_to_fresh_service_and_still_refreshes_turns(agent, monkeypatch):
+    agent.review()
+    conn = agent.conn
+    seen = []
+    monkeypatch.setattr(loop.WorkTick, "act", lambda *args: seen.append("acted"))
+    monkeypatch.setattr(loop.WorkTick, "prune", lambda *args: seen.append("pruned"))
+    hand.set_setting(conn, "agent_service_seen_at", work.stamp(NOW - timedelta(seconds=119)))
+    conn.execute("UPDATE work_item SET state = 'IDLE', turn = 'NOBODY' WHERE id = ?", (agent.item_id,))
+    agent.tick(model_that_must_not_run)
+    assert seen == ["pruned"]
+    current = work.agent_item(conn, agent.item_id)
+    assert (current["state"], current["turn"]) == ("NEW_INPUT", "AGENT")
+
+    hand.set_setting(conn, "agent_service_seen_at", work.stamp(NOW - timedelta(minutes=2)))
+    agent.tick(model_that_must_not_run)
+    assert seen == ["pruned", "acted", "pruned"]
+
+
+def test_agent_service_page_status_and_live_counts(agent, client):
+    agent.review()
+    conn = agent.conn
+    fallback = "Agent service not running · actions run with the 15-minute refresh"
+    assert fallback in client.get("/work/agent").text
+    hand.set_setting(conn, "agent_service_seen_at", work.stamp(NOW - timedelta(seconds=4)))
+    queued = client.get("/work/agent").text
+    assert "Agent service running · checked GitHub 4 s ago" in queued
+    assert "within seconds" in queued and "Queued · 1" in queued
+    for result, ended in (("PUSHED", STAMP), ("FAILED", STAMP), ("FAILED", work.stamp(NOW - timedelta(days=1))), (None, None)):
+        conn.execute("INSERT INTO agent_action(work_item_id, kind, started_at, ended_at, result) VALUES (?, 'APPLY_INPUT', ?, ?, ?)",
+                     (agent.item_id, ended or STAMP, ended, result))
+    running = client.get("/work/agent").text
+    assert "Working · 1" in running and "Queued · 0" in running
+    assert "Done today · 1" in running and "Failed today · 1" in running
+    pulls = client.get("/work/pulls?f=agent").text
+    assert "Agent working" in pulls and "Fixture" in pulls
+    hand.set_setting(conn, "agent_service_seen_at", work.stamp(NOW - timedelta(minutes=2)))
+    assert fallback in client.get("/work/agent").text

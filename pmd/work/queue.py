@@ -269,9 +269,14 @@ def snapshot(conn, now, *, data_dir=None, project_key=None):
     daily, spent, count = financials
     slots = int(work.setting(conn, "agent_actions_per_tick"))
     upcoming, due = _next_cycle(conn, now)
+    heartbeat_age = work.agent_service_age(conn, now)
+    polled_at = work.setting(conn, "agent_service_polled_at")
     status = {
         **work.agent_model(conn), "write_token": token, "paused": work.agent_paused(conn), "actions_per_tick": slots,
         "daily_budget": daily, "claude_spend": spent, "action_count": count,
+        "service_running": heartbeat_age is not None,
+        "service_poll_age": _seconds(polled_at, now) if heartbeat_age is not None and polled_at else heartbeat_age,
+        "service_error": work.setting(conn, "agent_service_error", ""),
         "next_tick": upcoming.isoformat() if upcoming else None,
         "tick_label": upcoming.strftime("%H:%M") if upcoming else "",
         "tick_display": (upcoming.strftime("%H:%M") if upcoming.date() == local.date()
@@ -318,8 +323,11 @@ def snapshot(conn, now, *, data_dir=None, project_key=None):
 
     queued, held, off_counts = [], [], Counter()
     position = 0
+    tick_position = 0
     in_cycle = lambda c: ("ISSUES" if c.item["kind"] == "ISSUE" else "PULLS") in due
-    for candidate in sorted(candidates(conn, local, financials=financials), key=lambda c: not in_cycle(c)):
+    in_service = lambda c: status["service_running"] and c.item["kind"] == "PR"
+    for candidate in sorted(candidates(conn, local, financials=financials), key=lambda c: (
+            not in_service(c), not in_cycle(c) if not in_service(c) else False)):
         item = visible.get(candidate.item["id"])
         if not item or item["id"] in active:
             continue
@@ -330,6 +338,7 @@ def snapshot(conn, now, *, data_dir=None, project_key=None):
         reason = candidate.reason or ("Write token missing" if token == "Missing" else "")
         if candidate.take_slot and token != "Missing":
             position += 1
+            tick_position += not in_service(candidate)
         if reason:
             if in_scope(item):
                 entry.update(reason=reason, escalation_href=(
@@ -338,11 +347,21 @@ def snapshot(conn, now, *, data_dir=None, project_key=None):
                 held.append(entry)
         else:
             if in_scope(item):
-                entry.update(position=position, next_tick=in_cycle(candidate) and position <= slots)
+                entry.update(position=position, service=in_service(candidate),
+                             next_tick=in_cycle(candidate) and tick_position <= slots)
                 queued.append(entry)
     needs_you = [dict(escalation, item=item, href=f"{item['href']}#escalation-{escalation['id']}")
                  for item in visible.values() if in_scope(item) and item["github_state"] == "OPEN"
                  for escalation in work._open_escalations(conn, item["id"])]
     status["sources"] = [source for source in sources if in_scope(source)]
     off = [dict(source, count=off_counts[source["id"]]) for source in status["sources"] if source["mode"] == "OFF"]
-    return dict(working=working, queued=queued, held=held, off=off, status=status, recent=recent, needs_you=needs_you)
+    done, failed = conn.execute("""
+        SELECT count(*) FILTER (WHERE result IN ('PUSHED', 'NO_CHANGE')),
+               count(*) FILTER (WHERE result = 'FAILED')
+        FROM agent_action WHERE ended_at >= ? AND ended_at < ?
+          AND work_item_id IN (SELECT value FROM json_each(?))
+    """, (*day_bounds(local), scoped_ids)).fetchone()
+    counts = dict(working=len(working), queued=len(queued), waiting=len({e["item"]["id"] for e in needs_you}),
+                  done=done, failed=failed)
+    return dict(working=working, queued=queued, held=held, off=off, status=status, recent=recent, needs_you=needs_you,
+                counts=counts)

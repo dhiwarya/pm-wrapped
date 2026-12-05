@@ -7,7 +7,8 @@ import sqlite3
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
+from time import monotonic
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ..adapters import Result, aidlc, github as gh_adapter, links as link_adapter, object_list, wbs
@@ -200,6 +201,7 @@ def _execute(config, name, trigger, project_key, source_key, now, github_factory
 
 def _run(conn, config, name, trigger, project_key, source_key, now, github_factory, model_call, *,
          work_cycle=None, parent_run_id=None):
+    started = monotonic()
     tz = tz_of(conn)
     local_now = now.astimezone(tz)
     day = local_now.date()
@@ -278,7 +280,7 @@ def _run(conn, config, name, trigger, project_key, source_key, now, github_facto
             observed = {(sid, number): payload for (sid, part), read in fetched.items() if part == name and read.read
                         for number, payload in read.objects.items()}
             if problem := run_tick(conn, config, run_id, now=local_now, observed=observed, github_factory=github_factory,
-                                   part=name, cycle=work_cycle):
+                                   part=name, cycle=work_cycle, service_now=now + timedelta(seconds=monotonic() - started)):
                 problems.append(problem)
         if digest_text is not None:
             _write_digest_file(conn, config, run_id, day, digest_text)
@@ -919,6 +921,7 @@ def _update_work(conn, snap, stamp, fetched, items, sources, links):
         return item["source_id"], item["kind"], item["number"]
 
     prior = {identity(item) for item in owner_items() if item["github_state"] == "OPEN"}
+    service_poll = W.setting(conn, "agent_service_polled_at")
     seen_pulls = {}
     for key, item in items.items():
         sid, kind, number = key
@@ -927,6 +930,11 @@ def _update_work(conn, snap, stamp, fetched, items, sources, links):
             continue
         for role in ("PR", "REVIEW_OWED"):
             source = sources[sid]
+            if role == "PR" and service_poll and conn.execute("""
+                SELECT 1 FROM work_item WHERE source_id = ? AND kind = 'PR' AND number = ? AND checked_at > ?
+            """, (sid, number, stamp)).fetchone():
+                # An overlapping poll has already published a newer work item.
+                continue
             outcome = W.update_item(conn, source, item["row"], item["payload"], role,
                                     owners[source["project_id"]], reviews.get(key, []), stamp)
             if role == "PR" and outcome:

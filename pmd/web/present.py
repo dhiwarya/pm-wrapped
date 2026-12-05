@@ -608,7 +608,8 @@ def work_list(conn, now, data, page, selected, repository, sources):
          lambda item: open_work(item) and (item["turn"] == "OWNER" if pulls else item["state"] == "NEEDS_YOU")),
     ]
     if pulls:
-        filters.extend((("agent", "Agent working", lambda item: item["state"] == "AGENT_WORKING"),
+        running = {row[0] for row in conn.execute("SELECT work_item_id FROM agent_action WHERE result IS NULL")}
+        filters.extend((("agent", "Agent working", lambda item: item["id"] in running or item["state"] == "AGENT_WORKING"),
                         ("waiting", "Waiting review", lambda item: item["state"] == "WAITING_REVIEW"),
                         ("merged", "Merged", lambda item: item["github_state"] == "MERGED")))
     else:
@@ -620,7 +621,8 @@ def work_list(conn, now, data, page, selected, repository, sources):
     rows = groups[selected]
     if pulls:
         rows.sort(key=lambda item: PR_ORDER.get(item["state"], len(PR_ORDER)))
-    cards = [(label, len(groups[key])) for key, label, _ in filters if key in
+    cards = [(label, sum(item["id"] in running for item in items) if key == "agent" else len(groups[key]))
+             for key, label, _ in filters if key in
              (("open", "needs", "agent") if pulls else ("open", "needs", "withpr", "closed"))]
     if pulls:
         cards.append(("Ready to merge", sum(item["state"] == "READY_TO_MERGE" for item in items)))
@@ -730,11 +732,13 @@ def agent_settings(conn, config, project_key):
         ORDER BY p.name, s.github_repo
     """, (project_key, project_key))
     keys = ("agent_daily_budget_usd", "agent_action_budget_usd", "agent_actions_per_tick", "agent_attempts_per_day")
+    limits = {key: hand.get_setting(conn, key, "2") for key in keys}
+    limits.update({key: hand.get_setting(conn, key, "10") for key in ("agent_poll_seconds", "agent_refresh_minutes")})
     model = work.agent_model(conn)
     cli_status, isolation_error = codex_editor.status(config, model["provider"])
     suggestions = dict(codex=work.AGENT_MODEL_DEFAULTS["model"], claude=config.claude_model or "")
     return {"agent_sources": [dict(row, protected_paths="\n".join(json.loads(row["protected_paths"]))) for row in sources],
-            "agent_limits": {key: hand.get_setting(conn, key, "2") for key in keys},
+            "agent_limits": limits,
             "agent_model": model, "model_suggestions": suggestions, "agent_cli_status": cli_status,
             "agent_isolation_error": isolation_error,
             "model_options": sorted({model["model"], *suggestions.values(), config.codex_model or ""} - {""}),

@@ -32,6 +32,7 @@ uv run pm-dash web         # serves http://127.0.0.1:8787
 uv run pm-dash baseline --project KEY  # full read after setup review
 uv run pm-dash feed docs --trigger hand # refresh repository and WBS data
 uv run pm-dash tick --trigger schedule  # run the feeds due now
+uv run pm-dash agent --once             # poll GitHub and take up to one PR action
 uv run pm-dash run                      # compatibility command for a full read of all active projects
 uv run pm-dash onboard --project KEY   # propose the setup of a project from its sources
 uv run pm-dash backup                  # write an online SQLite copy under the data directory
@@ -70,6 +71,8 @@ Claude Code is the primary model for onboarding, prose reading and gate health. 
 Projects with **Prose reading** on can send project excerpts to Anthropic and, when fallback runs, to OpenAI. Set `codex_fallback = false` in the installation config to use Claude alone. Turn off **Prose reading** on a project to keep its processing local. PM Dash records Claude's reported spend. Codex usage is managed by the account the CLI uses.
 
 **Run now** refreshes pull requests and issues. The weekday scheduler checks every 15 minutes. Pulls and issues are due every 15 minutes, docs every hour, and prose every two hours from 08:00 to 20:00. Health and the digest are due at 07:00 in the configured time zone. To generate a digest and story locally, use `uv run pm-dash feed digest --trigger hand`. The daily digest is stored in Changes and in `<data_dir>/digests/`. The digest stays on the host by default.
+
+The optional `pm-dash-agent.service` polls GitHub and works your PR queue around the clock. Enable it alongside the tick timer as described in [the deployment notes](deploy/README.md). The Agent page shows service status and queue activity, and Settings → Agent controls the polling and full re-read intervals.
 
 ## People, reports, and upkeep
 

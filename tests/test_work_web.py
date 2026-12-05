@@ -301,9 +301,17 @@ def test_agent_settings_validate_and_save(client, conn, saved_work):
     source_form = client.get("/settings/agent").text.split(f'action="{endpoint}"', 1)[1].split("</form>", 1)[0]
     assert '<option value="ANYONE" selected>Anyone who can comment</option>' in source_form
     limits = {"agent_daily_budget_usd": "8.50", "agent_action_budget_usd": "1.75", "agent_actions_per_tick": "4",
-              "agent_attempts_per_day": "1"}
+              "agent_attempts_per_day": "1", "agent_poll_seconds": "15", "agent_refresh_minutes": "30"}
     assert "positive dollar amount" in post(client, "/settings/agent/limits", dict(limits, agent_action_budget_usd="NaN")).text
     assert hand.get_setting(conn, "agent_daily_budget_usd") == "10.00"
+    page = client.get("/settings/agent").text
+    assert "Check GitHub every (seconds)" in page and "Re-read every PR at least every (minutes)" in page
+    for field, invalid, warning in (("agent_poll_seconds", ("4", "3601"), "between 5 and 3600"),
+                                    ("agent_refresh_minutes", ("0", "1441"), "between 1 and 1440")):
+        assert hand.get_setting(conn, field) == "10"
+        for value in invalid:
+            assert warning in post(client, "/settings/agent/limits", dict(limits, **{field: value})).text
+            assert hand.get_setting(conn, field) == "10"
     assert "Agent limits saved." in post(client, "/settings/agent/limits", limits).text
     assert {key: hand.get_setting(conn, key) for key in limits} == limits
 

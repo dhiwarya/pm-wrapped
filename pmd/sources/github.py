@@ -22,6 +22,20 @@ class GitHubError(RuntimeError):
     pass
 
 
+class GitHubRateLimit(GitHubError):
+    def __init__(self, reset_at: str | None, retry_after: str | None) -> None:
+        super().__init__("GitHub rate limit reached")
+        self.reset_at = int(reset_at) if reset_at and reset_at.isascii() and reset_at.isdecimal() else None
+        self.retry_after = int(retry_after) if retry_after and retry_after.isascii() and retry_after.isdecimal() else None
+
+    def delay(self, now: datetime) -> float:
+        if self.retry_after is not None:
+            return max(1, self.retry_after)
+        if self.reset_at is not None:
+            return max(1, self.reset_at - now.timestamp())
+        return 60
+
+
 class GitHubPermissionError(GitHubError):
     pass
 
@@ -60,18 +74,37 @@ class ReadOnlyGitHub:
         self._log = log or (lambda *a: None)
         self._cached = None
         self._read = {}
+        self._keep_cache = False
+        self._cache_changed = False
+        self.rate_limit = None
 
-    def load_cache(self, path: Path) -> None:
+    def load_cache(self, path: Path, *, keep: bool = False) -> None:
+        self._keep_cache = keep
         try:
             self._cached = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             self._cached = {}
 
     def save_cache(self, path: Path) -> None:
+        if self._keep_cache and not self._cache_changed:
+            return
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         temp = path.with_suffix(".tmp")
-        temp.write_text(json.dumps(self._read), encoding="utf-8")
+        temp.write_text(json.dumps(self._cached if self._keep_cache else self._read), encoding="utf-8")
         temp.replace(path)
+        self._cache_changed = False
+
+    def _remember(self, key, entry):
+        if self._keep_cache:
+            previous = self._cached.pop(key, None)
+            if entry is not None:
+                self._cached[key] = entry
+            # Full reads also cache per-commit and time-filtered URLs.
+            while len(self._cached) > 4096:
+                del self._cached[next(iter(self._cached))]
+            self._cache_changed |= entry != previous
+        elif entry is not None:
+            self._read[key] = entry
 
     def close(self) -> None:
         self._client.close()
@@ -94,8 +127,11 @@ class ReadOnlyGitHub:
         self._log("GET", API_HOST, path, response.status_code)
         if response.status_code == 401:
             raise GitHubError("GitHub refused the token (401)")
-        if response.status_code == 403 and response.headers.get("x-ratelimit-remaining") == "0":
-            raise GitHubError("GitHub rate limit reached")
+        retry_after = response.headers.get("retry-after")
+        if response.status_code == 429 or (response.status_code == 403 and (
+                response.headers.get("x-ratelimit-remaining") == "0" or retry_after is not None)):
+            self.rate_limit = GitHubRateLimit(response.headers.get("x-ratelimit-reset"), retry_after)
+            raise self.rate_limit
         if response.status_code == 403 and "resource not accessible" in response.text.lower():
             raise GitHubPermissionError(f"GitHub denied read access to {path}")
         if response.status_code == 404:
@@ -103,11 +139,14 @@ class ReadOnlyGitHub:
         if response.status_code >= 400:
             raise GitHubError(f"GitHub answered {response.status_code} for {path}")
         if response.status_code == 304 and saved:
-            self._read[key] = saved
+            self._remember(key, saved)
             return httpx.Response(200, json=saved["body"], headers=saved["headers"], request=request)
-        if self._cached is not None and response.status_code == 200 and "etag" in response.headers:
-            headers = {name: response.headers[name] for name in ("etag", "link") if name in response.headers}
-            self._read[key] = {"etag": headers["etag"], "body": response.json(), "headers": headers}
+        if self._cached is not None and response.status_code == 200:
+            entry = None
+            if "etag" in response.headers:
+                headers = {name: response.headers[name] for name in ("etag", "link") if name in response.headers}
+                entry = {"etag": headers["etag"], "body": response.json(), "headers": headers}
+            self._remember(key, entry)
         return response
 
     def json(self, path: str, params: dict | None = None):
@@ -191,6 +230,43 @@ PULL_STEPS = ("Listing pull requests", "Reading pull requests")
 ISSUE_STEPS = ("Listing issues", "Reading issues")
 
 
+def read_pull(gh: ReadOnlyGitHub, repo: str, number: int, *, owners=(), known=None, pr=None) -> dict:
+    """Read one PR. A feed can supply a closed PR it already read while listing."""
+    if pr is None or pr["state"] == "open" or known is not None and "merged_at" not in pr:
+        # Only the individual PR endpoint reports mergeability. Use its head
+        # for checks, even when the branch moved after the list request.
+        pr = gh.json(f"/repos/{repo}/pulls/{number}")
+    entry = {"pr": pr, "reviews": [], "requests": [], "checks": "NONE"}
+    entry["reviews"] = gh.paged(f"/repos/{repo}/pulls/{number}/reviews", max_pages=None)
+    if pr.get("state") == "open":
+        mine = owner_pull(pr, owners)
+        if mine or pr.get("requested_reviewers"):
+            timeline = gh.paged(f"/repos/{repo}/issues/{number}/timeline", max_pages=None)
+            entry["timeline"] = timeline
+            entry["requests"] = [
+                {"login": (t.get("requested_reviewer") or {}).get("login", ""), "at": t.get("created_at", "")}
+                for t in timeline if t.get("event") == "review_requested"
+            ]
+        if mine:
+            entry.update(_work_comments(gh, repo, number, known or {}, pull=True))
+        head_sha = (pr.get("head") or {}).get("sha")
+        if head_sha:
+            try:
+                entry["checks"] = checks_state(gh, repo, head_sha)
+            except GitHubPermissionError:
+                entry["ci_unread"] = True
+            if pr.get("mergeable") is None:
+                # The first GET may start GitHub's background merge calculation.
+                # Only reuse the checks and reviews for the version we just read.
+                latest = gh.json(f"/repos/{repo}/pulls/{number}")
+                if (latest["state"] == "closed" or
+                        ((latest.get("head") or {}).get("sha") == head_sha
+                         and (latest.get("base") or {}).get("sha") == (pr.get("base") or {}).get("sha")
+                         and latest.get("updated_at") == pr.get("updated_at"))):
+                    entry["pr"] = latest
+    return entry
+
+
 def fetch_pulls(gh: ReadOnlyGitHub, repo: str, dest: Path, *, since: datetime | None,
                  closed_window_days: int = 30, now: datetime | None = None,
                  owners=(), known_work=None, progress=lambda *_: None) -> dict:
@@ -222,39 +298,8 @@ def fetch_pulls(gh: ReadOnlyGitHub, repo: str, dest: Path, *, since: datetime | 
     unread_checks = 0
     progress(reading, 0, len(listed))
     for done, (number, pr) in enumerate(listed.items(), 1):
-        if pr["state"] == "open" or number in known_work and "merged_at" not in pr:
-            # Only the individual PR endpoint reports mergeability. Use its head
-            # for checks, even when the branch moved after the list request.
-            pr = gh.json(f"/repos/{repo}/pulls/{number}")
-        entry = {"pr": pr, "reviews": [], "requests": [], "checks": "NONE"}
-        entry["reviews"] = gh.paged(f"/repos/{repo}/pulls/{number}/reviews", max_pages=None)
-        if pr.get("state") == "open":
-            mine = owner_pull(pr, owners)
-            if mine or pr.get("requested_reviewers"):
-                timeline = gh.paged(f"/repos/{repo}/issues/{number}/timeline", max_pages=None)
-                entry["timeline"] = timeline
-                entry["requests"] = [
-                    {"login": (t.get("requested_reviewer") or {}).get("login", ""), "at": t.get("created_at", "")}
-                    for t in timeline if t.get("event") == "review_requested"
-                ]
-            if mine:
-                entry.update(_work_comments(gh, repo, number, known_work.get(number, {}), pull=True))
-            head_sha = (pr.get("head") or {}).get("sha")
-            if head_sha:
-                try:
-                    entry["checks"] = checks_state(gh, repo, head_sha)
-                except GitHubPermissionError:
-                    unread_checks += 1
-                    entry["ci_unread"] = True
-                if pr.get("mergeable") is None:
-                    # The first GET may start GitHub's background merge calculation.
-                    # Only reuse the checks and reviews for the version we just read.
-                    latest = gh.json(f"/repos/{repo}/pulls/{number}")
-                    if (latest["state"] == "closed" or
-                            ((latest.get("head") or {}).get("sha") == head_sha
-                             and (latest.get("base") or {}).get("sha") == (pr.get("base") or {}).get("sha")
-                             and latest.get("updated_at") == pr.get("updated_at"))):
-                        entry["pr"] = latest
+        entry = read_pull(gh, repo, number, owners=owners, known=known_work.get(number), pr=pr)
+        unread_checks += int(bool(entry.get("ci_unread")))
         pulls.append(entry)
         progress(reading, done, len(listed))
     (dest / "pulls.json").write_text(json.dumps(pulls), encoding="utf-8")

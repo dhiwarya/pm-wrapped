@@ -5,7 +5,7 @@ import math
 import re
 import sqlite3
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -15,7 +15,7 @@ from ..data.db import transaction
 from ..model import editor
 from ..run.lock import Busy, exclusive
 from ..sources.git import GitError, SECRET_NAME
-from ..sources.github import GitHubError, GitHubNotFound, login, owner_pull, read_token
+from ..sources.github import GitHubError, GitHubNotFound, GitHubRateLimit, login, owner_pull, read_token
 from . import decide, queue, state
 from .actions import checks, conflict, review
 from .tree import BranchRefused, HeadMoved, WorkTree
@@ -76,6 +76,7 @@ def _merge_status(pr):
 class WorkCycle:
     remaining: int | None = None
     deadline: float | None = None
+    rate_limit: GitHubRateLimit | None = None
 
 
 class WorkTick:
@@ -96,11 +97,17 @@ class WorkTick:
         self.model = model
         self.transport, self.tree_factory = transport, tree_factory
 
+    @contextmanager
     def read_client(self, action_id):
         def log(method, host, path, status):
             work.log_request(self.conn, tick_id=self.tick_id, action_id=action_id,
                              method=method, host=host, path=path, status=status)
-        return closing(self.github_factory(self.token, log))
+        with closing(self.github_factory(self.token, log)) as client:
+            try:
+                yield client
+            finally:
+                if rate_limit := getattr(client, "rate_limit", None):
+                    self.cycle.rate_limit = rate_limit
 
     def budget(self):
         daily, spent, _ = queue.spend(self.conn, self.now)
@@ -210,26 +217,37 @@ class WorkTick:
                 continue
             yield item, payload
 
-    def run(self, observed):
+    def run(self, observed, *, before_action=None, handed_off=None):
         self._recover(observed)
-        payloads = {item["id"]: payload for item, payload in self.observed_items(observed)}
-        for candidate in queue.candidates(self.conn, self.now, item_ids=payloads):
-            if not candidate.take_slot:
-                continue
-            item, kind = candidate.item, candidate.kind
-            control = work.agent_control(self.conn, item)
-            if control["paused"] or control["owner_takes"]:
-                continue
-            if not self.take_slot():
-                break
-            if kind == "ANSWER":
-                self.answer(item, payloads[item["id"]], candidate.events, candidate.record)
-            elif kind == "SEND_REPLY":
-                self.retry_replies(item, candidate.record)
+        while self.cycle.remaining > 0:
+            payloads = {item["id"]: payload for item, payload in self.observed_items(observed)}
+            for candidate in queue.candidates(self.conn, self.now, item_ids=payloads):
+                if not candidate.take_slot:
+                    continue
+                item, kind = candidate.item, candidate.kind
+                control = work.agent_control(self.conn, item)
+                if control["paused"] or control["owner_takes"]:
+                    continue
+                if handed_off is not None and handed_off():
+                    return
+                if before_action is not None and not before_action(item):
+                    # The read may remove this candidate or change its priority.
+                    # Select again using the updated observations and work items.
+                    break
+                if not self.take_slot():
+                    return
+                if kind == "ANSWER":
+                    self.answer(item, payloads[item["id"]], candidate.events, candidate.record)
+                elif kind == "SEND_REPLY":
+                    self.retry_replies(item, candidate.record)
+                else:
+                    self.act(item, payloads[item["id"]], kind, candidate.events if kind == "APPLY_INPUT" else [])
+                if fresh := work.agent_item(self.conn, item["id"]):
+                    work.refresh_pr_turn(self.conn, fresh, at=self.at, mode=fresh["mode"])
+                if self.cycle.remaining == 0:
+                    return
             else:
-                self.act(item, payloads[item["id"]], kind, candidate.events if kind == "APPLY_INPUT" else [])
-            if fresh := work.agent_item(self.conn, item["id"]):
-                work.refresh_pr_turn(self.conn, fresh, at=self.at, mode=fresh["mode"])
+                return
 
     def _recover(self, observed):
         # A process can die after recording the commit but before recording the
@@ -901,22 +919,29 @@ class RetryCheck(Exception):
 
 
 def run_tick(conn, config, tick_id, *, now, observed, github_factory, model=None, transport=None, tree_factory=WorkTree,
-             part="PULLS", cycle=None):
+             part="PULLS", cycle=None, service=False, service_now=None, before_action=None):
+    started = time.monotonic()
+
+    def handed_off():
+        moment = (service_now or now) + timedelta(seconds=time.monotonic() - started)
+        return part == "PULLS" and not service and work.agent_service_age(conn, moment) is not None
+
     try:
-        with exclusive(config.data_dir / "work.lock", "work tick"):
+        with exclusive(config.data_dir / "work.lock", "work tick", wait=handed_off()):
             tick = WorkTick(conn, config, tick_id, now, github_factory, model=model, transport=transport,
                             tree_factory=tree_factory, cycle=cycle)
-            if write_token_available(config.data_dir):
+            can_write = write_token_available(config.data_dir)
+            if can_write and not handed_off():
                 if part == "ISSUES":
                     from .actions import issue
 
                     issue.run(tick, observed)
                 else:
-                    tick.run(observed)
-            elif part == "PULLS":
+                    tick.run(observed, before_action=before_action, handed_off=None if service else handed_off)
+            if part == "PULLS" and (not can_write or handed_off()):
                 for item, _ in tick.observed_items(observed):
-                    work.refresh_pr_turn(conn, item, at=tick.at, mode="OFF")
-            if part == "PULLS":
+                    work.refresh_pr_turn(conn, item, at=tick.at, mode=item["mode"] if can_write else "OFF")
+            if part == "PULLS" and not service:
                 tick.prune()
     except Busy:
         return "A work tick is in progress."

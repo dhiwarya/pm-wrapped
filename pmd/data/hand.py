@@ -106,9 +106,9 @@ def set_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
         _put_setting(conn, key, value)
 
 
-def _agent_integer(value, label, maximum):
-    if not re.fullmatch(r"[0-9]{1,8}", str(value)) or not 1 <= int(value) <= maximum:
-        raise InputError(f"{label} must be between 1 and {maximum}.")
+def _agent_integer(value, label, maximum, *, minimum=1):
+    if not re.fullmatch(r"[0-9]{1,8}", str(value)) or not minimum <= int(value) <= maximum:
+        raise InputError(f"{label} must be between {minimum} and {maximum}.")
     return int(value)
 
 
@@ -164,7 +164,9 @@ def save_agent_limits(conn, fields):
             raise InputError(f"{label} must be a positive dollar amount with up to two decimal places.")
         budgets[key] = f"{float(value):.2f}"
     limits = dict(budgets, agent_actions_per_tick=_agent_integer(fields.get("agent_actions_per_tick"), "Actions per tick", 100),
-                  agent_attempts_per_day=_agent_integer(fields.get("agent_attempts_per_day"), "Daily attempts", 2))
+                  agent_attempts_per_day=_agent_integer(fields.get("agent_attempts_per_day"), "Daily attempts", 2),
+                  agent_poll_seconds=_agent_integer(fields.get("agent_poll_seconds"), "Check interval", 3600, minimum=5),
+                  agent_refresh_minutes=_agent_integer(fields.get("agent_refresh_minutes"), "PR re-read interval", 1440))
     with transaction(conn):
         for key, value in limits.items():
             _put_setting(conn, key, str(value))

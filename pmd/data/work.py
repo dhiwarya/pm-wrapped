@@ -255,6 +255,18 @@ def setting(conn, key, default=None):
     return row[0] if row else default
 
 
+def agent_service_age(conn, now):
+    seen = setting(conn, "agent_service_seen_at")
+    if seen:
+        try:
+            age = (now - datetime.fromisoformat(seen)).total_seconds()
+        except (TypeError, ValueError):
+            return None
+        if age < 120:
+            return max(0, int(age))
+    return None
+
+
 AGENT_MODEL_DEFAULTS = {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"}
 
 

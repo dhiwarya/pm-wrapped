@@ -1,7 +1,8 @@
 """``pm-dash doctor`` (Part 1 §5-1, Part 3 §12-1)."""
 
-from pmd.cli import doctor_checks, inside_git_work_tree
+from pmd.cli import doctor_checks, inside_git_work_tree, main
 from pmd.config import Config, load
+from pmd.data import db, work
 
 
 def test_doctor_passes_for_a_clean_data_dir(tmp_path):
@@ -38,6 +39,19 @@ def test_load_config(tmp_path):
     cfg = load(f)
     assert cfg.port == 9000 and "laptop.tail1.ts.net" in cfg.allowed_hosts
     assert load(tmp_path / "missing.toml") == Config()
+
+
+def test_agent_once_polls_and_exits(tmp_path):
+    data = tmp_path / "data"
+    config = tmp_path / "config.toml"
+    config.write_text(f'data_dir = "{data}"\n')
+    assert main(["--config", str(config), "agent", "--once"]) == 0
+    conn = db.connect(Config(data_dir=data).db_path)
+    try:
+        assert work.setting(conn, "agent_service_polled_at")
+        assert work.setting(conn, "agent_service_seen_at") is None
+    finally:
+        conn.close()
 
 
 def test_web_starts_when_only_the_agent_git_identity_is_missing(monkeypatch, capsys, tmp_path):

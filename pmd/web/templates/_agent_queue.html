@@ -8,13 +8,26 @@
 <div class="layout-grid" data-agent-queue>
   {% set status = queue.status %}
   <section class="card s12" aria-label="Agent status">
+    <p>{% if status.service_running %}Agent service running · checked GitHub {{ status.service_poll_age }} s ago{% else %}Agent service not running · actions run with the 15-minute refresh{% endif %}</p>
+    {% if status.service_error %}<p class="hint">Last service error · {{ status.service_error }}</p>{% endif %}
+    <div class="row">
+      <span class="chip neutral">Working · {{ queue.counts.working }}</span>
+      <span class="chip neutral">Queued · {{ queue.counts.queued }}</span>
+      <span class="chip neutral">Waiting for you · {{ queue.counts.waiting }}</span>
+      <span class="chip neutral">Done today · {{ queue.counts.done }}</span>
+      <span class="chip neutral">Failed today · {{ queue.counts.failed }}</span>
+    </div>
     <div class="row">
       <span class="chip neutral">{{ model(status.provider, status.model) }}</span>
       <span class="chip neutral">Write token · {{ status.write_token }}</span>
       {% if status.paused %}<span class="chip warn">Paused</span>{% endif %}
       <a class="src" href="{{ with_query('/settings/agent', p=scope_key) }}">Agent settings</a>
     </div>
+    {% if status.service_running %}
+    <p>Next PR action · within seconds</p>
+    {% else %}
     <p>Next tick · {% if status.next_tick %}<time datetime="{{ status.next_tick }}">{{ status.tick_display }}</time>{% else %}{{ status.tick_display }}{% endif %} · {{ status.actions_per_tick }} {{ plural(status.actions_per_tick, "slot") }} per tick</p>
+    {% endif %}
     <p>Today · {{ status.action_count }} {{ plural(status.action_count, "action") }} · Claude ${{ "%.2f"|format(status.claude_spend) }} of ${{ "%.2f"|format(status.daily_budget) }}</p>
     {% if status.sources %}
     <ul class="group list-rows">
@@ -46,7 +59,7 @@
     <ol class="group list-rows agent-list">
       {% for entry in queue.queued %}
       <li value="{{ entry.position }}"><div><span class="soft">{{ entry.position }}.</span> {{ item_link(entry.item) }}<div class="soft">{{ entry.kind_label }}</div></div>
-        <span class="chip neutral">{% if entry.next_tick %}Next tick{% if status.tick_label %} · {{ status.tick_label }}{% endif %}{% else %}Later{% endif %}</span>
+        <span class="chip neutral">{% if entry.service %}within seconds{% elif entry.next_tick %}Next tick{% if status.tick_label %} · {{ status.tick_label }}{% endif %}{% else %}Later{% endif %}</span>
       </li>
       {% endfor %}
     </ol>

@@ -171,6 +171,8 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("web", help="serve the dashboard on the loopback address")
     sub.add_parser("doctor", help="check the installation")
+    p_agent = sub.add_parser("agent", help="poll GitHub and work the PR queue")
+    p_agent.add_argument("--once", action="store_true", help="poll once and take at most one action")
     from .rules.schedule import FEEDS
 
     p_base = sub.add_parser("baseline", help="read all inputs for one project")
@@ -195,6 +197,10 @@ def main(argv: list[str] | None = None) -> int:
     config = load(args.config)
     if args.command in ("baseline", "feed", "tick", "run"):
         return cmd_run(config, args)
+    if args.command == "agent":
+        from .work.service import run_service
+
+        return run_service(config, once=args.once)
     if args.command == "onboard":
         return cmd_onboard(config, args)
     if args.command in ("backup", "restore"):
