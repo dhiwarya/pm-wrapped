@@ -16,6 +16,7 @@ from ..work import state
 from .db import transaction
 
 INPUT_FIELDS = {"reviews": "REVIEW", "review_comments": "REVIEW_COMMENT", "comments": "COMMENT"}
+PR_DOUBT_PREFIXES = ("PMD agent: I applied this as follows, but I'm not sure:", "PMD agent: I wasn't sure about")
 ITEM_FIELDS = ("source_id", "kind", "number", "title", "url", "author_raw", "github_state", "draft", "base", "head",
                "head_sha", "merge_state", "checks_state", "review_state", "state", "turn", "turn_person_id", "checked_at", "details")
 WORK_WRITES = {"upsert_item", "insert_events", "replace_links", "log_request", "update_item", "mark_handled",
@@ -294,8 +295,46 @@ def agent_events(conn, item):
         SELECT r.sent_url FROM work_reply r JOIN agent_action a ON a.id = r.action_id
         WHERE a.work_item_id = ? AND r.sent_url <> ''
     """, (item["id"],))}
-    for event in _events(conn, item["id"]):
-        yield dict(event, trusted=event["actor_raw"] in trusted, agent_reply=event["url"] in sent)
+    events = _events(conn, item["id"])
+    questions = pr_doubt_replies(conn, item["id"]) if item["kind"] == "PR" else []
+    threads = json.loads(item["details"]).get("review_comment_threads", {}) if questions else {}
+    posted = {e["url"]: e["at"] for e in events if e["url"] in sent}
+    owners = owner_logins(conn, item["project_id"])[0] if questions else ()
+    for event in events:
+        reply = event["url"] in sent
+        answers = []
+        if questions and not reply and not event["handled_by_action_id"] and event["kind"] in INPUT_FIELDS.values():
+            field, _, comment_id = event["github_id"].partition(":")
+            for question in questions:
+                if event["at"] <= posted.get(question["sent_url"], question["started_at"]):
+                    continue
+                target = question["github_id"] or ""
+                target_field, _, target_id = target.partition(":")
+                same_thread = (field == target_field == "review_comments" and comment_id in threads
+                               and threads[comment_id] == threads.get(target_id, target_id))
+                # General PR comments are unthreaded. A comment can answer the latest open question
+                # or cite the question's link directly.
+                follows_comment = field == "comments" and target_field != "review_comments" and question["latest"]
+                if same_thread or follows_comment or question["sent_url"] in event["body"]:
+                    answers.append({"body": question["body"], "url": question["sent_url"]})
+        if answers:
+            event.update(doubt_questions=answers, owner_answer=event["actor_raw"].lower() in owners)
+        yield dict(event, trusted=event["actor_raw"] in trusted, agent_reply=reply)
+
+
+def pr_doubt_replies(conn, item_id):
+    return conn.execute("""
+        SELECT r.action_id, r.body, r.sent_url, a.started_at, e.github_id,
+               NOT EXISTS (
+                   SELECT 1 FROM agent_action newer WHERE newer.work_item_id = a.work_item_id
+                     AND newer.id > a.id AND newer.model_asked = 1 AND newer.result IS NOT NULL
+               ) AS latest
+        FROM work_reply r JOIN agent_action a ON a.id = r.action_id
+        LEFT JOIN work_event e ON e.id = r.event_id
+        WHERE a.work_item_id = ? AND r.sent_url <> '' AND (r.body LIKE ? OR r.body LIKE ?)
+          AND r.body LIKE '% Reply here %.'
+        ORDER BY r.id
+    """, (item_id, *(f"{prefix} %" for prefix in PR_DOUBT_PREFIXES))).fetchall()
 
 
 def mark_handled(conn, action_id, event_ids):
@@ -309,7 +348,7 @@ def refresh_pr_turn(conn, item, *, at, mode):
               checks_state=item["checks_state"], merge_status=details.get("merge_status", "unknown"),
               ci_unread=details.get("ci_unread", False), approved_head=details.get("approved_head", False))
     owners, _ = owner_logins(conn, item["project_id"])
-    events = [e for e in agent_events(conn, item) if e["actor_raw"].lower() not in owners
+    events = [e for e in agent_events(conn, item) if (e["actor_raw"].lower() not in owners or e.get("doubt_questions"))
               and not e["agent_reply"] and e["github_id"] not in details.get("deleted_inputs", ())]
     actions = [dict(row) for row in conn.execute("SELECT * FROM agent_action WHERE work_item_id = ?", (item["id"],))]
     result = state.pr_state(pr, events=events, escalations=_open_escalations(conn, item["id"]), actions=actions,
@@ -477,9 +516,13 @@ def update_item(conn, source, row, payload, kind, owners, reviews, at, *, closin
                "closing_pr": closing_pr["item"] if closing_pr else None, "updated_at": raw.get("pmd_updated_at") or raw.get("updated_at") or "",
                "additions": raw.get("additions"), "deletions": raw.get("deletions"), "changed_files": raw.get("changed_files")}
     if kind == "PR":
+        threads = dict(previous_details.get("review_comment_threads", {}))
+        threads.update({str(comment["id"]): str(comment["in_reply_to_id"])
+                        for comment in object_list(payload.get("review_comments"))
+                        if comment.get("id") and comment.get("in_reply_to_id")})
         details.update(merge_observation(payload), merge_status=row.get("merge_status", "unknown"),
                        ci_unread=row.get("ci_unread", False), fork=not owner_pull(raw, {author}),
-                       assignees=sorted(detail_logins))
+                       assignees=sorted(detail_logins), review_comment_threads=threads)
     item = {"source_id": source["id"], "kind": kind, "number": number, "title": row["title"],
             "url": row["src_url"] or item_url(source["github_repo"], "ISSUE" if is_issue else "PR", number),
             "author_raw": (raw.get("user") or {}).get("login") or "", "github_state": github_state,
@@ -520,7 +563,7 @@ def update_item(conn, source, row, payload, kind, owners, reviews, at, *, closin
     elif kind == "PR":
         scoped = {**item, "id": item_id, "project_id": source["project_id"]}
         live = [e for e in agent_events(conn, scoped) if e["github_id"] not in deleted
-                and e["actor_raw"].lower() not in owners and not e["agent_reply"]]
+                and (e["actor_raw"].lower() not in owners or e.get("doubt_questions")) and not e["agent_reply"]]
         classification = state.pr_state(row, events=live, escalations=escalations, actions=actions, reviews=reviews,
                                         control=control, mode=mode)
     else:

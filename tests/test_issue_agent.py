@@ -3,6 +3,7 @@
 import json
 from dataclasses import replace
 from datetime import timedelta
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -13,7 +14,7 @@ from pmd.run import controller
 from pmd.sources.git import GitError
 from pmd.sources.github import ReadOnlyGitHub
 from pmd.work import loop, queue
-from pmd.work.actions import plan
+from pmd.work.actions import issue, plan
 from pmd.work.tree import WorkTree
 
 from .conftest import NOW, post
@@ -195,6 +196,29 @@ def test_anyone_source_plans_outside_issue(conn, tmp_path, monkeypatch, issue_fe
     assert [row[0] for row in conn.execute("SELECT state FROM escalation WHERE rule = 'R-W6 case 4'")] == (
         ["STALE"] if prior_card else [])
     assert not requests
+
+
+@pytest.mark.parametrize("kind", ("PLAN_ISSUE", "WORK_ISSUE"))
+def test_issue_doubt_still_escalates(config, conn, issue_feed, kind):
+    source, posts, _, poll = issue_feed
+    poll(0)
+    item_id = conn.execute("SELECT id FROM work_item WHERE source_id = ? AND kind = 'ISSUE'", (source,)).fetchone()[0]
+    item = work.agent_item(conn, item_id, include_off=True)
+    tick = loop.WorkTick(conn, config, None, NOW, None)
+    action_id = tick.action(item, kind)
+    tick.start_artifacts(action_id)
+    attempt = issue.IssueAttempt(tick, action_id, item, [], kind)
+    parsed = editor.parse(dict(outcome="UNSURE", summary="Choose a label", inputs=[], conflicts=[],
+                               doubts=[dict(about="the label", options=["Brief", "Clear"], recommended=1)]))
+    if kind == "PLAN_ISSUE":
+        attempt.tree = SimpleNamespace(changed_paths=set, head=lambda: item["head_sha"])
+        attempt.propose(parsed)
+    else:
+        attempt.validate(parsed, None)
+    card = conn.execute("SELECT kind, rule, question FROM escalation WHERE action_id = ?", (action_id,)).fetchone()
+    assert tuple(card) == ("UNSURE", "R-W6 case 1", "the label")
+    assert tick._action_row(action_id)["result"] == "ESCALATED"
+    assert not posts
 
 
 def test_new_issue_in_off_source_gets_no_plan(conn, issue_feed):

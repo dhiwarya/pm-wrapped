@@ -253,7 +253,7 @@ class WorkTick:
                         self.cycle.remaining += 1
                         continue
                 else:
-                    self.act(item, payloads[item["id"]], kind, candidate.events if kind == "APPLY_INPUT" else [])
+                    self.act(item, payloads[item["id"]], kind, candidate.events)
                 if fresh := work.agent_item(self.conn, item["id"]):
                     work.refresh_pr_turn(self.conn, fresh, at=self.at, mode=fresh["mode"])
                 if self.cycle.remaining == 0:
@@ -691,7 +691,7 @@ class WorkTick:
             try:
                 url = self.post_reply(item, action, gh, writer, row, event)
             except (GitHubNotFound, BranchRefused):
-                if not action["prepared_sha"]:
+                if not action["prepared_sha"] and action["result"] != "NO_CHANGE":
                     raise
                 self.note(action_id, "A reply target is no longer available.")
                 url = ""
@@ -719,7 +719,8 @@ class WorkTick:
             for comment in previous:
                 if comment.get("body") == row["body"] and (not comment_id or comment.get("in_reply_to_id") == comment_id):
                     return comment.get("html_url") or ""
-        self._authorize(item, action, approved=action["answers_escalation_id"], pushed=bool(action["prepared_sha"]))
+        self._authorize(item, action, approved=action["answers_escalation_id"] or action["result"] == "NO_CHANGE",
+                        pushed=bool(action["prepared_sha"]))
         if event and not any(e["id"] == event["id"] and e["trusted"] for e in work.agent_events(self.conn, item)):
             raise BranchRefused("The reply input is no longer from the project team.")
         self.conn.execute("UPDATE work_reply SET attempted = 1 WHERE id = ?", (row["id"],))
@@ -730,13 +731,13 @@ class WorkTick:
         return response.get("html_url") or ""
 
     def retry_replies(self, item, action):
-        self.conn.execute("""
-            UPDATE agent_action SET result = NULL, ended_at = NULL, step = 'Posting replies' WHERE id = ?
-        """, (action["id"],))
+        if action["result"] == "PUSHED":
+            self.conn.execute("""
+                UPDATE agent_action SET result = NULL, ended_at = NULL, step = 'Posting replies' WHERE id = ?
+            """, (action["id"],))
         try:
             with self.read_client(action["id"]) as gh:
-                # After this action's push, feedback can still be acknowledged
-                # if the owner adds a later commit to the same PR.
+                # Replies can still be posted if the owner adds a later commit to the same PR.
                 self.post_replies(item, action, gh, expected_head=item["head_sha"])
         except (GitHubNotFound, BranchRefused):
             self.note(action["id"], "Reply target is no longer available.")
@@ -744,8 +745,9 @@ class WorkTick:
         except (GitHubError, PostError, GitError, OSError, ValueError) as exc:
             self.note(action["id"], f"Reply retry pending: {exc}")
         finally:
-            self.conn.execute("UPDATE agent_action SET result = 'PUSHED', ended_at = ? WHERE id = ?",
-                              (action["ended_at"], action["id"]))
+            if action["result"] == "PUSHED":
+                self.conn.execute("UPDATE agent_action SET result = 'PUSHED', ended_at = ? WHERE id = ?",
+                                  (action["ended_at"], action["id"]))
 
     def prune(self):
         cutoff = work.stamp(self.now - timedelta(days=7))
@@ -783,6 +785,8 @@ class Attempt:
             self.merge_entries = self.tree.merge_entries()
             self.allowed.update(self.conflicts)
             inputs = conflict.inputs(self.tree, payload["pr"], self.conflicts, history)
+            if self.events:
+                inputs["events"] = review.event_inputs(payload, self.events)
         elif self.kind == "APPLY_INPUT":
             inputs = review.inputs(self.tree, payload, self.events)
         else:
@@ -848,6 +852,8 @@ class Attempt:
         return editor.parse(data), cost
 
     def model_call(self, inputs, **kwargs):
+        if self.tick.model is None:
+            kwargs["pr_action"] = True
         return ACTION_MODULE[self.kind].act(self.tick.model, inputs, **kwargs)
 
     def escalate(self, kind, reason, rule="", **options):
@@ -870,7 +876,7 @@ class Attempt:
         if report is None or report.plan is not None:
             self.escalate("UNSURE", "The model report did not match the PR action form.", "R-W6 case 1")
             return
-        if report.outcome == "UNSURE" or report.doubts or any(part.how == "UNSURE" for part in report.inputs):
+        if self.kind not in ACTION_MODULE and self.has_doubt(report):
             doubt = report.doubts[0] if report.doubts else None
             self.escalate("UNSURE", doubt.about if doubt else "The model reported doubt about this action.", "R-W6 case 1",
                           choices=doubt.options if doubt else (), recommended=doubt.recommended if doubt else 0)
@@ -941,12 +947,15 @@ class Attempt:
         if report.outcome == "NO_CHANGE" and changes and self.kind != "RESOLVE_CONFLICT":
             self.escalate("UNSURE", "The report says no change, but the work tree has a diff.", "R-W6 case 1")
             return
-        if not changes and not self.conflicts and self.kind == "FIX_CHECKS":
+        doubtful = self.has_doubt(report)
+        if not changes and not self.conflicts and self.kind == "FIX_CHECKS" and not doubtful:
             self.fail_checks("The model produced no change for the failing checks.")
             return
-        if not changes and not self.conflicts:
+        if not changes and (not self.conflicts or doubtful):
             if report.outcome == "CHANGED" or any(part.how == "APPLIED" for part in report.inputs):
                 self.escalate("UNSURE", "The model reported a change but produced no diff.", "R-W6 case 1")
+            elif doubtful:
+                self.ask_without_change(report)
             else:
                 self.tick.finish(self.id, "NO_CHANGE", report.summary)
             return
@@ -974,7 +983,7 @@ class Attempt:
                 or not self.run_checks(patch) or self.review_questions(report)):
             self.tick._close(escalation)
             return
-        if not changes or report.outcome != "CHANGED":
+        if not changes or report.outcome == "NO_CHANGE":
             raise BranchRefused("The checked diff and the model's report disagree.")
         self.prepare(report, set(data["allowed"]), escalation, override=True)
 
@@ -1040,9 +1049,53 @@ class Attempt:
             if files:
                 message = f"Merged `{self.item['base']}` and resolved conflicts in {files}."
             self.tick.queue_reply(self.id, None, f"{message} {link}")
-        elif self.kind == "APPLY_INPUT":
-            for part in report.inputs:
+        for part in report.inputs:
+            if part.how == "APPLIED":
                 self.tick.queue_reply(self.id, int(part.event), f"{part.reply.strip() or 'applied in'} {link}")
+        if self.has_doubt(report):
+            self.queue_doubts(report, link=link)
+
+    @staticmethod
+    def has_doubt(report):
+        return report.outcome == "UNSURE" or bool(report.doubts) or any(part.how == "UNSURE" for part in report.inputs)
+
+    def ask_without_change(self, report):
+        tick = self.tick
+        tick._authorize(self.item, tick._action_row(self.id), approved=True)
+        with transaction(tick.conn):
+            about = self.queue_doubts(report)
+            work.mark_handled(tick.conn, self.id, [event["id"] for event in self.events])
+            tick.step(self.id, "Posting replies")
+            tick.finish(self.id, "NO_CHANGE", f"Asked on the PR: {about}")
+        tick.retry_replies(self.item, tick._action_row(self.id))
+
+    def queue_doubts(self, report, *, link=""):
+        tick = self.tick
+        subjects = []
+        unchanged = "I have not changed anything yet."
+        input_prefix, option_prefix = work.PR_DOUBT_PREFIXES
+        for part in report.inputs:
+            if part.how != "UNSURE":
+                continue
+            subject = part.doubt.strip() or part.reply.strip() or "how to apply this input"
+            subjects.append(subject)
+            body = (f"{input_prefix} {subject}. {link}." if link
+                    else f"{option_prefix} {subject}. {unchanged}")
+            tick.queue_reply(self.id, int(part.event), f"{body} Reply here if it should be different.")
+        for doubt in report.doubts:
+            subjects.append(doubt.about)
+            chosen = doubt.options[doubt.recommended]
+            others = ", ".join(option for i, option in enumerate(doubt.options) if i != doubt.recommended)
+            decision = f'I went with "{chosen}".' if link else f'{unchanged} My recommendation is "{chosen}".'
+            options = f" Other options: {others}." if others else ""
+            commit = f" {link}." if link else ""
+            follow_up = "Reply here if one of the others is right." if others else "Reply here if it should be different."
+            tick.queue_reply(self.id, None, f"{option_prefix} {doubt.about}. {decision}{options}{commit} {follow_up}")
+        if not subjects:
+            subjects.append(report.summary)
+            status = f"I made my best attempt. {link}." if link else unchanged
+            tick.queue_reply(self.id, None, f"{option_prefix} {report.summary}. {status} Reply here with your guidance.")
+        return report.doubts[0].about if report.doubts else subjects[0]
 
 
 class RetryCheck(Exception):

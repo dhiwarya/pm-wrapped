@@ -88,7 +88,7 @@ def merge_hold(item, details, now):
 
 def pending_inputs(events, *, owners, dismissed, deleted):
     return [event for event in events if event["kind"] in INPUT_KINDS and not event["handled_by_action_id"]
-            and event["actor_raw"].lower() not in owners and str(event["id"]) not in dismissed
+            and (event["actor_raw"].lower() not in owners or event.get("doubt_questions")) and str(event["id"]) not in dismissed
             and event["github_id"] not in dismissed and event["github_id"] not in deleted
             and event["body"].strip() and not event.get("agent_reply")]
 

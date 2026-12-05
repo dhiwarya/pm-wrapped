@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from html import escape, unescape
@@ -921,6 +922,11 @@ def work_detail(conn, now, detail, artifact):
         activity.append(dict(event, label=work_word(event["kind"]), when=when_text(event["at"], tz, now),
                              url=https_url(event["url"]), badge="hand",
                              dismissible=work.dismissible_input(item, event, control)))
+    doubt_links = defaultdict(list)
+    if item["kind"] == "PR":
+        for reply in work.pr_doubt_replies(conn, item["id"]):
+            if url := https_url(reply["sent_url"]):
+                doubt_links[reply["action_id"]].append(url)
     for action in detail["agent_actions"]:
         at = action["ended_at"] or action["started_at"]
         sha = action["pushed_sha"]
@@ -929,7 +935,9 @@ def work_detail(conn, now, detail, artifact):
                              has_diff=bool(artifact(action["id"], "diff.patch")),
                              has_log=bool(artifact(action["id"], "check.log")),
                              commit_url=f"https://github.com/{item['repository']}/commit/{url_quote(sha, safe='')}" if sha else "",
-                             replies=[url for value in json.loads(action["reply_urls"]) if (url := https_url(value))]))
+                             replies=[url for value in json.loads(action["reply_urls"])
+                                      if (url := https_url(value)) and url not in doubt_links[action["id"]]],
+                             doubt_links=doubt_links[action["id"]]))
     activity.sort(key=lambda entry: (datetime.fromisoformat(entry["at"]), entry["id"]), reverse=True)
     events = {str(event["id"]): event for event in detail["events"]}
     escalation_rows = detail["open_escalations"]

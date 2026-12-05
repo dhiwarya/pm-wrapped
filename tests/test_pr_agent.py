@@ -73,6 +73,7 @@ class AgentFixture:
         self.reviews = []
         self.branch_bases = []
         self.comments = []
+        self.pr_comments = []
         self.pr = {
             "number": 12, "title": "Fixture", "body": "Change the example result", "state": "open",
             "comments": 0, "review_comments": 0,
@@ -92,8 +93,8 @@ class AgentFixture:
 
     def payload(self):
         head = dict(self.pr["head"], sha=self.current_head())
-        return dict(pr=dict(self.pr, head=head, review_comments=len(self.comments)), review_comments=self.comments,
-                    reviews=self.reviews)
+        return dict(pr=dict(self.pr, head=head, review_comments=len(self.comments), comments=len(self.pr_comments)),
+                    review_comments=self.comments, comments=self.pr_comments, reviews=self.reviews)
 
     def approval(self, *, actor="fixture-reviewer", state="APPROVED", sha=None, minutes=-15):
         self.reviews.append({"id": 70 + len(self.reviews), "user": {"login": actor}, "state": state,
@@ -115,12 +116,20 @@ class AgentFixture:
         git(seed, "clone", "--bare", "--no-local", str(seed), str(self.remote))
         self.observe()
 
-    def review(self, actor="fixture-reviewer", body="Use a clearer value"):
-        self.comments.append(dict(id=51, user={"login": actor}, body=body, path="item.txt", line=1,
-                                  html_url=PR_URL + "#discussion_r51",
-                                  pull_request_url=f"https://api.github.com{API}/pulls/12", created_at=STAMP))
+    def review(self, actor="fixture-reviewer", body="Use a clearer value", *, comment_id=51, minutes=0, **fields):
+        self.comments.append(dict(id=comment_id, user={"login": actor}, body=body, path="item.txt", line=1,
+                                  html_url=f"{PR_URL}#discussion_r{comment_id}",
+                                  pull_request_url=f"https://api.github.com{API}/pulls/12",
+                                  created_at=work.stamp(NOW + timedelta(minutes=minutes)), **fields))
         self.observe()
-        return self.conn.execute("SELECT id FROM work_event WHERE github_id = 'review_comments:51'").fetchone()[0]
+        return self.conn.execute("SELECT id FROM work_event WHERE github_id = ?", (f"review_comments:{comment_id}",)).fetchone()[0]
+
+    def comment(self, actor, body, *, comment_id, minutes=0):
+        self.pr_comments.append(dict(id=comment_id, user={"login": actor}, body=body,
+                                     html_url=f"{PR_URL}#issuecomment-{comment_id}",
+                                     created_at=work.stamp(NOW + timedelta(minutes=minutes))))
+        self.observe()
+        return self.conn.execute("SELECT id FROM work_event WHERE github_id = ?", (f"comments:{comment_id}",)).fetchone()[0]
 
     def handle_read(self, request):
         assert request.url.host == "api.github.com" and request.method == "GET"
@@ -132,8 +141,8 @@ class AgentFixture:
             value = {"protected": self.protected, "name": self.pr["head"]["ref"], "commit": {"sha": self.current_head()}}
         elif path == f"{API}/pulls/12":
             value = self.payload()["pr"]
-        elif path == f"{API}/pulls/comments/51":
-            value = self.comments[0]
+        elif path.startswith(f"{API}/pulls/comments/"):
+            value = next(comment for comment in self.comments if comment["id"] == int(path.rsplit("/", 1)[1]))
         elif path.endswith("/check-runs"):
             value = {"total_count": 1, "check_runs": [
                 {"name": "fixture-check", "conclusion": "failure", "output": {"summary": "Expected clearer value"}}]}
@@ -529,7 +538,8 @@ def test_merge_migration_keeps_action_escalation_and_request_history(config, mon
 
 @pytest.mark.parametrize(("case", "expected"), [
     ("clean", "PUSHED"), ("markers", "UNSURE"), ("protected", "RULE"),
-    ("large", "RULE"), ("doubt", "UNSURE"), ("form", "UNSURE"), ("input-staged", "FAILED"),
+    ("large", "RULE"), ("doubt", "PUSHED"), ("protected-doubt", "RULE"),
+    ("form", "UNSURE"), ("input-staged", "FAILED"),
 ])
 def test_wk5_diffs_and_reports(remote_agent, case, expected):
     agent = remote_agent
@@ -540,7 +550,7 @@ def test_wk5_diffs_and_reports(remote_agent, case, expected):
         path = cwd / "item.txt"
         path.write_text({"markers": "<<<<<<< here\n=======\n>>>>>>> there\n",
                          "large": "new text\n" * 201}.get(case, "changed\n"))
-        if case == "protected":
+        if case in ("protected", "protected-doubt"):
             (cwd / "uv.lock").write_text("fixture\n")
         if case == "input-staged":
             folder = cwd / ".pmd-input"
@@ -549,8 +559,10 @@ def test_wk5_diffs_and_reports(remote_agent, case, expected):
             git(cwd, "add", "-f", "--sparse", ".pmd-input/stray")
         if case == "form":
             return cli.CliResult({"unexpected": True})
-        return report(outcome="UNSURE" if case == "doubt" else "CHANGED",
-                      inputs=[{"event": str(event_id), "how": "APPLIED"}])
+        part = {"event": str(event_id), "how": "APPLIED"}
+        if case in ("doubt", "protected-doubt"):
+            part.update(how="UNSURE", doubt="I used the shorter value")
+        return report(outcome="UNSURE" if case == "protected-doubt" else "CHANGED", inputs=[part])
 
     agent.tick(model)
     action = agent.action()
@@ -558,7 +570,15 @@ def test_wk5_diffs_and_reports(remote_agent, case, expected):
         assert action["result"] == expected, action
         assert agent.current_head() != original
         assert agent.posts[0][0] == f"{API}/pulls/12/comments/51/replies"
-        assert agent.posts[0][1]["body"].startswith("PMD agent: applied in ")
+        if case == "doubt":
+            link = f"https://github.com/{REPO}/commit/{action['pushed_sha']}"
+            assert agent.posts[0][1]["body"] == (
+                f"PMD agent: I applied this as follows, but I'm not sure: I used the shorter value. {link}. "
+                "Reply here if it should be different."
+            )
+            assert not agent.conn.execute("SELECT 1 FROM escalation").fetchone()
+        else:
+            assert agent.posts[0][1]["body"].startswith("PMD agent: applied in ")
         assert agent.posts[1] == (f"{API}/pulls/12/requested_reviewers", {"reviewers": ["fixture-reviewer"]})
         assert PR_URL + "#discussion_r51" in git(agent.remote, "log", "-1", "--format=%B", BRANCH)
     else:
@@ -571,8 +591,130 @@ def test_wk5_diffs_and_reports(remote_agent, case, expected):
             assert escalation["kind"] == expected
             options = json.loads(escalation["options"])
             assert options[escalation["recommended"]]
-            if case == "protected":
+            if case in ("protected", "protected-doubt"):
+                assert escalation["rule"] == "R-W6 case 2"
                 assert "Go ahead" not in options
+
+
+@pytest.mark.parametrize("mode", ("AUTO", "ASK"))
+def test_report_doubts_post_after_push(remote_agent, mode):
+    agent = remote_agent
+    agent.mode(mode)
+    agent.review()
+    original = agent.current_head()
+
+    def model(*args, **kwargs):
+        result = editing_model(*args, **kwargs)
+        result.data.update(outcome="UNSURE", doubts=[
+            {"about": "the label", "options": ["Brief", "Clear"], "recommended": 1},
+        ])
+        return result
+
+    agent.tick(model)
+    if mode == "ASK":
+        assert agent.action()["result"] == "PREPARED"
+        assert agent.escalation()["kind"] == "APPROVE_PUSH"
+        assert agent.current_head() == original and agent.posts == []
+        agent.answer("Push")
+        agent.tick(model_that_must_not_run, minutes=15)
+    else:
+        assert not agent.conn.execute("SELECT 1 FROM escalation").fetchone()
+    action = agent.action()
+    assert action["result"] == "PUSHED" and agent.current_head() == action["pushed_sha"] != original
+    link = f"https://github.com/{REPO}/commit/{action['pushed_sha']}"
+    assert agent.posts[:2] == [
+        (f"{API}/pulls/12/comments/51/replies", {"body": f"PMD agent: Applied in {link}"}),
+        (f"{API}/issues/12/comments", {"body": f'PMD agent: I wasn\'t sure about the label. I went with "Clear". '
+         f"Other options: Brief. {link}. Reply here if one of the others is right."}),
+    ]
+
+
+@pytest.fixture
+def unchanged_pr_tree(agent, monkeypatch):
+    monkeypatch.setattr(WorkTree, "prepare", lambda self: None)
+    monkeypatch.setattr(WorkTree, "pr_files", lambda self: {"item.txt"})
+    monkeypatch.setattr(WorkTree, "pr_diff", lambda self: "")
+    monkeypatch.setattr(WorkTree, "changed_paths", lambda self: set())
+    monkeypatch.setattr(WorkTree, "markers", lambda self, paths: [])
+    monkeypatch.setattr(WorkTree, "staged_paths", lambda self: set())
+    monkeypatch.setattr(WorkTree, "merge_parent", lambda self: None)
+    monkeypatch.setattr(WorkTree, "stage", lambda self: None)
+    monkeypatch.setattr(WorkTree, "conflicts", lambda self: set())
+    monkeypatch.setattr(WorkTree, "diff", lambda self: ({}, b""))
+    monkeypatch.setattr(WorkTree, "credential_diff", lambda self, **kw: b"")
+    monkeypatch.setattr(WorkTree, "unmodified_merge_paths", lambda self, entries: set())
+    monkeypatch.setattr(WorkTree, "head", lambda self: agent.current_head())
+
+
+@pytest.mark.parametrize(("retry_post", "line"), ((False, True), (True, True), (False, False)))
+def test_doubt_without_diff_handles_input_and_picks_up_owner_reply(agent, unchanged_pr_tree, retry_post, line):
+    agent.mode("ASK")
+    event_id = agent.review() if line else agent.comment("fixture-reviewer", "Use a clearer value.", comment_id=51)
+    route = f"{API}/pulls/12/comments/51/replies" if line else f"{API}/issues/12/comments"
+    if retry_post:
+        agent.write_status[route] = 500
+        # Let the next tick perform the reply retry.
+        hand.set_setting(agent.conn, "agent_actions_per_tick", "1")
+
+    def model(task, inputs, **kwargs):
+        return report(outcome="NO_CHANGE", inputs=[
+            {"event": inputs["events"][0]["event"], "how": "UNSURE", "reply": "the label"},
+        ])
+
+    agent.tick(model)
+    action = agent.action()
+    assert (action["result"], action["summary"], action["pushed_sha"]) == ("NO_CHANGE", "Asked on the PR: the label", "")
+    assert agent.conn.execute("SELECT handled_by_action_id FROM work_event WHERE id = ?", (event_id,)).fetchone()[0] == action["id"]
+    assert not agent.conn.execute("SELECT 1 FROM escalation").fetchone()
+    assert agent.posts == [(route, {
+        "body": "PMD agent: I wasn't sure about the label. I have not changed anything yet. Reply here if it should be different.",
+    })]
+    if retry_post:
+        assert json.loads(action["reply_urls"]) == []
+        agent.write_status.clear()
+    agent.tick(model_that_must_not_run, minutes=15)
+    assert agent.action()["id"] == action["id"] and agent.action()["result"] == "NO_CHANGE"
+    assert json.loads(agent.action()["reply_urls"]) == [f"{PR_URL}#comment-{2 if retry_post else 1}"]
+
+    if line:
+        answer_id = agent.review(actor="fixture-owner", body="Use the longer label.", comment_id=52, minutes=20,
+                                 in_reply_to_id=51)
+    else:
+        answer_id = agent.comment("fixture-owner", "Use the longer label.", comment_id=52, minutes=20)
+
+    def follow_up(task, inputs, **kwargs):
+        assert [event["event"] for event in inputs["events"]] == [str(answer_id)]
+        assert inputs["events"][0]["doubt_questions"][0]["body"] == agent.posts[0][1]["body"]
+        assert inputs["events"][0]["owner_answer"] is True
+        return report(outcome="NO_CHANGE", inputs=[{"event": str(answer_id), "how": "UNSURE", "doubt": "the requested label"}])
+
+    agent.tick(follow_up, minutes=30)
+    assert agent.action()["id"] != action["id"]
+    assert json.loads(agent.action()["answers_event_ids"]) == [answer_id]
+
+
+@pytest.mark.parametrize("kind", ("RESOLVE_CONFLICT", "FIX_CHECKS"))
+def test_no_diff_doubt_does_not_retry_same_head(agent, unchanged_pr_tree, monkeypatch, kind):
+    conflict = kind == "RESOLVE_CONFLICT"
+    if conflict:
+        agent.pr.update(mergeable=False, mergeable_state="dirty")
+        monkeypatch.setattr(WorkTree, "merge", lambda self: ({"item.txt"}, []))
+        monkeypatch.setattr(WorkTree, "merge_entries", lambda self: set())
+    agent.observe(checks_state="NONE" if conflict else "FAILING")
+
+    agent.tick(lambda *a, **kw: report(
+        outcome="UNSURE", doubts=[{"about": "the label", "options": ["Brief", "Clear"], "recommended": 1}],
+        conflicts=[{"path": "item.txt", "resolution": "OURS", "why": "Keep the label"}] if conflict else [],
+    ))
+    action = agent.action()
+    assert (action["kind"], action["result"], action["summary"]) == (kind, "NO_CHANGE", "Asked on the PR: the label")
+    assert agent.posts == [(f"{API}/issues/12/comments", {
+        "body": 'PMD agent: I wasn\'t sure about the label. I have not changed anything yet. My recommendation is "Clear". '
+                "Other options: Brief. Reply here if one of the others is right.",
+    })]
+    assert not agent.conn.execute("SELECT 1 FROM escalation").fetchone()
+    agent.tick(model_that_must_not_run, minutes=15)
+    assert agent.action()["id"] == action["id"]
 
 
 def test_ask_prepares_sparse_merge_waits_for_push_and_preserves_answer(agent, tmp_path, monkeypatch):
@@ -987,7 +1129,7 @@ def test_answered_unsure_stops_counting_and_answer_call_counts(review_attempt_ag
 
     if prior_tries:
         agent.tick(retryable_failure)
-    agent.tick(lambda *a, **kw: report(outcome="UNSURE"), minutes=15)
+    agent.tick(lambda *a, **kw: cli.CliResult({"unexpected": True}), minutes=15)
     assert agent.escalation()["kind"] == "UNSURE"
     assert queue.attempts(agent.conn, item, kind, NOW) == prior_tries + 1
 
@@ -1124,7 +1266,8 @@ def test_doctor_reports_agent_configuration(agent, monkeypatch):
 
 @pytest.mark.parametrize(("case", "expected"), [
     ("clean", "PREPARED"), ("markers", "UNSURE"), ("protected", "RULE"), ("size", "RULE"),
-    ("outcome", "UNSURE"), ("form", "UNSURE"), ("reserved", "FAILED"), ("paused", "FAILED"),
+    ("outcome", "PREPARED"), ("unsure-input", "PREPARED"), ("protected-doubt", "RULE"),
+    ("form", "UNSURE"), ("reserved", "FAILED"), ("paused", "FAILED"),
     ("credential-codex", "RULE"), ("credential-claude", "RULE"),
 ])
 def test_validation_gates_before_commit(agent, tmp_path, case, expected):
@@ -1135,7 +1278,7 @@ def test_validation_gates_before_commit(agent, tmp_path, case, expected):
         hand.set_setting(agent.conn, "agent_provider", case.split("-")[1])
     item = work.agent_item(agent.conn, agent.item_id)
     events = [event for event in work.agent_events(agent.conn, item) if event["id"] == event_id]
-    tick = loop.WorkTick(agent.conn, agent.config, None, NOW, agent.factory)
+    tick = loop.WorkTick(agent.conn, agent.config, None, NOW, agent.factory, transport=httpx.MockTransport(agent.handle_post))
     action_id = tick.action(item, "APPLY_INPUT", events)
     tick.start_artifacts(action_id)
     calls = []
@@ -1147,7 +1290,7 @@ def test_validation_gates_before_commit(agent, tmp_path, case, expected):
             return None
 
         def changed_paths(self):
-            return {"uv.lock"} if case == "protected" else {"item.txt"}
+            return {"uv.lock"} if case in ("protected", "protected-doubt") else {"item.txt"}
 
         def markers(self, paths):
             return ["item.txt"] if case == "markers" else []
@@ -1182,11 +1325,21 @@ def test_validation_gates_before_commit(agent, tmp_path, case, expected):
             calls.append("commit")
             return "2" * 40
 
+        def push(self, conn, gh, action_id, start, end, *, authorize, approval_id):
+            authorize()
+            assert approval_id and agent.posts == []
+            calls.append("push")
+            agent.sha = end
+
     tick.tree_factory = lambda *a, **kw: Candidate()
     attempt = loop.Attempt(tick, action_id, item, events, "APPLY_INPUT")
     attempt.allowed = {"item.txt"}
-    result = report(outcome="UNSURE" if case == "outcome" else "CHANGED",
-                    inputs=[{"event": str(event_id), "how": "APPLIED"}])
+    part = {"event": str(event_id), "how": "APPLIED"}
+    if case in ("unsure-input", "protected-doubt"):
+        part.update(how="UNSURE", reply="I used the shorter label")
+    result = report(outcome="UNSURE" if case == "outcome" else "CHANGED", inputs=[part],
+                    doubts=[{"about": "the label", "options": ["Brief", "Clear"], "recommended": 1}]
+                    if case == "outcome" else [])
     parsed = editor.parse(result.data if case != "form" else {"unrecognised": True})
     if case == "paused":
         hand.set_setting(agent.conn, "agent_paused", "1")
@@ -1202,6 +1355,9 @@ def test_validation_gates_before_commit(agent, tmp_path, case, expected):
     action = agent.action()
     if action["result"] == "ESCALATED":
         assert agent.escalation()["kind"] == expected
+        if case == "protected-doubt":
+            assert agent.escalation()["rule"] == "R-W6 case 2"
+            assert not agent.conn.execute("SELECT 1 FROM work_reply").fetchone()
         if case.startswith("credential-"):
             assert agent.escalation()["question"] == (
                 "The change contains something that looks like a credential in item.txt:2. Nothing was committed."
@@ -1209,8 +1365,22 @@ def test_validation_gates_before_commit(agent, tmp_path, case, expected):
             assert not action["prepared_sha"] and (tick.folder(action_id) / "diff.patch").read_bytes() == b""
     else:
         assert action["result"] == expected
-    assert ("commit" in calls) == (case == "clean")
+    assert ("commit" in calls) == (expected == "PREPARED")
     assert agent.posts == []
+    if case in ("outcome", "unsure-input"):
+        card = agent.escalation()
+        assert card["kind"] == "APPROVE_PUSH"
+        assert agent.conn.execute("SELECT count(*) FROM escalation").fetchone()[0] == 1
+        tick._answer_push(item, action, card)
+        assert calls[-1] == "push"
+        assert (agent.action()["result"], agent.action()["pushed_sha"]) == ("PUSHED", agent.sha)
+        if case == "outcome":
+            assert agent.posts[1][0] == f"{API}/issues/12/comments"
+            assert 'I went with "Clear". Other options: Brief.' in agent.posts[1][1]["body"]
+        else:
+            assert agent.posts[0][0] == f"{API}/pulls/12/comments/51/replies"
+            assert "I'm not sure: I used the shorter label." in agent.posts[0][1]["body"]
+        assert f"/commit/{agent.sha}" in agent.posts[1 if case == "outcome" else 0][1]["body"]
 
 
 @pytest.mark.parametrize("control", ["clear", "protected", "default", "moved", "paused", "ask", "approved"])

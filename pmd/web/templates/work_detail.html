@@ -103,6 +103,7 @@
             {% if entry.url %}<a class="src" href="{{ entry.url }}">Source</a>{% endif %}
             {% if entry.commit_url %}<a class="src" href="{{ entry.commit_url }}">Commit {{ entry.pushed_sha[:7] }}</a>{% endif %}
             {% for reply in entry.replies %}<a class="src" href="{{ reply }}">Reply</a>{% endfor %}
+            {% for reply in entry.doubt_links %}<a class="src" href="{{ reply }}">Asked on the PR</a>{% endfor %}
             {% if entry.path %}<code>{{ entry.path }}{% if entry.line %}:{{ entry.line }}{% endif %}</code>{% endif %}
             {% if entry.files_changed or entry.lines_changed %}<span class="d">{{ entry.files_changed }} files · {{ entry.lines_changed }} lines</span>{% endif %}
             {% if entry.check_result %}<span class="d">{{ entry.check_result }}</span>{% endif %}

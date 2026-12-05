@@ -193,6 +193,7 @@ def _candidate(conn, item, now, provider, available, max_attempts):
     fork = not issue and details.get("fork", False)
     events, record = [], None
     github_reason, github_escalation = "", None
+    waiting_for_pr_reply = False
     if issue:
         if answered:
             priority, kind, record = 0, "ANSWER", answered[0]
@@ -212,7 +213,9 @@ def _candidate(conn, item, now, provider, available, max_attempts):
                                        deleted=details.get("deleted_inputs", ()))
         pending = conn.execute("""
             SELECT a.* FROM agent_action a JOIN work_reply r ON r.action_id = a.id
-            WHERE a.work_item_id = ? AND a.result = 'PUSHED' AND r.sent_url IS NULL ORDER BY a.id LIMIT 1
+            WHERE a.work_item_id = ? AND r.sent_url IS NULL
+              AND (a.result = 'PUSHED' OR (a.result = 'NO_CHANGE' AND a.kind IN ('APPLY_INPUT', 'RESOLVE_CONFLICT', 'FIX_CHECKS')))
+            ORDER BY a.id LIMIT 1
         """, (item["id"],)).fetchone()
         kind = decide.choose_action(item, events, has_answer=bool(answered), has_reply=bool(pending),
                                     control={"paused": False, "owner_takes": False})
@@ -221,6 +224,17 @@ def _candidate(conn, item, now, provider, available, max_attempts):
             kind, record, github_reason, github_escalation = next_github_action(conn, item, details, now)
             if not kind:
                 return None
+        if kind in ("RESOLVE_CONFLICT", "FIX_CHECKS"):
+            last = conn.execute("""
+                SELECT a.result, a.start_sha, EXISTS (SELECT 1 FROM work_reply WHERE action_id = a.id) AS asked
+                FROM agent_action a WHERE a.work_item_id = ? AND a.kind = ? ORDER BY a.id DESC LIMIT 1
+            """, (item["id"], kind)).fetchone()
+            if last and last["result"] == "NO_CHANGE" and last["start_sha"] == item["head_sha"] and last["asked"]:
+                waiting_for_pr_reply = not events
+            else:
+                events = []
+        elif kind not in ("ANSWER", "APPLY_INPUT"):
+            events = []
         priority = decide.ORDER[kind]
 
     reason, escalation_id, take_slot = "", None, True
@@ -240,9 +254,11 @@ def _candidate(conn, item, now, provider, available, max_attempts):
         reason, escalation_id, take_slot = github_reason, github_escalation, False
     elif kind not in ("ANSWER", "SEND_REPLY") and lower:
         reason, take_slot = "Waiting for a lower stacked PR", False
+    elif waiting_for_pr_reply:
+        reason, take_slot = "Waiting for a reply on the PR", False
     elif kind in ("PLAN_ISSUE", "WORK_ISSUE", "RESOLVE_CONFLICT", "APPLY_INPUT", "FIX_CHECKS"):
         blocked = decide.blocked_before_action(kind=kind, fork=False, stacked=False,
-                                               events=events if kind == "APPLY_INPUT" else (),
+                                               events=events,
                                                attempts=attempts(conn, item, kind, now), budget=available,
                                                max_attempts=max_attempts, provider=provider)
         if blocked:

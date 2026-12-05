@@ -103,6 +103,21 @@ def saved_work(conn):
     return api
 
 
+def test_pr_timeline_links_posted_doubts(client, conn, saved_work):
+    action_id = conn.execute("SELECT id FROM agent_action WHERE kind = 'APPLY_INPUT'").fetchone()[0]
+    question = GITHUB + API + "/pull/11#issuecomment-2"
+    reply = GITHUB + API + "/pull/11#discussion_r3"
+    conn.execute("UPDATE agent_action SET reply_urls = ? WHERE id = ?", (json.dumps([question, reply]), action_id))
+    conn.execute("INSERT INTO work_reply (action_id, body, sent_url) VALUES (?, ?, ?)",
+                 (action_id, "PMD agent: I wasn't sure about the label. Reply here if it should be different.", question))
+
+    response = client.get(PR + "?p=WIDGET")
+    assert response.status_code == 200
+    assert f'<a class="src" href="{question}">Asked on the PR</a>' in response.text
+    assert f'<a class="src" href="{reply}">Reply</a>' in response.text
+    assert f'<a class="src" href="{question}">Reply</a>' not in response.text
+
+
 def test_work_overview_matches_needs_you_and_sidebar(client, conn, saved_work):
     response = client.get("/?p=WIDGET")
     assert response.status_code == 200
