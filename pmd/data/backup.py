@@ -29,9 +29,13 @@ def _staging(directory: Path):
 
 def _copy(source: Path, destination: Path, *, restore: bool = False) -> None:
     # Read-only mode includes committed WAL pages and refuses missing files.
-    with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as src, \
-         closing(sqlite3.connect(destination)) as dst:
-        src.backup(dst, pages=256)
+    with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as src:
+        if restore:
+            with closing(sqlite3.connect(destination)) as dst:
+                src.backup(dst, pages=256)
+        else:
+            src.execute("VACUUM INTO ?", (str(destination),))
+    with closing(sqlite3.connect(destination)) as dst:
         dst.execute("PRAGMA journal_mode = DELETE")
         if dst.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
             raise ValueError("the database failed its SQLite integrity check")

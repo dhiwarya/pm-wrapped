@@ -339,6 +339,10 @@ def _fetch(conn, config, run_id, name, projects, sources, source_key, checkpoint
     credentials = config.data_dir / "secrets" / "github-token"
     if name == "DOCS":
         return _fetch_documents(conn, config, run_id, projects, sources, checkpoints, work, credentials, problems, progress)
+    try:
+        workers = max(1, min(16, int(R.setting(conn, "github_read_workers", "8") or "8")))
+    except ValueError:
+        workers = 8
     token = read_token(credentials) if {"PULLS", "ISSUES"} & set(parts) else None
     fetched = {}
     show_source = _show_source(name, sources)
@@ -392,7 +396,7 @@ def _fetch(conn, config, run_id, name, projects, sources, source_key, checkpoint
                     since = datetime.fromisoformat(read_at) if read_at else None
                     fetch = {"BASELINE": fetch_repo, "PULLS": fetch_pulls, "ISSUES": fetch_issues}[name]
                     counts = fetch(client, s["github_repo"], folder, since=since, now=now,
-                                   progress=progress.reporter(prefix))
+                                   progress=progress.reporter(prefix), workers=workers)
                     client.save_cache(cache)
                 parsed = gh_adapter.extract(folder, source_id=sid, project_id=p["id"], snapshot_id=0,
                                             branch_pattern=p["branch_unit_pattern"], task_key_pattern=p["task_key_pattern"])

@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from itertools import count
 from pathlib import Path
+from queue import Empty, SimpleQueue
+from threading import Lock, current_thread
 
 import httpx
 
@@ -72,42 +75,72 @@ class ReadOnlyGitHub:
             headers["Authorization"] = f"Bearer {token}"
         self._client = httpx.Client(base_url=API, headers=headers, timeout=timeout, transport=transport, follow_redirects=False)
         self._log = log or (lambda *a: None)
+        self._owner = current_thread()
+        self._pending_log = SimpleQueue()
+        self._lock = Lock()
         self._cached = None
         self._read = {}
         self._keep_cache = False
         self._cache_changed = False
-        self.rate_limit = None
+        self._rate_limit = None
+
+    @property
+    def rate_limit(self) -> GitHubRateLimit | None:
+        with self._lock:
+            return self._rate_limit
 
     def load_cache(self, path: Path, *, keep: bool = False) -> None:
-        self._keep_cache = keep
-        try:
-            self._cached = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            self._cached = {}
+        with self._lock:
+            self._keep_cache = keep
+            try:
+                self._cached = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                self._cached = {}
 
     def save_cache(self, path: Path) -> None:
-        if self._keep_cache and not self._cache_changed:
-            return
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        temp = path.with_suffix(".tmp")
-        temp.write_text(json.dumps(self._cached if self._keep_cache else self._read), encoding="utf-8")
-        temp.replace(path)
-        self._cache_changed = False
+        with self._lock:
+            if self._keep_cache and not self._cache_changed:
+                return
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            temp = path.with_suffix(".tmp")
+            temp.write_text(json.dumps(self._cached if self._keep_cache else self._read), encoding="utf-8")
+            temp.replace(path)
+            self._cache_changed = False
 
     def _remember(self, key, entry):
-        if self._keep_cache:
-            previous = self._cached.pop(key, None)
-            if entry is not None:
-                self._cached[key] = entry
-            # Full reads also cache per-commit and time-filtered URLs.
-            while len(self._cached) > 4096:
-                del self._cached[next(iter(self._cached))]
-            self._cache_changed |= entry != previous
-        elif entry is not None:
-            self._read[key] = entry
+        with self._lock:
+            if self._keep_cache:
+                previous = self._cached.pop(key, None)
+                if entry is not None:
+                    self._cached[key] = entry
+                # Full reads also cache per-commit and time-filtered URLs.
+                while len(self._cached) > 4096:
+                    del self._cached[next(iter(self._cached))]
+                self._cache_changed |= entry != previous
+            elif entry is not None:
+                self._read[key] = entry
+
+    def _log_request(self, path: str, status: int | None) -> None:
+        entry = ("GET", API_HOST, path, status)
+        if current_thread() is self._owner:
+            self._log(*entry)
+        else:
+            self._pending_log.put(entry)
+
+    def flush_log(self) -> None:
+        if current_thread() is self._owner:
+            while True:
+                try:
+                    entry = self._pending_log.get_nowait()
+                except Empty:
+                    break
+                self._log(*entry)
 
     def close(self) -> None:
-        self._client.close()
+        try:
+            self.flush_log()
+        finally:
+            self._client.close()
 
     def get(self, path: str, params: dict | None = None) -> httpx.Response:
         if not path.startswith("/") or "://" in path or path.startswith("//"):
@@ -116,22 +149,26 @@ class ReadOnlyGitHub:
         if request.method != "GET" or request.url.host != API_HOST:
             raise ValueError("Only GET requests to api.github.com are allowed")
         key = str(request.url)
-        saved = self._cached.get(key) if self._cached is not None else None
+        with self._lock:
+            cache_enabled = self._cached is not None
+            saved = self._cached.get(key) if cache_enabled else None
         if saved:
             request.headers["If-None-Match"] = saved["etag"]
         try:
             response = self._client.send(request)
         except httpx.HTTPError as exc:
-            self._log("GET", API_HOST, path, None)
+            self._log_request(path, None)
             raise GitHubError(f"GitHub could not be reached: {exc.__class__.__name__}") from None
-        self._log("GET", API_HOST, path, response.status_code)
+        self._log_request(path, response.status_code)
         if response.status_code == 401:
             raise GitHubError("GitHub refused the token (401)")
         retry_after = response.headers.get("retry-after")
         if response.status_code == 429 or (response.status_code == 403 and (
                 response.headers.get("x-ratelimit-remaining") == "0" or retry_after is not None)):
-            self.rate_limit = GitHubRateLimit(response.headers.get("x-ratelimit-reset"), retry_after)
-            raise self.rate_limit
+            error = GitHubRateLimit(response.headers.get("x-ratelimit-reset"), retry_after)
+            with self._lock:
+                self._rate_limit = error
+            raise error
         if response.status_code == 403 and "resource not accessible" in response.text.lower():
             raise GitHubPermissionError(f"GitHub denied read access to {path}")
         if response.status_code == 404:
@@ -141,7 +178,7 @@ class ReadOnlyGitHub:
         if response.status_code == 304 and saved:
             self._remember(key, saved)
             return httpx.Response(200, json=saved["body"], headers=saved["headers"], request=request)
-        if self._cached is not None and response.status_code == 200:
+        if cache_enabled and response.status_code == 200:
             entry = None
             if "etag" in response.headers:
                 headers = {name: response.headers[name] for name in ("etag", "link") if name in response.headers}
@@ -267,9 +304,68 @@ def read_pull(gh: ReadOnlyGitHub, repo: str, number: int, *, owners=(), known=No
     return entry
 
 
+def _read_items(gh, items, read, workers, on_done):
+    try:
+        if workers == 1 or not items:
+            results = {}
+            for done, (number, item) in enumerate(items.items(), 1):
+                results[number] = read(number, item)
+                gh.flush_log()
+                on_done(done)
+            return results
+
+        results = dict.fromkeys(items)
+        remaining = iter(items.items())
+        completed = SimpleQueue()
+        lock = Lock()
+        first_error = None
+
+        def read_one(number, item):
+            nonlocal first_error
+            with lock:
+                if first_error is not None:
+                    return
+            try:
+                result = read(number, item)
+            except BaseException as exc:
+                with lock:
+                    if first_error is None:
+                        first_error = exc
+                        completed.put(None)
+            else:
+                completed.put((number, result))
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            def submit_next():
+                with lock:
+                    if first_error is None:
+                        pair = next(remaining, None)
+                        if pair is not None:
+                            pool.submit(read_one, *pair)
+
+            # Keep at most one outstanding read per worker.
+            for _ in range(min(workers, len(items))):
+                submit_next()
+            for done in range(1, len(items) + 1):
+                completion = completed.get()
+                gh.flush_log()
+                if completion is None:
+                    break
+                number, result = completion
+                results[number] = result
+                on_done(done)
+                submit_next()
+
+        if first_error is not None:
+            raise first_error
+        return results
+    finally:
+        gh.flush_log()
+
+
 def fetch_pulls(gh: ReadOnlyGitHub, repo: str, dest: Path, *, since: datetime | None,
                  closed_window_days: int = 30, now: datetime | None = None,
-                 owners=(), known_work=None, progress=lambda *_: None) -> dict:
+                 owners=(), known_work=None, progress=lambda *_: None, workers: int = 8) -> dict:
     """Save what the run needs as JSON files under ``dest`` (Part 3 §10-2).
 
     Open PRs are listed every run. Closed PRs and issues are listed back to
@@ -294,16 +390,15 @@ def fetch_pulls(gh: ReadOnlyGitHub, repo: str, dest: Path, *, since: datetime | 
     listed = {p["number"]: p for p in closed_prs + open_prs}
     for number in sorted(known_work.keys() - listed.keys()):
         listed[number] = gh.json(f"/repos/{repo}/pulls/{number}")
-    pulls = []
-    unread_checks = 0
-    progress(reading, 0, len(listed))
-    for done, (number, pr) in enumerate(listed.items(), 1):
-        entry = read_pull(gh, repo, number, owners=owners, known=known_work.get(number), pr=pr)
-        unread_checks += int(bool(entry.get("ci_unread")))
-        pulls.append(entry)
-        progress(reading, done, len(listed))
+    total = len(listed)
+    progress(reading, 0, total)
+    entries = _read_items(
+        gh, listed, lambda number, pr: read_pull(gh, repo, number, owners=owners, known=known_work.get(number), pr=pr),
+        workers, lambda done: progress(reading, done, total),
+    )
+    pulls = list(entries.values())
     (dest / "pulls.json").write_text(json.dumps(pulls), encoding="utf-8")
-    return {"pulls": len(pulls), "unread_checks": unread_checks}
+    return {"pulls": len(pulls), "unread_checks": sum(bool(entry.get("ci_unread")) for entry in pulls)}
 
 
 def read_issue(gh, repo, issue, known):
@@ -316,7 +411,7 @@ def read_issue(gh, repo, issue, known):
 
 def fetch_issues(gh: ReadOnlyGitHub, repo: str, dest: Path, *, since: datetime | None,
                  closed_window_days: int = 30, now: datetime | None = None,
-                 owners=(), known_work=None, progress=lambda *_: None) -> dict:
+                 owners=(), known_work=None, progress=lambda *_: None, workers: int = 8) -> dict:
     dest.mkdir(parents=True, exist_ok=True)
     horizon = since or ((now or datetime.now(UTC)) - timedelta(days=closed_window_days))
     horizon_iso = horizon.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -334,20 +429,24 @@ def fetch_issues(gh: ReadOnlyGitHub, repo: str, dest: Path, *, since: datetime |
     known_work = known_work or {}
     for number in sorted(known_work.keys() - issues.keys()):
         issues[number] = gh.json(f"{url}/{number}")
-    progress(reading, 0, len(issues))
-    for done, (number, issue) in enumerate(issues.items(), 1):
-        if issue.get("state") == "open" and owner_issue(issue, owners):
-            issues[number] = read_issue(gh, repo, issue, known_work.get(number, {}))
-        progress(reading, done, len(issues))
+    owned = {number: issue for number, issue in issues.items()
+             if issue.get("state") == "open" and owner_issue(issue, owners)}
+    total = len(issues)
+    already_read = total - len(owned)
+    progress(reading, already_read, total)
+    issues.update(_read_items(
+        gh, owned, lambda number, issue: read_issue(gh, repo, issue, known_work.get(number, {})),
+        workers, lambda done: progress(reading, already_read + done, total),
+    ))
     (dest / "issues.json").write_text(json.dumps(list(issues.values())), encoding="utf-8")
     return {"issues": len(issues)}
 
 
 def fetch_repo(gh: ReadOnlyGitHub, repo: str, dest: Path, *, since: datetime | None,
                  closed_window_days: int = 30, now: datetime | None = None,
-               owners=(), known_work=None, progress=lambda *_: None) -> dict:
+               owners=(), known_work=None, progress=lambda *_: None, workers: int = 8) -> dict:
     known_work = known_work or {}
-    args = dict(since=since, closed_window_days=closed_window_days, now=now, owners=owners, progress=progress)
+    args = dict(since=since, closed_window_days=closed_window_days, now=now, owners=owners, progress=progress, workers=workers)
     return {**fetch_pulls(gh, repo, dest, **args, known_work=known_work.get("PULLS")),
             **fetch_issues(gh, repo, dest, **args, known_work=known_work.get("ISSUES"))}
 

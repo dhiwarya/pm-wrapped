@@ -1,8 +1,11 @@
 """``pm-dash doctor`` (Part 1 §5-1, Part 3 §12-1)."""
 
+import sqlite3
+from contextlib import closing
+
 from pmd.cli import doctor_checks, inside_git_work_tree, main
 from pmd.config import Config, load
-from pmd.data import db, work
+from pmd.data import db, hand, work
 
 
 def test_doctor_passes_for_a_clean_data_dir(tmp_path):
@@ -71,3 +74,35 @@ def test_web_starts_when_only_the_agent_git_identity_is_missing(monkeypatch, cap
 
     monkeypatch.setattr(cli_module, "doctor_checks", lambda config: [(False, "database failed to open")])
     assert cli_module.cmd_web(config) == 1
+
+
+def test_backup_compacts_free_pages_and_restores_both_copy_formats(tmp_path, config, conn):
+    hand.create_project(conn, "DEMO", "Invented project")
+    conn.execute("CREATE TABLE old_payload (data BLOB)")
+    conn.execute("INSERT INTO old_payload VALUES (zeroblob(2097152))")
+    conn.execute("DROP TABLE old_payload")
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    assert conn.execute("PRAGMA freelist_count").fetchone()[0] > 100
+    original_size = config.db_path.stat().st_size
+
+    legacy = tmp_path / "legacy.sqlite3"
+    with closing(sqlite3.connect(legacy)) as old_backup:
+        conn.backup(old_backup)
+    assert legacy.stat().st_size == original_size
+
+    settings = tmp_path / "backup.toml"
+    settings.write_text(f'data_dir = "{config.data_dir}"\n')
+    assert main(["--config", str(settings), "backup"]) == 0
+    compact, = (config.data_dir / "backup").glob("pmd-*.sqlite3")
+    assert compact.stat().st_size < original_size / 2
+    with closing(sqlite3.connect(compact)) as copy:
+        assert copy.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+        assert copy.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert copy.execute("PRAGMA foreign_key_check").fetchall() == []
+
+    for source in (compact, legacy):
+        restored = Config(data_dir=tmp_path / source.stem)
+        settings.write_text(f'data_dir = "{restored.data_dir}"\n')
+        assert main(["--config", str(settings), "restore", str(source)]) == 0
+        with closing(db.connect(restored.db_path)) as store:
+            assert store.execute("SELECT name FROM project").fetchone()[0] == "Invented project"
