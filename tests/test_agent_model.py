@@ -1,7 +1,10 @@
 """Agent settings, isolated editor command and credential matching with invented inputs."""
 
 import json
+import os
+import signal
 import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 
@@ -10,7 +13,7 @@ from fastapi.testclient import TestClient
 
 from pmd.cli import doctor_checks
 from pmd.data import work
-from pmd.model import codex_editor, editor
+from pmd.model import cli, codex_editor, editor, stream
 from pmd.web.app import create_app
 from pmd.work.decide import credential_in_diff
 
@@ -81,6 +84,7 @@ def test_codex_editor_isolated_command_and_strict_report(config, tmp_path, monke
         assert args[args.index("--sandbox") + 1] == ("read-only" if read_only else "workspace-write")
         assert args[args.index("--model") + 1] == "gpt-6.2-sol"
         assert 'model_reasoning_effort="high"' in args
+        assert "--json" in args and 'model_reasoning_summary="auto"' in args
         assert {"--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "--ephemeral",
                 'web_search="disabled"', "project_doc_max_bytes=0", "sandbox_workspace_write.network_access=false",
                 "apps", "hooks", "multi_agent", "multi_agent_v2", "skill_search"} <= set(args)
@@ -94,7 +98,7 @@ def test_codex_editor_isolated_command_and_strict_report(config, tmp_path, monke
                                           doubts=[], plan=None)))
         return subprocess.CompletedProcess(args, 0, "", codex_editor.STARTED + "\n")
 
-    monkeypatch.setattr(codex_editor.subprocess, "run", run)
+    monkeypatch.setattr(stream, "run", run)
     result = editor.call("Review the example", {"text": "example"}, config=config, cwd=tmp_path, timeout=20,
                          budget_usd=0, read_only=read_only)
     assert result.provider == "codex" and result.cost == 0 and editor.parse(result.data)
@@ -114,10 +118,79 @@ def test_codex_editor_outcomes(config, tmp_path, monkeypatch, has_systemd, statu
         calls.append(args[0])
         return subprocess.CompletedProcess(args, status, "", stderr)
 
-    monkeypatch.setattr(codex_editor.subprocess, "run", run)
+    monkeypatch.setattr(stream, "run", run)
     result = editor.call("Review example", {}, config=config, cwd=tmp_path, timeout=5, budget_usd=0)
     assert match in result.error and result.limited == limited
     assert calls == (["/fake/systemd-run"] if has_systemd else [])
+
+
+def test_codex_editor_kills_the_isolated_unit_on_timeout(config, tmp_path, monkeypatch):
+    units = []
+
+    def expire(args, **kwargs):
+        units.append(next(arg.removeprefix("--unit=") for arg in args if arg.startswith("--unit=")))
+        raise subprocess.TimeoutExpired(args, kwargs["timeout"], stderr=codex_editor.STARTED + "\n")
+
+    def kill(args, **kwargs):
+        assert args == ["/fake/systemctl", "--user", "kill", "--signal=SIGKILL", units[0]]
+        units.append(args[-1])
+
+    monkeypatch.setattr(codex_editor.shutil, "which", lambda name: f"/fake/{name}")
+    monkeypatch.setattr(stream, "run", expire)
+    monkeypatch.setattr(codex_editor.subprocess, "run", kill)
+    result = editor.call("Review fixture", {}, config=config, cwd=tmp_path, timeout=5, budget_usd=0)
+    assert result.error == "The Codex CLI timed out after 5 s."
+    assert len(units) == 2
+
+
+def test_claude_stream_keeps_cost_and_structured_result(tmp_path, monkeypatch):
+    events = [
+        {"type": "assistant", "message": {"content": [
+            {"type": "thinking", "thinking": "Check the example."},
+            {"type": "tool_use", "id": "read-1", "name": "Read", "input": {"file_path": "example.py"}},
+            {"type": "tool_use", "id": "write-1", "name": "Edit", "input": {"file_path": "example.py"}},
+            {"type": "text", "text": "Updated the example."},
+        ]}},
+        {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "read-1", "content": "Example source"},
+        ]}},
+        {"type": "result", "subtype": "success", "is_error": False, "total_cost_usd": 0.12,
+         "structured_output": {"example": "result"}},
+    ]
+    stdout = "\n".join(["garbage", json.dumps({"type": "assistant", "message": []}), *map(json.dumps, events)])
+    real_run = stream.run
+
+    def run(args, **kwargs):
+        assert args[args.index("--output-format") + 1] == "stream-json" and "--verbose" in args
+        return real_run([sys.executable, "-c", f"print({stdout!r})"], **kwargs)
+
+    monkeypatch.setattr(cli.shutil, "which", lambda _: "/fake/claude")
+    monkeypatch.setattr(stream, "run", run)
+    seen = []
+    result = cli.call("Example prompt", {}, cwd=tmp_path, on_event=lambda *event: seen.append(event))
+    assert result.data == {"example": "result"} and result.cost == 0.12 and not result.error
+    assert seen == [("REASONING", "Check the example."), ("COMMAND", "Read example.py"),
+                    ("FILE", "example.py"), ("MESSAGE", "Updated the example.")]
+
+
+def test_claude_stream_times_out_and_kills_process_group(tmp_path, monkeypatch):
+    real_run = stream.run
+    real_kill = os.killpg
+    killed = []
+
+    def run(args, **kwargs):
+        return real_run([sys.executable, "-c", "import time; time.sleep(30)"], **kwargs)
+
+    def kill_group(pid, sig):
+        killed.append((pid, sig))
+        real_kill(pid, sig)
+
+    monkeypatch.setattr(cli.shutil, "which", lambda _: "/fake/claude")
+    monkeypatch.setattr(stream, "run", run)
+    monkeypatch.setattr(os, "killpg", kill_group)
+    result = cli.call("Example prompt", {}, cwd=tmp_path, timeout=1)
+    assert result.error == "the model call timed out after 1 s"
+    assert len(killed) == 1 and killed[0][1] == signal.SIGKILL
 
 
 @pytest.mark.parametrize("value", [

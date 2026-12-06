@@ -59,6 +59,8 @@ templates.env.globals.update(
     json_pretty=present.json_pretty,
     TASK_STATUS=present.TASK_STATUS,
     digest_inline=present.digest_inline,
+    relative_time=present.relative_time,
+    exact_local_time=present.exact_local_time,
 )
 templates.env.filters["fromjson"] = json.loads
 
@@ -159,6 +161,7 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
                                                                project_key=scope["key"] if scope else None)
             counts = {**counts, "agent": len(agent["working"]) + len(agent["queued"])}
             status_data = activity.payload(conn, now_, agent=agent, run_id=ctx["selected"]["id"] if nav == "runs" else None)
+            time_context = {"time_now": now_, "time_zone": present.zone(conn)}
         finally:
             if own:
                 conn.close()
@@ -181,7 +184,7 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
             "active_feeds": {r["feed"]: r for r in reversed(status_data["running"])},
             "msg": request.query_params.get("msg", "")[:300],
             "err": request.query_params.get("err", "")[:300],
-            **ctx,
+            **time_context, **ctx,
         }
         return templates.TemplateResponse(request, name, ctx, status_code=status)
 
@@ -223,17 +226,32 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
 
     @app.get("/activity.json")
     def activity_status(request: Request, run_id: int | None = None, after_id: int | None = None,
-                        agent_page: bool = False, item_id: int | None = None, conn: sqlite3.Connection = Depends(get_conn)):
+                        agent_page: bool = False, item_id: int | None = None, action_version: str | None = None,
+                        conn: sqlite3.Connection = Depends(get_conn)):
         scope = scoped_project(conn, request)
         now_ = app.state.now()
         agent = work.agent_queue(conn, now_, data_dir=config.data_dir, project_key=scope["key"] if scope else None)
         data = activity.payload(conn, now_, agent=agent, run_id=run_id, after_id=after_id)
         if agent_page:
             data["agent_html"] = templates.env.get_template("_agent_queue.html").render(
-                queue=agent, scope_key=scope["key"] if scope else "",
+                queue=agent, scope_key=scope["key"] if scope else "", time_now=now_, time_zone=present.zone(conn),
             )
         if item_id is not None:
             data["agent_item_html"] = templates.env.get_template("_agent_chip.html").render(queue=agent, item_id=item_id)
+        if action_version is not None and item_id is not None and (item := work.visible_item(conn, item_id)):
+            actions = conn.execute("SELECT * FROM agent_action WHERE work_item_id = ? ORDER BY id DESC",
+                                   (item_id,)).fetchall()
+            data["agent_actions"] = [dict(id=row["id"], step=row["step"], kind_label=present.work_word(row["kind"]))
+                                     for row in actions if row["result"] is None]
+            version = present.action_version(actions)
+            if version != action_version:
+                detail = work.work_item_detail(conn, item["source_key"], item["kind"], item["number"],
+                                               project_key=item["project_key"])
+                ctx = present.work_detail(conn, now_, detail, artifact_path)
+                data["work_history_html"] = templates.get_template("_work_timeline.html").render(
+                    **ctx, time_now=now_, time_zone=present.zone(conn),
+                )
+                data["action_version"] = version
         return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
     @app.get("/", response_class=HTMLResponse)
@@ -303,7 +321,7 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
     def pull_chat_status(request: Request, source_key: str, number: int, conn: sqlite3.Connection = Depends(get_conn)):
         item = chat_item(request, conn, source_key, number)
         chat = present.work_chat(conn, item)
-        ctx = {"chat": chat}
+        ctx = {"chat": chat, "time_now": app.state.now(), "time_zone": present.zone(conn)}
         result = {
             "step": chat["step"], "pending": chat["pending"], "can_send": chat["can_send"],
             "html": templates.get_template("_work_chat_messages.html").render(ctx),
@@ -339,6 +357,20 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
         root = config.data_dir.resolve()
         path = root / "actions" / str(action_id) / name
         return path if path.is_file() and path.resolve() == path else None
+
+    @app.get("/work/actions/{action_id:int}/activity.json")
+    def action_activity(action_id: int, after: int = 0, conn: sqlite3.Connection = Depends(get_conn)):
+        action = conn.execute("SELECT work_item_id, step, result FROM agent_action WHERE id = ?", (action_id,)).fetchone()
+        if not action or not work.visible_item(conn, action["work_item_id"]):
+            return JSONResponse({"detail": "Action not found."}, status_code=404, headers={"Cache-Control": "no-store"})
+        tz = present.zone(conn)
+        now_ = app.state.now()
+        rows = [dict(row, title=present.exact_local_time(row["at"], tz), relative=present.relative_time(row["at"], now_))
+                for row in conn.execute("""
+            SELECT id, at, kind, text FROM agent_activity WHERE action_id = ? AND id > ? ORDER BY id
+        """, (action_id, after))]
+        return JSONResponse(dict(rows=rows, step=action["step"], result=action["result"], running=action["result"] is None),
+                            headers={"Cache-Control": "no-store"})
 
     @app.get("/work/actions/{action_id:int}/diff", response_class=PlainTextResponse)
     @app.get("/work/actions/{action_id:int}/check-log", response_class=PlainTextResponse)

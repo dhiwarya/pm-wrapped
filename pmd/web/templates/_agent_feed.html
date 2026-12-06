@@ -1,0 +1,16 @@
+{% macro feed(id, live=False) -%}
+<div data-action-feed="{{ id }}"{% if live %} data-action-live{% endif %}>
+  <div class="agent-feed-scroll" data-feed-scroll tabindex="0" aria-label="Agent activity">
+    <p class="hint" data-feed-empty>{{ "Waiting for activity…" if live else "Loading activity…" }}</p>
+  </div>
+</div>
+{%- endmacro %}
+
+{% macro live_feed(id, kind, step) -%}
+<section class="card" id="agent-activity-{{ id }}" data-agent-live-panel="{{ id }}">
+  <h2 class="section-title" data-feed-heading>What the agent is doing</h2>
+  <p class="soft" data-feed-kind>{{ kind }}</p>
+  <p role="status" data-feed-step>{{ step }}</p>
+  {{ feed(id, live=True) }}
+</section>
+{%- endmacro %}

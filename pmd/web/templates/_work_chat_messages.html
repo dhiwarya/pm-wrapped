@@ -1,3 +1,4 @@
+{% from "_agent_time.html" import relative with context %}
 <div id="work-chat-messages"{% if chat.pending %} data-chat-pending{% endif %}>
   {% if chat.messages %}
   <ol class="group hist">
@@ -5,6 +6,7 @@
     <li class="row" id="chat-message-{{ message.id }}">
       <div>
         <b>{{ "You" if message.role == "OWNER" else "Agent" }}</b>
+        <span class="soft">{{ relative(message.at) }}</span>
         <div class="work-event-text">{{ message.html|safe }}</div>
         {% if message.commit_url %}<a class="src" href="{{ message.commit_url }}">Commit {{ message.pushed_sha[:7] }}</a>{% endif %}
       </div>

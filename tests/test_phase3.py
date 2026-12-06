@@ -144,7 +144,9 @@ import sys
 args = sys.argv
 assert args[args.index("--model") + 1] == "claude-opus-5-5"
 assert args[args.index("--effort") + 1] == "high"
-print(json.dumps({"subtype": "error_during_execution", "is_error": True, "result": "You've hit your limit"}))
+assert args[args.index("--output-format") + 1] == "stream-json" and "--verbose" in args
+print(json.dumps({"type": "result", "subtype": "error_during_execution", "is_error": True,
+                  "result": "You've hit your limit"}))
 ''')
     codex.write_text('''#!/usr/bin/env python3
 import json

@@ -2,15 +2,20 @@
 
 import json
 import re
+import sys
 from collections import Counter
 from datetime import timedelta
 from html import unescape
+from types import SimpleNamespace
 from xml.etree import ElementTree
 
 import pytest
 
-from pmd.data import hand, run as records, work
+from pmd.data import hand, retention, run as records, work
+from pmd.model import cli, codex_editor, stream
 from pmd.run import controller
+from pmd.web.present import relative_time
+from pmd.work import loop
 from .conftest import NOW, post
 
 API = "pmd-test-fixtures/widget-api"
@@ -521,3 +526,149 @@ def test_empty_work_login_reason(client, conn):
     hand.set_setting(conn, "owner_person_id", str(owner))
     for path in ("/", "/work/pulls", "/work/issues", "/work/reviews", "/graph", "/settings/agent"):
         assert "My work needs the GitHub read token; the agent service reads your GitHub login from it." in client.get(path).text
+
+
+def test_codex_stream_is_visible_before_the_action_finishes(config, conn, saved_work, tmp_path, monkeypatch):
+    reply = dict(outcome="NO_CHANGE", summary="Checked the example", inputs=[], conflicts=[], doubts=[])
+    items = [
+        {"type": "reasoning", "text": "r" * 8001},
+        {"type": "command_execution", "command": "cat example.py", "exit_code": 0,
+         "aggregated_output": "Discard this prefix" + "o" * 2000},
+        {"type": "file_change", "changes": [{"path": "example.py", "kind": "update"}]},
+        {"type": "agent_message", "text": "Finished reading."},
+    ]
+    jsonl = "\n".join(["not json", '{"type":"unknown"}', *(
+        json.dumps({"type": "item.completed", "item": item}) for item in items
+    )])
+    real_run = stream.run
+
+    def run(args, **kwargs):
+        output = args[args.index("--output-last-message") + 1]
+        script = f"""
+import sqlite3, sys, time
+from pathlib import Path
+print({codex_editor.STARTED!r}, file=sys.stderr, flush=True)
+assert ".pmd-input/action.json" in sys.stdin.read()
+print({jsonl!r}, flush=True)
+with sqlite3.connect({str(config.db_path)!r}) as conn:
+    while not conn.execute("SELECT 1 FROM agent_activity WHERE kind = 'MESSAGE'").fetchone():
+        time.sleep(0.03)
+Path({output!r}).write_text({json.dumps(reply)!r})
+"""
+        return real_run([sys.executable, "-c", script], **kwargs)
+
+    monkeypatch.setattr(codex_editor.shutil, "which", lambda name: f"/fake/{name}")
+    monkeypatch.setattr(stream, "run", run)
+    item = work.work_item_detail(conn, "api", "PR", 11, project_key="WIDGET")["item"]
+    tree = SimpleNamespace(path=tmp_path, seconds_left=lambda: 5, changed_paths=set,
+                           head=lambda: item["head_sha"], merge_parent=lambda: None)
+    tick = loop.WorkTick(conn, config, None, NOW, None, tree_factory=lambda *a, **kw: tree)
+    action_id = tick.action(item, "CHAT")
+    tick.start_artifacts(action_id)
+    attempt = loop.Attempt(tick, action_id, item, [], "CHAT")
+    report, cost = attempt.model({}, 1, 0)
+    attempt.validate(report, None)
+    assert cost == 0 and tick._action_row(action_id)["result"] == "NO_CHANGE"
+    rows = conn.execute("SELECT kind, text FROM agent_activity WHERE action_id = ? ORDER BY id", (action_id,)).fetchall()
+    assert [row["kind"] for row in rows] == [
+        "STEP", "STEP", "ATTEMPT", "REASONING", "COMMAND", "FILE", "MESSAGE", "STEP", "STEP",
+    ]
+    assert rows[2]["text"] == "Attempt 1 of 2 · codex · gpt-6.2-sol · high"
+    assert rows[3]["text"] == "r" * 7999 + "…"
+    assert rows[4]["text"] == "cat example.py\nExit code 0\n…" + "o" * 2000
+    assert rows[5]["text"] == "example.py" and rows[-1]["text"] == "No change"
+
+
+def test_attempt_records_returned_provider_switch(config, conn, saved_work, tmp_path):
+    reply = dict(outcome="NO_CHANGE", summary="Checked the example", inputs=[], conflicts=[], doubts=[])
+    tree = SimpleNamespace(path=tmp_path, seconds_left=lambda: 5)
+    tick = loop.WorkTick(conn, config, None, NOW, None, tree_factory=lambda *a, **kw: tree,
+                         model=lambda *a, **kw: cli.CliResult(reply, provider="claude"))
+    item = work.work_item_detail(conn, "api", "PR", 11, project_key="WIDGET")["item"]
+    action_id = tick.action(item, "CHAT")
+    tick.start_artifacts(action_id)
+    assert loop.Attempt(tick, action_id, item, [], "CHAT").model({}, 1, 1) is not None
+    attempts = [row[0] for row in conn.execute("""
+        SELECT text FROM agent_activity WHERE action_id = ? AND kind = 'ATTEMPT' ORDER BY id
+    """, (action_id,))]
+    assert attempts == ["Attempt 1 of 2 · codex · gpt-6.2-sol · high", "Attempt 1 of 2 · claude · Provider switch"]
+
+
+def test_activity_cursor_and_agent_page_show_separate_actions(client, conn, saved_work):
+    hand.set_setting(conn, "time_zone", "Asia/Jakarta")
+    conn.execute("INSERT INTO source_agent(source_id, mode) VALUES (?, 'ASK')", (saved_work,))
+    pr = work.work_item_detail(conn, "api", "PR", 11, project_key="WIDGET")["item"]["id"]
+    issue = work.work_item_detail(conn, "web", "ISSUE", 21, project_key="WIDGET")["item"]["id"]
+    running_at = work.stamp(NOW - timedelta(minutes=3))
+    running = []
+    for item, kind, label in ((pr, "CHAT", "Reading the PR"), (issue, "WORK_ISSUE", "Reading the issue")):
+        action_id = conn.execute("""
+            INSERT INTO agent_action(work_item_id, kind, started_at, step) VALUES (?, ?, ?, ?) RETURNING id
+        """, (item, kind, running_at, label)).fetchone()[0]
+        running.append(action_id)
+    for index in range(4):
+        conn.execute("INSERT INTO agent_activity(action_id, at, kind, text) VALUES (?, ?, 'MESSAGE', ?)",
+                     (running[0], running_at, f"Example activity {index}"))
+    action = conn.execute("SELECT id FROM agent_action WHERE result = 'PUSHED'").fetchone()[0]
+    finished_at = work.stamp(NOW - timedelta(minutes=4))
+    conn.execute("UPDATE agent_action SET ended_at = ?, started_at = ? WHERE id = ?",
+                 (finished_at, work.stamp(NOW - timedelta(minutes=6, seconds=10)), action))
+    after = conn.execute("SELECT min(id) FROM agent_activity WHERE action_id = ?", (running[0],)).fetchone()[0]
+    endpoint = f"/work/actions/{running[0]}/activity.json"
+    feed = client.get(endpoint, params={"after": after}).json()
+    assert feed["running"] and feed["result"] is None and feed["step"] == "Reading the PR"
+    assert [row["text"] for row in feed["rows"]] == [f"Example activity {i}" for i in range(4)]
+    assert feed["rows"][0]["title"] == "2026-11-24 15:57:00 WIB"
+    assert client.get("/work/actions/9999/activity.json").status_code == 404
+
+    agent = client.get("/work/agent?p=WIDGET").text
+    assert all(f'id="working-action-{action_id}"' in agent for action_id in running)
+    assert "Reading the PR" in agent and "Reading the issue" in agent
+    assert "running for " in agent and ">3 min 0 s</time>" in agent
+    assert "Example activity 1" in agent and "Example activity 0" not in agent
+    assert "Recently finished" in agent and ">4 min ago</time>" in agent and "took 2 min 10 s" in agent
+    for url, action_id in zip((PR, ISSUE), running):
+        detail = client.get(url + "?p=WIDGET").text
+        assert f'data-agent-live-panel="{action_id}"' in detail
+
+    conn.executemany("UPDATE agent_action SET result = 'NO_CHANGE', ended_at = ? WHERE id = ?",
+                     [(finished_at, action_id) for action_id in running])
+    feed = client.get(endpoint, params={"after": feed["rows"][-1]["id"]}).json()
+    assert not feed["running"] and feed["result"] == "NO_CHANGE"
+    assert [row["text"] for row in feed["rows"]] == ["No change"]
+    idle = client.get("/work/agent?p=WIDGET").text
+    assert "Idle · last finished" in idle and "last action " in idle
+    detail = client.get(PR + "?p=WIDGET").text
+    assert "Show what the agent did" in detail and "Example activity 3" not in detail
+    fresh = client.get("/activity.json", params={"item_id": pr, "action_version": "old"}).json()
+    assert fresh["agent_actions"] == [] and "Show what the agent did" in fresh["work_history_html"]
+
+
+@pytest.mark.parametrize(("seconds", "expected"), [
+    (0, "just now"), (59, "just now"), (60, "1 min ago"), (240, "4 min ago"), (3599, "59 min ago"),
+    (3600, "1 h ago"), (10800, "3 h ago"), (86399, "23 h ago"), (86400, "1 d ago"), (172800, "2 d ago"),
+])
+def test_relative_time_boundaries(seconds, expected):
+    assert relative_time(work.stamp(NOW - timedelta(seconds=seconds)), NOW) == expected
+
+
+def test_retention_prunes_activity_with_finished_action_artifacts(config, conn, saved_work):
+    item = work.work_item_detail(conn, "api", "PR", 11, project_key="WIDGET")["item"]
+    actions = {}
+    for result in ("NO_CHANGE", "PREPARED"):
+        at = work.stamp(NOW - timedelta(days=20))
+        action_id = conn.execute("""
+            INSERT INTO agent_action(work_item_id, kind, started_at, step) VALUES (?, 'CHAT', ?, 'Checking') RETURNING id
+        """, (item["id"], at)).fetchone()[0]
+        conn.execute("UPDATE agent_action SET ended_at = ?, result = ? WHERE id = ?", (at, result, action_id))
+        folder = config.data_dir / "actions" / str(action_id)
+        folder.mkdir(parents=True)
+        (folder / "action.log").touch()
+        actions[result] = action_id, folder
+
+    retention.prune_action_artifacts(conn, config.data_dir / "actions", NOW, 14)
+    for result, (action_id, folder) in actions.items():
+        kept = result == "PREPARED"
+        assert folder.exists() == kept
+        assert bool(conn.execute("SELECT 1 FROM agent_activity WHERE action_id = ?", (action_id,)).fetchone()) == kept
+        assert conn.execute("SELECT result FROM agent_action WHERE id = ?", (action_id,)).fetchone()[0] == result

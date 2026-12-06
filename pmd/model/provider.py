@@ -44,7 +44,7 @@ def _omit_nulls(value):
     return value
 
 
-def codex_command(binary, schema_path, output, *, model, effort, sandbox, shell_tools):
+def codex_command(binary, schema_path, output, *, model, effort, sandbox, shell_tools, stream_events=False):
     args = [binary, "-a", "never", "exec", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules",
             "--ephemeral", "--sandbox", sandbox, "-c", 'web_search="disabled"',
             "-c", "sandbox_workspace_write.network_access=false", "-c", "project_doc_max_bytes=0"]
@@ -56,6 +56,8 @@ def codex_command(binary, schema_path, output, *, model, effort, sandbox, shell_
         args += ["--model", model]
     if effort:
         args += ["-c", f"model_reasoning_effort={json.dumps(effort)}"]
+    if stream_events:
+        args += ["--json", "-c", 'model_reasoning_summary="auto"']
     return args + ["--output-schema", str(schema_path), "--output-last-message", str(output), "-"]
 
 

@@ -11,13 +11,13 @@ from datetime import timedelta
 from pathlib import Path
 
 from ..adapters.github import merge_observation
-from ..data import work
+from ..data import retention, work
 from ..data.db import transaction
 from ..model import editor
 from ..run.lock import Busy, exclusive
 from ..sources.git import GitError, SECRET_NAME
 from ..sources.github import GitHubError, GitHubNotFound, GitHubRateLimit, login, owner_pull, read_token
-from . import decide, queue, state
+from . import activity, decide, queue, state
 from .actions import chat, checks, conflict, review
 from .tree import BranchRefused, HeadMoved, WorkTree
 from .writer import GitHubWriter, PostError, WriteRefused, write_item, write_token_available
@@ -853,6 +853,8 @@ class WorkTick:
                                   (action["ended_at"], action["id"]))
 
     def prune(self):
+        retention.prune_action_artifacts(self.conn, self.config.data_dir / "actions", self.now,
+                                         int(work.setting(self.conn, "work_days", str(retention.WORK_DAYS))))
         cutoff = work.stamp(self.now - timedelta(days=7))
         for row in self.conn.execute("""
             SELECT w.*, s.key AS source_key, s.github_repo AS repository
@@ -933,12 +935,23 @@ class Attempt:
         name = self.selection["model"] or ("Codex" if self.selection["provider"] == "codex" else "Claude")
         attempts = 1 if self.kind == "PLAN_ISSUE" else 2
         self.tick.step(self.id, f"Asking {name} (attempt {attempt} of {attempts})")
-        options = (dict(provider=self.selection["provider"], model_name=self.selection["model"],
+        provider = self.selection["provider"]
+        options = (dict(provider=provider, model_name=self.selection["model"],
                         effort=self.selection["effort"]) if self.tick.model is None else {})
         timeout = self.tree.seconds_left()
         self.tick.conn.execute("UPDATE agent_action SET model_asked = 1 WHERE id = ?", (self.id,))
-        result = self.model_call(inputs, config=self.tick.config, cwd=self.tree.path,
-                                 timeout=timeout, budget_usd=budget, **options)
+        label = f"Attempt {attempt} of {attempts}"
+        with activity.Writer(self.tick.config.db_path, self.id) as feed:
+            configured_model = self.selection["model"] or "CLI default"
+            feed.add("ATTEMPT", f"{label} · {provider} · {configured_model} · {self.selection['effort']}")
+            if self.tick.model is None:
+                options["on_event"] = feed.add
+            result = self.model_call(inputs, config=self.tick.config, cwd=self.tree.path,
+                                     timeout=timeout, budget_usd=budget, **options)
+            if result.provider != provider:
+                feed.add("ATTEMPT", f"{label} · {result.provider} · Provider switch")
+            if result.error:
+                feed.add("ERROR", result.error)
         cost = result.cost if result.provider == "claude" and math.isfinite(result.cost) and result.cost >= 0 else 0
         model = self.selection["model"] if result.provider == self.selection["provider"] else ""
         self.tick.conn.execute("""

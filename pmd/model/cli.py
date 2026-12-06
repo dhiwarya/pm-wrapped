@@ -17,6 +17,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import stream
+
 
 @dataclass
 class CliResult:
@@ -44,7 +46,7 @@ def build_command(prompt: str, schema: dict, *, tools: str, model: str | None, b
         "--tools", tools,
         "--strict-mcp-config",
         "--no-session-persistence",
-        "--output-format", "json",
+        "--output-format", "stream-json", "--verbose",
         "--json-schema", json.dumps(schema, separators=(",", ":")),
         "--max-budget-usd", f"{budget_usd:.2f}",
     ]
@@ -67,28 +69,92 @@ def _env(token_file: Path | None) -> dict[str, str]:
     return env
 
 
+class ClaudeEvents:
+    def __init__(self, emit):
+        self.emit = emit
+        self.result = None
+        self.limited = False
+        self.commands = {}
+
+    def line(self, line):
+        event = stream.object_line(line)
+        kind = event.get("type")
+        if kind == "result":
+            self.result = event
+        elif not self.limited and (kind == "error" or not event):
+            self.limited = bool(LIMIT.search(line))
+        message = event.get("message")
+        if self.emit and kind == "error":
+            error = event.get("error")
+            text = error.get("message") if isinstance(error, dict) else message
+            if isinstance(text, str) and text:
+                self.emit("ERROR", text)
+        if not self.emit or not isinstance(message, dict):
+            return
+        for block in stream.objects(message.get("content")):
+            if kind == "assistant":
+                self.assistant(block)
+            elif kind == "user" and block.get("type") == "tool_result":
+                self.tool_result(block)
+
+    def assistant(self, block):
+        kind = block.get("type")
+        if kind in ("thinking", "text"):
+            if isinstance(block.get(kind), str) and block[kind]:
+                self.emit("REASONING" if kind == "thinking" else "MESSAGE", block[kind])
+        elif kind == "tool_use" and isinstance(block.get("input"), dict):
+            name, args = block.get("name"), block["input"]
+            if name in ("Edit", "Write", "MultiEdit"):
+                if isinstance(args.get("file_path"), str) and args["file_path"]:
+                    self.emit("FILE", args["file_path"])
+            elif name in ("Read", "Glob", "Grep", "Bash"):
+                if name == "Bash":
+                    command = args.get("command")
+                else:
+                    fields = ("file_path",) if name == "Read" else ("pattern", "path")
+                    command = " ".join([name, *(args[key] for key in fields if isinstance(args.get(key), str))])
+                if isinstance(command, str) and command:
+                    self.emit("COMMAND", command)
+                    if isinstance(block.get("id"), str):
+                        self.commands[block["id"]] = (command, name == "Bash")
+
+    def tool_result(self, block):
+        ref = block.get("tool_use_id")
+        if not isinstance(ref, str) or ref not in self.commands:
+            return
+        command, bash = self.commands.pop(ref)
+        failed = block.get("is_error") is True
+        if bash or failed:
+            content = block.get("content", "")
+            if isinstance(content, list):
+                content = "\n".join(part["text"] for part in stream.objects(content)
+                                    if isinstance(part.get("text"), str))
+            self.emit("COMMAND", stream.command_text(command, exit_code=block.get("exit_code"),
+                                                     output=content if bash else "",
+                                                     status="Failed" if failed else "Finished"))
+
+
 def call(prompt: str, schema: dict, *, cwd: Path, tools: str = "Read,Glob,Grep", model: str | None = None,
          effort: str | None = None, budget_usd: float = 1.0, timeout: int = 600, token_file: Path | None = None,
-         binary: str = "claude") -> CliResult:
+         binary: str = "claude", on_event=None) -> CliResult:
     if shutil.which(binary) is None:
         return CliResult(None, error=f"{binary} is not installed or not on PATH")
     started = time.monotonic()
+    events = ClaudeEvents(on_event)
     try:
-        done = subprocess.run(build_command(prompt, schema, tools=tools, model=model, effort=effort, budget_usd=budget_usd, binary=binary),
-                              cwd=cwd, capture_output=True, text=True, timeout=timeout, env=_env(token_file), check=False)
+        command = build_command(prompt, schema, tools=tools, model=model, effort=effort,
+                                budget_usd=budget_usd, binary=binary)
+        done = stream.run(command, cwd=cwd, timeout=timeout, env=_env(token_file), on_line=events.line)
     except subprocess.TimeoutExpired:
         return CliResult(None, seconds=time.monotonic() - started, error=f"the model call timed out after {timeout} s")
     except OSError:
         return CliResult(None, error="could not start the Claude CLI")
     seconds = time.monotonic() - started
-    try:
-        envelope = json.loads(done.stdout)
-    except json.JSONDecodeError:
-        limited = bool(LIMIT.search(done.stderr) or LIMIT.search(done.stdout))
+    envelope = events.result
+    if envelope is None:
+        limited = bool(LIMIT.search(done.stderr) or events.limited)
         return CliResult(None, seconds=seconds, error="Claude usage limit reached" if limited else
                          f"the Claude CLI gave no JSON (exit {done.returncode})", limited=limited)
-    if not isinstance(envelope, dict):
-        return CliResult(None, seconds=seconds, error="the Claude CLI returned an invalid envelope")
     try:
         cost = float(envelope.get("total_cost_usd") or 0)
     except (ValueError, TypeError):

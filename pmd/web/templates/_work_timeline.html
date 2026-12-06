@@ -1,0 +1,43 @@
+{% from "_ui.html" import badge, sticker %}
+{% from "_agent_time.html" import relative with context %}
+{% from "_agent_feed.html" import feed %}
+  <section class="card s7" id="work-timeline">
+    <h2 class="section-title">Timeline</h2>
+    <ul class="group hist">
+      {% for entry in activity %}
+      <li class="row">
+        {{ relative(entry.at, "when") }}
+        <div>
+          <b>{{ entry.label }}</b>{% if entry.actor_raw %} · {{ entry.actor_raw }}{% endif %}
+          {% if entry.body %}<div class="work-event-text">{{ entry.body }}</div>{% endif %}
+          <div class="row">
+            {{ sticker(dict(cls="work", icon="⟳", word="agent")) if entry.badge == "agent" else badge(entry.badge) }}
+            {% if entry.result_label %}<span class="chip neutral"><i aria-hidden="true">◌</i>{{ entry.result_label }}</span>{% endif %}
+            {% if entry.url %}<a class="src" href="{{ entry.url }}">Source</a>{% endif %}
+            {% if entry.commit_url %}<a class="src" href="{{ entry.commit_url }}">Commit {{ entry.pushed_sha[:7] }}</a>{% endif %}
+            {% for reply in entry.replies %}<a class="src" href="{{ reply }}">Reply</a>{% endfor %}
+            {% for reply in entry.doubt_links %}<a class="src" href="{{ reply }}">Asked on the PR</a>{% endfor %}
+            {% if entry.path %}<code>{{ entry.path }}{% if entry.line %}:{{ entry.line }}{% endif %}</code>{% endif %}
+            {% if entry.files_changed or entry.lines_changed %}<span class="d">{{ entry.files_changed }} files · {{ entry.lines_changed }} lines</span>{% endif %}
+            {% if entry.check_result %}<span class="d">{{ entry.check_result }}</span>{% endif %}
+            {% if entry.has_diff %}<a class="src" href="/work/actions/{{ entry.id }}/diff">Show diff</a>{% endif %}
+            {% if entry.has_log %}<a class="src" href="/work/actions/{{ entry.id }}/check-log">Show check log</a>{% endif %}
+            {% if entry.provider %}<span class="d">{{ entry.provider }} · {{ entry.model or "CLI default" }} · ${{ "%.2f"|format(entry.model_cost) }} · {{ duration(entry.model_seconds|int) }}</span>{% endif %}
+            {% if entry.dismissible and item.github_state == "OPEN" %}
+            <form method="post" action="/work/items/{{ item.id }}/control">
+              <input type="hidden" name="event_id" value="{{ entry.id }}">
+              <button type="submit" class="btn plain" name="control" value="DISMISS_INPUT">Dismiss</button>
+            </form>
+            {% endif %}
+          </div>
+          {% if entry.badge == "agent" and entry.result %}
+          <details class="agent-history-feed" id="agent-activity-{{ entry.id }}" data-agent-history-feed>
+            <summary>Show what the agent did</summary>
+            {{ feed(entry.id) }}
+          </details>
+          {% endif %}
+        </div>
+      </li>
+      {% else %}<li class="work-empty">No activity recorded.</li>{% endfor %}
+    </ul>
+  </section>

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import shutil
 import sqlite3
@@ -18,6 +19,7 @@ WORK_DAYS = 14
 SNAPSHOT_ROWS = ("unit_state", "unit_stage_state", "task_state", "pr_state", "review_state", "issue_state",
                  "fact", "blocker", "item_state", "unmatched_name")
 WORK_DIR = re.compile(r"(?:onboard-)?[1-9][0-9]*")
+LOG = logging.getLogger(__name__)
 
 
 def prune_snapshots(conn: sqlite3.Connection, local_now: datetime, keep_days: int) -> int:
@@ -54,6 +56,30 @@ def prune_work(root: Path, now: datetime, keep_days: int) -> None:
     for child in root.iterdir():
         if WORK_DIR.fullmatch(child.name) and not child.is_symlink() and child.is_dir() and child.stat().st_mtime < cutoff:
             shutil.rmtree(child)
+
+
+def prune_action_artifacts(conn: sqlite3.Connection, root: Path, now: datetime, keep_days: int) -> None:
+    if root.is_symlink():
+        return
+    cutoff = (now - timedelta(days=keep_days)).timestamp()
+    expired = conn.execute("""
+        SELECT id FROM agent_action a
+        WHERE result <> 'PREPARED' AND unixepoch(ended_at) < ?
+          AND EXISTS (SELECT 1 FROM agent_activity WHERE action_id = a.id)
+          AND NOT EXISTS (SELECT 1 FROM escalation e WHERE e.action_id = a.id AND e.state = 'OPEN')
+          AND NOT EXISTS (SELECT 1 FROM work_reply r WHERE r.action_id = a.id AND r.sent_url IS NULL)
+    """, (cutoff,)).fetchall()
+    for (action_id,) in expired:
+        folder = root / str(action_id)
+        if folder.is_symlink():
+            continue
+        try:
+            if folder.is_dir():
+                shutil.rmtree(folder)
+        except OSError:
+            LOG.warning("Could not prune artifacts for agent action %s", action_id)
+            continue
+        conn.execute("DELETE FROM agent_activity WHERE action_id = ?", (action_id,))
 
 
 def forget_project(conn: sqlite3.Connection, project) -> list[str]:

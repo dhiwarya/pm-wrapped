@@ -1,5 +1,7 @@
 {% from "_activity.html" import bar %}
 {% from "_work.html" import service_status %}
+{% from "_agent_time.html" import relative with context %}
+{% from "_ui.html" import sticker %}
 {% macro item_link(item) -%}
 <a href="{{ item.href }}"><b>{{ work_ref(item.repository, item.number) }}</b> · {{ item.title }}</a>
 {%- endmacro %}
@@ -9,7 +11,7 @@
 <div class="layout-grid" data-agent-queue>
   {% set status = queue.status %}
   <section class="card s12" aria-label="Agent status">
-    <p>{{ service_status(status) }}</p>
+    <p>{% if status.service_checked_at %}Agent service running · checked GitHub {{ relative(status.service_checked_at) }}{% else %}{{ service_status(status) }}{% endif %}</p>
     {% if status.service_error %}<p class="hint">Last service error · {{ status.service_error }}</p>{% endif %}
     <div class="row">
       <span class="chip neutral">Working · {{ queue.counts.working }}</span>
@@ -38,23 +40,31 @@
     {% if queue.working %}
     <ul class="group list-rows agent-list">
       {% for action in queue.working %}
-      <li><div>
+      <li id="working-action-{{ action.id }}"><div>
         {{ item_link(action.item) }}
         <div class="soft">{{ action.kind_label }}{% if action.provider %} · {{ model(action.provider, action.model) }}{% endif %}</div>
         <div class="read-progress"><strong>{{ action.step or action.kind_label }}</strong>{{ bar() }}
-          <div class="read-meta">{{ duration(action.elapsed_seconds) }} elapsed</div>
+          <div class="read-meta">running for <time datetime="{{ action.started_at }}" data-running-since="{{ action.started_at }}" title="{{ exact_local_time(action.started_at, time_zone) }}">{{ duration(action.elapsed_seconds) }}</time></div>
         </div>
+        {% if action.activity %}
+        <ul class="agent-feed-preview">
+          {% for event in action.activity %}
+          <li>{{ relative(event.at) }} <span>{{ event.text }}</span></li>
+          {% endfor %}
+        </ul>
+        {% endif %}
+        <a class="src" href="{{ action.feed_href }}">Show live activity</a>
       </div></li>
       {% endfor %}
     </ul>
-    {% else %}<p class="card">The agent is idle.</p>{% endif %}
+    {% else %}<p class="card">Idle{% if queue.recent %} · last finished {{ relative(queue.recent[0].ended_at) }}{% endif %}</p>{% endif %}
   </section>
   <section class="s12">
     <h2 class="section-title">Up next</h2>
     {% if queue.queued %}
     <ol class="group list-rows agent-list">
       {% for entry in queue.queued %}
-      <li value="{{ entry.position }}"><div><span class="soft">{{ entry.position }}.</span> {{ item_link(entry.item) }}<div class="soft">{{ entry.kind_label }}</div></div>
+      <li value="{{ entry.position }}"><div><span class="soft">{{ entry.position }}.</span> {{ item_link(entry.item) }}<div class="soft">{{ entry.kind_label }}{% if entry.last_action %} · last action {{ relative(entry.last_action) }}{% endif %}</div></div>
         <span class="chip neutral">{% if entry.service %}within seconds{% else %}Waiting for service{% endif %}</span>
       </li>
       {% endfor %}
@@ -68,7 +78,7 @@
     {% if queue.held %}
     <ul class="group list-rows agent-list">
       {% for entry in queue.held %}
-      <li><div>{{ item_link(entry.item) }}<div class="soft">{{ entry.kind_label }}</div></div>
+      <li><div>{{ item_link(entry.item) }}<div class="soft">{{ entry.kind_label }}{% if entry.last_action %} · last action {{ relative(entry.last_action) }}{% endif %}</div></div>
         {% if entry.escalation_href %}<a class="chip warn" href="{{ entry.escalation_href }}">{{ entry.reason }}</a>
         {% else %}<span class="chip warn">{{ entry.reason }}</span>{% endif %}
       </li>
@@ -81,7 +91,7 @@
     {% if queue.needs_you %}
     <ul class="group list-rows agent-list">
       {% for entry in queue.needs_you %}
-      <li><div>{{ item_link(entry.item) }}<div><a href="{{ entry.href }}">{{ entry.question }}</a></div></div>
+      <li><div>{{ item_link(entry.item) }}<div><a href="{{ entry.href }}">{{ entry.question }}</a></div>{% if entry.last_action %}<div class="soft">last action {{ relative(entry.last_action) }}</div>{% endif %}</div>
         {% if entry.answered_at %}<span class="chip neutral">Answer saved</span>{% endif %}
       </li>
       {% endfor %}
@@ -89,13 +99,14 @@
     {% else %}<p class="card">No open escalations.</p>{% endif %}
   </section>
   <section class="s12">
-    <h2 class="section-title">Recent</h2>
+    <h2 class="section-title">Recently finished</h2>
     {% if queue.recent %}
     <ul class="group list-rows agent-list">
       {% for action in queue.recent %}
       <li><div>
         {{ item_link(action.item) }}
-        <div>{{ action.kind_label }} · {{ action.result|replace("_", " ")|capitalize }} · {{ duration(action.elapsed_seconds) }}{% if action.provider %} · {{ model(action.provider, action.model) }} · ${{ "%.2f"|format(action.model_cost) }}{% endif %}</div>
+        <div>{{ sticker(dict(cls="crit" if action.result == "FAILED" else "good" if action.result in ("PUSHED", "MERGED", "NO_CHANGE") else "neutral", icon="✕" if action.result == "FAILED" else "◌", word=action.result|replace("_", " ")|capitalize)) }}
+          {{ action.kind_label }} · finished {{ relative(action.ended_at) }} · took {{ duration(action.elapsed_seconds) }}{% if action.provider %} · {{ model(action.provider, action.model) }} · ${{ "%.2f"|format(action.model_cost) }}{% endif %}</div>
         {% if action.summary %}<div class="soft work-event-text">{{ action.summary }}</div>{% endif %}
         <a class="src" href="{{ action.diff_href }}">Diff</a> <a class="src" href="{{ action.log_href }}">Log</a>
       </div></li>

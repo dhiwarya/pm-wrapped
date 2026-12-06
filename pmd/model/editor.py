@@ -65,7 +65,7 @@ def parse(data):
 
 
 def call(task: str, inputs: dict, *, config, cwd: Path, timeout: int, budget_usd: float, read_only=False,
-         provider="codex", model_name=None, effort=None, pr_action=False, chat=False) -> cli.CliResult:
+         provider="codex", model_name=None, effort=None, pr_action=False, chat=False, on_event=None) -> cli.CliResult:
     instructions = (
         "Inspect the repository with read tools. Return a plan, or report NO_CHANGE with a draft closing comment "
         "in summary. Leave inputs, conflicts, and doubts empty unless reporting doubt. Leave every file unchanged."
@@ -95,8 +95,9 @@ def call(task: str, inputs: dict, *, config, cwd: Path, timeout: int, budget_usd
     target.write_text(json.dumps(inputs, indent=2), encoding="utf-8")
     if provider == "codex":
         return codex_editor.call(prompt, SCHEMA, config=config, cwd=cwd, timeout=timeout, read_only=read_only,
-                                 model="gpt-6.2-sol" if model_name is None else model_name, effort=effort or "high")
+                                 model="gpt-6.2-sol" if model_name is None else model_name, effort=effort or "high",
+                                 on_event=on_event)
     tools = "Read,Glob,Grep" if read_only else "Read,Glob,Grep,Edit,Write"
     return cli.call(prompt, SCHEMA, cwd=cwd, tools=tools, model=config.claude_model if model_name is None else model_name,
                     effort=effort or config.claude_effort, budget_usd=budget_usd, timeout=timeout,
-                    token_file=config.data_dir / "secrets" / "claude-token")
+                    token_file=config.data_dir / "secrets" / "claude-token", on_event=on_event)

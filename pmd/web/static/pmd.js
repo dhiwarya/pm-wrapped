@@ -553,6 +553,165 @@
     if (template.content.firstElementChild) window.morphdom(element, template.content.firstElementChild, options);
   }
 
+  function ageSeconds(stamp) {
+    return Math.max(0, Math.floor((Date.now() - Date.parse(stamp)) / 1000));
+  }
+
+  function relativeTime(stamp) {
+    const seconds = ageSeconds(stamp);
+    if (seconds < 60) return "just now";
+    if (seconds < 3600) return Math.floor(seconds / 60) + " min ago";
+    if (seconds < 86400) return Math.floor(seconds / 3600) + " h ago";
+    return Math.floor(seconds / 86400) + " d ago";
+  }
+
+  function updateAgentTimes() {
+    for (const time of $$("[data-time]")) time.textContent = relativeTime(time.dataset.time);
+    for (const time of $$("[data-running-since]")) {
+      const seconds = ageSeconds(time.dataset.runningSince);
+      const minutes = Math.floor(seconds / 60);
+      time.textContent = seconds < 60 ? seconds + " s" : seconds < 3600 ?
+        minutes + " min " + seconds % 60 + " s" : Math.floor(minutes / 60) + " h " + minutes % 60 + " min";
+    }
+  }
+
+  const actionFeedState = new WeakMap();
+
+  function feedText(tag, className, text) {
+    const node = document.createElement(tag);
+    node.className = className;
+    node.textContent = text;
+    return node;
+  }
+
+  function appendFeedEvent(scroller, state, event) {
+    const time = feedText("time", "soft", event.relative);
+    time.dateTime = time.dataset.time = event.at;
+    time.title = event.title;
+    if (event.kind === "ATTEMPT") {
+      const section = document.createElement("section");
+      const heading = feedText("h3", "agent-attempt-heading", event.text + " ");
+      heading.append(time);
+      section.append(heading);
+      scroller.append(section);
+      state.section = section;
+      return;
+    }
+    const row = document.createElement("div");
+    row.className = "agent-feed-row";
+    row.append(time);
+    if (event.kind === "FILE") {
+      const list = document.createElement("ul");
+      list.className = "agent-feed-files";
+      for (const path of event.text.split("\n")) list.append(feedText("li", "", path));
+      row.append(list);
+    } else {
+      const content = feedText(event.kind === "COMMAND" ? "pre" : "div", "agent-feed-text", event.text);
+      if (event.kind === "ERROR") content.classList.add("agent-feed-error");
+      if (event.kind === "REASONING") {
+        content.classList.add("agent-reasoning-clamped");
+        const wrapper = document.createElement("div");
+        const toggle = feedText("button", "btn plain", "Show more");
+        toggle.type = "button";
+        toggle.hidden = true;
+        toggle.setAttribute("aria-expanded", "false");
+        toggle.addEventListener("click", () => {
+          const collapsed = content.classList.toggle("agent-reasoning-clamped");
+          toggle.textContent = collapsed ? "Show more" : "Show less";
+          toggle.setAttribute("aria-expanded", String(!collapsed));
+        });
+        wrapper.append(content, toggle);
+        row.append(wrapper);
+        requestAnimationFrame(() => { toggle.hidden = content.scrollHeight <= content.clientHeight; });
+      } else {
+        row.append(content);
+      }
+    }
+    (state.section || scroller).append(row);
+  }
+
+  async function refreshActionFeed(feed) {
+    const state = actionFeedState.get(feed) || {cursor: 0};
+    actionFeedState.set(feed, state);
+    if (state.loading || state.done || document.hidden) return;
+    state.loading = true;
+    const scroller = feed.querySelector("[data-feed-scroll]");
+    const empty = feed.querySelector("[data-feed-empty]");
+    try {
+      const response = await fetch("/work/actions/" + feed.dataset.actionFeed + "/activity.json?after=" + state.cursor,
+        {cache: "no-store", signal: AbortSignal.timeout(8000)});
+      if (response.status === 404) {
+        state.done = true;
+        if (empty) empty.textContent = "Action activity is no longer available.";
+      }
+      if (!response.ok) return;
+      const data = await response.json();
+      const atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 12;
+      if (data.rows.length) empty?.remove();
+      for (const event of data.rows) {
+        appendFeedEvent(scroller, state, event);
+        state.cursor = event.id;
+      }
+      const panel = feed.closest("[data-agent-live-panel]");
+      if (panel) {
+        setText(panel, "[data-feed-heading]", data.running ? "What the agent is doing" : "What the agent did");
+        const status = data.running ? data.step : data.result.replaceAll("_", " ").toLowerCase();
+        setText(panel, "[data-feed-step]", status ? status[0].toUpperCase() + status.slice(1) : "");
+      }
+      if (!data.running && !state.cursor && empty) empty.textContent = "No activity recorded.";
+      state.done = !data.running;
+      if (atBottom && data.rows.length) {
+        requestAnimationFrame(() => { scroller.scrollTop = scroller.scrollHeight; });
+      }
+    } catch {
+      if (empty) empty.textContent = "Waiting for activity…";
+    } finally {
+      state.loading = false;
+    }
+  }
+
+  function refreshActionFeeds() {
+    for (const feed of $$("[data-action-live], [data-agent-history-feed][open] [data-action-feed]")) {
+      refreshActionFeed(feed);
+    }
+  }
+
+  function openLinkedActionFeed() {
+    const target = document.getElementById(location.hash.slice(1));
+    if (target?.hasAttribute("data-agent-history-feed")) target.open = true;
+  }
+
+  function syncActionFeeds(container, data) {
+    if (!data.agent_actions) return;
+    for (const panel of container.querySelectorAll("[data-agent-live-panel]")) {
+      if (!data.agent_actions.some(action => String(action.id) === panel.dataset.agentLivePanel)) {
+        panel.removeAttribute("id");
+      }
+    }
+    updateAgentFragment(document.getElementById("work-timeline"), data.work_history_html, {
+      onBeforeElUpdated: from => !from.hasAttribute("data-agent-history-feed")
+    });
+    if (data.action_version) container.dataset.actionVersion = data.action_version;
+    for (const action of data.agent_actions) {
+      let panel = container.querySelector(`[data-agent-live-panel="${action.id}"]`);
+      if (!panel) {
+        panel = document.getElementById("agent-live-feed-template").content.firstElementChild.cloneNode(true);
+        panel.dataset.agentLivePanel = action.id;
+        panel.querySelector("[data-action-feed]").dataset.actionFeed = action.id;
+        setText(panel, "[data-feed-kind]", action.kind_label);
+        setText(panel, "[data-feed-step]", action.step);
+        container.prepend(panel);
+      }
+      panel.id = "agent-activity-" + action.id;
+      const feed = panel.querySelector("[data-action-feed]");
+      const state = actionFeedState.get(feed);
+      if (state?.done) state.done = false;
+      container.hidden = false;
+      if (!state || data.action_version) refreshActionFeed(feed);
+    }
+    if (data.action_version) openLinkedActionFeed();
+  }
+
   let chatTimer;
   let chatPolling = false;
 
@@ -594,9 +753,14 @@
     const detail = document.querySelector("[data-activity-detail]");
     const agentPage = document.querySelector("[data-agent-queue]");
     const agentItem = document.querySelector("[data-agent-item]");
+    const actionFeeds = document.querySelector("[data-agent-live-feeds]");
     if (document.body.dataset.projectScope) params.set("p", document.body.dataset.projectScope);
     if (agentPage) params.set("agent_page", "1");
     if (agentItem) params.set("item_id", agentItem.dataset.agentItem);
+    if (actionFeeds) {
+      params.set("item_id", actionFeeds.dataset.itemId);
+      params.set("action_version", actionFeeds.dataset.actionVersion);
+    }
     if (detail) params.set("run_id", detail.dataset.activityDetail);
     const afterIds = Array.from(startingReads.values(), read => read.after);
     if (refreshRunId) afterIds.push(refreshRunId - 1);
@@ -627,6 +791,7 @@
       updateActivityControls();
       updateAgentFragment(agentPage, data.agent_html);
       updateAgentFragment(agentItem, data.agent_item_html);
+      if (actionFeeds) syncActionFeeds(actionFeeds, data);
       for (const badge of $$("[data-agent-count]")) {
         badge.textContent = data.agent_count;
         badge.setAttribute("aria-label", data.agent_count + (data.agent_count === 1 ? " agent action" : " agent actions"));
@@ -666,7 +831,7 @@
       clearTimeout(deadline);
       if (activityRequest === controller) {
         activityRequest = null;
-        scheduleActivity(activityRuns.length || startingReads.size ? 2000 : 20000);
+        scheduleActivity(activityRuns.length || startingReads.size || actionFeeds ? 2000 : 20000);
       }
     }
   }
@@ -710,7 +875,15 @@
     }
     scheduleActivity(0);
     scheduleChat();
+    refreshActionFeeds();
+    if (!document.hidden) updateAgentTimes();
   });
+  document.addEventListener("toggle", event => {
+    if (event.target.matches("details[data-agent-history-feed][open]")) {
+      refreshActionFeed(event.target.querySelector("[data-action-feed]"));
+    }
+  }, true);
+  window.addEventListener("hashchange", openLinkedActionFeed);
   window.addEventListener("focus", () => scheduleActivity(0));
   document.addEventListener("click", event => {
     if (event.target.closest("[data-read-refresh]")) {
@@ -720,6 +893,12 @@
   });
   scheduleActivity(0);
   scheduleChat();
+  if (document.querySelector("[data-agent-live-feeds]")) {
+    openLinkedActionFeed();
+    refreshActionFeeds();
+    setInterval(refreshActionFeeds, 2000);
+  }
+  setInterval(updateAgentTimes, 30000);
 
   document.addEventListener("submit", async function (event) {
     const form = event.target;

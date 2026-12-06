@@ -5,6 +5,7 @@ Pure reads: no writes. Run tables are read through ``data.views``.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -135,6 +136,21 @@ def when_text(stamp: str | None, tz, now: datetime) -> str:
     if moment.date() == local_now.date():
         return f"today {moment:%H:%M}"
     return f"{moment:%a} {moment.day} {moment:%b}, {moment:%H:%M}"
+
+
+def relative_time(stamp: str, now: datetime) -> str:
+    seconds = (now - datetime.fromisoformat(stamp)).total_seconds()
+    if seconds < 60:
+        return "just now"
+    if seconds < 3600:
+        return f"{int(seconds) // 60} min ago"
+    if seconds < 86400:
+        return f"{int(seconds) // 3600} h ago"
+    return f"{int(seconds) // 86400} d ago"
+
+
+def exact_local_time(stamp, tz):
+    return local_stamp(stamp, tz).strftime("%Y-%m-%d %H:%M:%S %Z")
 
 
 def run_duration(run) -> str:
@@ -903,7 +919,7 @@ def work_detail(conn, now, detail, artifact):
     activity = []
     control = controls(detail["controls"])
     for event in detail["events"]:
-        activity.append(dict(event, label=work_word(event["kind"]), when=when_text(event["at"], tz, now),
+        activity.append(dict(event, label=work_word(event["kind"]),
                              url=https_url(event["url"]), badge="hand",
                              dismissible=work.dismissible_input(item, event, control)))
     doubt_links = defaultdict(list)
@@ -914,7 +930,7 @@ def work_detail(conn, now, detail, artifact):
     for action in detail["agent_actions"]:
         at = action["ended_at"] or action["started_at"]
         sha = action["pushed_sha"]
-        activity.append(dict(action, at=at, when=when_text(at, tz, now), label=work_word(action["kind"]),
+        activity.append(dict(action, at=at, label=work_word(action["kind"]),
                              body=action["summary"], badge="agent", result_label=work_word(action["result"] or "RUNNING"),
                              has_diff=bool(artifact(action["id"], "diff.patch")),
                              has_log=bool(artifact(action["id"], "check.log")),
@@ -929,7 +945,14 @@ def work_detail(conn, now, detail, artifact):
     chat = work_chat(conn, item) if work.chat_available(dict(item, mode=item["agent_mode"]), owners) else None
     return {"item": item, "links": links, "activity": activity, "escalations": escalations, "closing_url": closing_url,
             "item_control": control, "chat": chat,
+            "running_actions": [action for action in detail["agent_actions"] if action["result"] is None],
+            "action_version": action_version(detail["agent_actions"]),
             "agent_next_step": queue.pr_next_step(conn, item["id"], now.astimezone(tz)) if item["kind"] == "PR" else ""}
+
+
+def action_version(actions):
+    states = [(action["id"], action["result"], action["ended_at"]) for action in actions]
+    return hashlib.sha256(json.dumps(states).encode()).hexdigest()[:16]
 
 
 def work_graph(conn, project_key, scope, open_filter, gates_filter, view):

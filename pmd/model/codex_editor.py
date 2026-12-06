@@ -8,8 +8,9 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from uuid import uuid4
 
-from . import cli
+from . import cli, stream
 from .provider import _omit_nulls, _strict, codex_command
 
 ISOLATION_ERROR = "Codex editor needs systemd-run isolation on this host. Choose Claude or install systemd."
@@ -62,7 +63,46 @@ def isolation_available(config):
     return done.returncode == 0 and _started(done.stderr)
 
 
-def call(prompt, schema, *, config, cwd, timeout, model, effort, read_only):
+def _event(line, emit):
+    event = stream.object_line(line)
+    event_type = event.get("type")
+    if event_type in ("turn.failed", "error"):
+        error = event.get("error")
+        message = error.get("message") if isinstance(error, dict) else event.get("message")
+        if isinstance(message, str) and message:
+            emit("ERROR", message)
+        return
+    item = event.get("item")
+    if event_type not in ("item.started", "item.completed") or not isinstance(item, dict):
+        return
+    kind = item.get("type")
+    if kind == "command_execution" and isinstance(item.get("command"), str):
+        emit("COMMAND", stream.command_text(item["command"], exit_code=item.get("exit_code"),
+                                           output=item.get("aggregated_output"),
+                                           status="Running" if event_type == "item.started" else "Finished"))
+    elif event_type == "item.completed":
+        if kind == "file_change":
+            paths = [change["path"] for change in stream.objects(item.get("changes"))
+                     if isinstance(change.get("path"), str) and change["path"]]
+            if paths:
+                emit("FILE", "\n".join(paths))
+        elif kind in ("reasoning", "agent_message", "error"):
+            text = item.get("message" if kind == "error" else "text")
+            if isinstance(text, str) and text:
+                emit({"reasoning": "REASONING", "agent_message": "MESSAGE", "error": "ERROR"}[kind], text)
+
+
+def _kill_unit(unit, env):
+    systemctl = shutil.which("systemctl")
+    if systemctl:
+        try:
+            subprocess.run([systemctl, "--user", "kill", "--signal=SIGKILL", unit],
+                           env=env, capture_output=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass  # The unit also has its own RuntimeMaxSec deadline.
+
+
+def call(prompt, schema, *, config, cwd, timeout, model, effort, read_only, on_event=None):
     service = shutil.which("systemd-run")
     if not service:
         return cli.CliResult(None, error=ISOLATION_ERROR, provider="codex")
@@ -78,10 +118,14 @@ def call(prompt, schema, *, config, cwd, timeout, model, effort, read_only):
         output = Path(dirname) / "answer.json"
         schema_path.write_text(json.dumps(_strict(schema)), encoding="utf-8")
         command = codex_command(binary, schema_path, output, model=model, effort=effort, shell_tools=True,
-                                sandbox="read-only" if read_only else "workspace-write")
+                                sandbox="read-only" if read_only else "workspace-write", stream_events=True)
+        unit = f"pmd-codex-editor-{uuid4().hex}.service"
+        args = _service(service, config, cwd, timeout, command, env)
+        args.insert(5, f"--unit={unit}")  # among systemd-run options, before --working-directory
+        service_env = systemd_environment(env)
         try:
-            done = subprocess.run(_service(service, config, cwd, timeout, command, env), cwd=cwd, env=systemd_environment(env),
-                                  input=prompt, capture_output=True, text=True, errors="replace", timeout=timeout)
+            done = stream.run(args, cwd=cwd, env=service_env, input=prompt, timeout=timeout,
+                              on_line=lambda line: _event(line, on_event) if on_event else None)
             if not _started(done.stderr):
                 error = ISOLATION_ERROR
             elif done.returncode:
@@ -99,6 +143,7 @@ def call(prompt, schema, *, config, cwd, timeout, model, effort, read_only):
                 else:
                     error = "The Codex CLI returned an invalid structured answer."
         except subprocess.TimeoutExpired as exc:
+            _kill_unit(unit, service_env)
             stderr = exc.stderr or b""
             if isinstance(stderr, bytes):
                 stderr = stderr.decode(errors="replace")

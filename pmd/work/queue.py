@@ -348,6 +348,7 @@ def snapshot(conn, now, *, data_dir=None, project_key=None):
         "daily_budget": daily, "claude_spend": spent, "action_count": count,
         "service_running": heartbeat_age is not None,
         "service_poll_age": _seconds(polled_at, now) if heartbeat_age is not None and polled_at else heartbeat_age,
+        "service_checked_at": (polled_at or work.setting(conn, "agent_service_seen_at")) if heartbeat_age is not None else None,
         "service_error": work.setting(conn, "agent_service_error", ""),
     }
     sources = [dict(row) for row in conn.execute("""
@@ -364,15 +365,22 @@ def snapshot(conn, now, *, data_dir=None, project_key=None):
     working, recent = [], []
     active = set()
     scoped_ids = json.dumps([item["id"] for item in visible.values() if in_scope(item)])
+    last_actions = dict(conn.execute("""
+        SELECT work_item_id, coalesce(ended_at, started_at) FROM (
+            SELECT work_item_id, ended_at, started_at, row_number() OVER (
+                PARTITION BY work_item_id ORDER BY julianday(coalesce(ended_at, started_at)) DESC, id DESC
+            ) AS rank
+            FROM agent_action WHERE work_item_id IN (SELECT value FROM json_each(?))
+        ) WHERE rank = 1
+    """, (scoped_ids,)).fetchall())
     actions = conn.execute("""
         SELECT * FROM agent_action WHERE result IS NULL AND work_item_id IN (SELECT value FROM json_each(?))
         UNION ALL
         SELECT * FROM (
             SELECT * FROM agent_action WHERE result IS NOT NULL AND ended_at IS NOT NULL
               AND work_item_id IN (SELECT value FROM json_each(?))
-            ORDER BY ended_at DESC, id DESC LIMIT 20
+            ORDER BY julianday(ended_at) DESC, id DESC LIMIT 20
         )
-        ORDER BY ended_at DESC NULLS FIRST, id DESC
     """, (json.dumps(list(visible)), scoped_ids))
     for row in actions:
         item = visible[row["work_item_id"]]
@@ -384,10 +392,15 @@ def snapshot(conn, now, *, data_dir=None, project_key=None):
         entry = dict(row, item=item, kind_label=ACTION_WORDS[row["kind"]],
                      elapsed_seconds=_seconds(row["started_at"], datetime.fromisoformat(row["ended_at"]) if not running else now))
         if running:
+            entry["activity"] = list(reversed(conn.execute("""
+                SELECT id, at, kind, text FROM agent_activity WHERE action_id = ? ORDER BY id DESC LIMIT 3
+            """, (row["id"],)).fetchall()))
+            entry["feed_href"] = f"{item['href']}#agent-activity-{row['id']}"
             working.append(entry)
         else:
             entry.update(diff_href=f"/work/actions/{row['id']}/diff", log_href=f"/work/actions/{row['id']}/log")
             recent.append(entry)
+    working.sort(key=lambda action: action["id"], reverse=True)
 
     queued, held, off_counts = [], [], Counter()
     position = 0
@@ -398,7 +411,8 @@ def snapshot(conn, now, *, data_dir=None, project_key=None):
         if candidate.item["mode"] == "OFF":
             off_counts[item["source_id"]] += 1
             continue
-        entry = dict(item=item, kind=candidate.kind, kind_label=ACTION_WORDS[candidate.kind])
+        entry = dict(item=item, kind=candidate.kind, kind_label=ACTION_WORDS[candidate.kind],
+                     last_action=last_actions.get(item["id"]))
         reason = candidate.reason or ("Write token missing" if token == "Missing" else "")
         if candidate.take_slot and token != "Missing":
             position += 1
@@ -412,7 +426,8 @@ def snapshot(conn, now, *, data_dir=None, project_key=None):
             if in_scope(item):
                 entry.update(position=position, service=status["service_running"])
                 queued.append(entry)
-    needs_you = [dict(escalation, item=item, href=f"{item['href']}#escalation-{escalation['id']}")
+    needs_you = [dict(escalation, item=item, href=f"{item['href']}#escalation-{escalation['id']}",
+                      last_action=last_actions.get(item["id"]))
                  for item in visible.values() if in_scope(item) and item["github_state"] == "OPEN"
                  for escalation in work._open_escalations(conn, item["id"])]
     status["sources"] = [source for source in sources if in_scope(source)]

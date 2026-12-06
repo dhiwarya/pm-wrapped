@@ -519,7 +519,7 @@ def test_merge_migration_keeps_action_escalation_and_request_history(config, mon
                          status=201)
 
     try:
-        assert db.migrate(conn) == [17, 18, 19]
+        assert db.migrate(conn) == [17, 18, 19, 20]
         assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         assert conn.execute("SELECT action_id FROM escalation").fetchone()[0] == action_id
@@ -1333,10 +1333,11 @@ def test_editor_invokes_restricted_claude_with_only_file_tools(agent, tmp_path, 
         assert kwargs["timeout"] == 17
         assert "GITHUB_TOKEN" not in kwargs["env"]
         reply = report().data
-        return subprocess.CompletedProcess(args, 0, json.dumps(dict(subtype="success", structured_output=reply)), "")
+        kwargs["on_line"](json.dumps(dict(type="result", subtype="success", structured_output=reply)))
+        return subprocess.CompletedProcess(args, 0, stderr="")
 
     monkeypatch.setenv("GITHUB_TOKEN", WRITE_PLACEHOLDER)
-    monkeypatch.setattr(cli.subprocess, "run", run)
+    monkeypatch.setattr(cli.stream, "run", run)
     result = editor.call("Edit the fixture", {"text": "fixture"}, config=agent.config,
                          cwd=tmp_path, timeout=17, budget_usd=1.25, provider="claude", model_name=None, effort=None)
     assert editor.parse(result.data)
@@ -2183,7 +2184,7 @@ def test_agent_service_page_status_and_live_counts(agent, client):
     assert fallback in client.get("/work/agent").text
     hand.set_setting(conn, "agent_service_seen_at", work.stamp(NOW - timedelta(seconds=4)))
     queued = client.get("/work/agent").text
-    assert "Agent service running · checked GitHub 4 s ago" in queued
+    assert "Agent service running · checked GitHub" in queued and ">just now</time>" in queued
     assert "within seconds" in queued and "Queued · 1" in queued
     for result, ended in (("PUSHED", STAMP), ("FAILED", STAMP), ("FAILED", work.stamp(NOW - timedelta(days=1))), (None, None)):
         conn.execute("INSERT INTO agent_action(work_item_id, kind, started_at, ended_at, result) VALUES (?, 'APPLY_INPUT', ?, ?, ?)",

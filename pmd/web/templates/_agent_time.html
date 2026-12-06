@@ -1,0 +1,3 @@
+{% macro relative(at, cls="") -%}
+<time{% if cls %} class="{{ cls }}"{% endif %} datetime="{{ at }}" data-time="{{ at }}" title="{{ exact_local_time(at, time_zone) }}">{{ relative_time(at, time_now) }}</time>
+{%- endmacro %}
