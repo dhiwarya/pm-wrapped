@@ -14,19 +14,18 @@
 {% from "_ui.html" import sticker %}
 {% from "_activity.html" import bar, capsule_link, popover_item %}
 {% macro page_link(key, href, icon, label, count=none, count_label="") -%}
-<a href="{{ with_query(href, p=scope_key) }}"{% if nav == key or (key == "settings" and nav in ("project", "runs")) %} aria-current="page"{% endif %}>
+<a href="{{ with_query(href, p=scope_key) }}"{% if nav == key or (key == "today" and nav == "changes") or (key == "settings" and nav in ("project", "runs")) %} aria-current="page"{% endif %}>
   <span class="ic" aria-hidden="true">{{ icon }}</span>{{ label }}{% if count is not none %}<span class="count"{% if key == 'agent' %} data-agent-count{% endif %} aria-label="{{ count }} {{ plural(count, count_label) }}{{ ' owed' if key == 'reviews' else '' }}">{{ count }}</span>{% endif %}
 </a>
 {%- endmacro %}
 {% set in_work = nav in ("work", "pulls", "issues", "reviews", "agent") %}
-{% set in_pm = nav in ("units", "people") %}
+{% set pm_pages = (("today", "/today", "☀︎", "Today"), ("timeline", "/timeline", "▤", "Timeline"), ("graph", "/graph", "⤧", "Graph"), ("units", "/units", "◫", "Units"), ("people", "/people", "◍", "People")) %}
+{% set in_pm = nav in ("today", "timeline", "graph", "units", "people", "changes") %}
 <div class="app">
   <aside class="side glass" id="page-sidebar">
     <a class="brand" href="{{ with_query('/', p=scope_key) }}"><svg viewBox="0 0 32 32" aria-hidden="true"><rect x="3" y="3" width="26" height="26" rx="7" fill="var(--blue)"/><path d="M10 21V11h6a4 4 0 0 1 0 8h-6" stroke="#fff" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>PM Dash</a>
     <nav class="nav" aria-label="Pages">
-      {{ page_link("today", "/today", "☀︎", "Today") }}
       <div class="sec">My work</div>
-      <a class="work-top" href="{{ with_query('/', p=scope_key) }}"{% if in_work %} aria-current="true"{% endif %}>My work</a>
       <div>
         {{ page_link("work", "/", "▦", "Overview") }}
         {{ page_link("pulls", "/work/pulls", "⇄", "Pull requests", work_counts.pulls, "open pull request") }}
@@ -34,18 +33,15 @@
         {{ page_link("reviews", "/work/reviews", "✎", "Reviews", work_counts.reviews, "review") }}
         {{ page_link("agent", "/work/agent", "⟳", "Agent", work_counts.agent, "agent action") }}
       </div>
-      {{ page_link("timeline", "/timeline", "▤", "Timeline") }}
-      {{ page_link("graph", "/graph", "⤧", "Graph") }}
       <div class="sec">PM work</div>
-      {{ page_link("units", "/units", "◫", "Units") }}
-      {{ page_link("people", "/people", "◍", "People") }}
+      {% for key, href, icon, label in pm_pages %}{{ page_link(key, href, icon, label) }}{% endfor %}
       <div class="nav-foot">{{ page_link("settings", "/settings/project", "⚙︎", "Settings") }}</div>
     </nav>
   </aside>
   <div class="content">
     <header class="top" id="page-toolbar">
       <div class="wrap">
-        {% set path = {"today": "Today", "work": "My work / Overview", "pulls": "My work / Pull requests", "issues": "My work / Issues", "reviews": "My work / Reviews", "agent": "My work / Agent", "timeline": "Timeline", "graph": "Graph", "units": "PM work / Units", "people": "PM work / People", "changes": "Today / Changes", "runs": "Settings / Schedules / Run", "project": "Settings / Project / Onboarding", "new": "Add project"} %}
+        {% set path = {"today": "PM work / Today", "work": "My work / Overview", "pulls": "My work / Pull requests", "issues": "My work / Issues", "reviews": "My work / Reviews", "agent": "My work / Agent", "timeline": "PM work / Timeline", "graph": "PM work / Graph", "units": "PM work / Units", "people": "PM work / People", "changes": "PM work / Today / Changes", "runs": "Settings / Schedules / Run", "project": "Settings / Project / Onboarding", "new": "Add project"} %}
         <span class="crumb">{{ "Settings / " ~ settings_tab|capitalize if settings_tab else path.get(nav, "PM Dash") }}{% if nav == "runs" %} {{ selected.id }}{% endif %}</span>
         <div class="pwrap">
           <button type="button" class="btn pbtn glass" id="project-picker" aria-expanded="false" aria-controls="project-menu"><i class="project-dot {{ COLOUR_TILE[scope.colour] if scope else 'all' }}" aria-hidden="true"></i><span class="project-name">{{ scope.name if scope else "All projects" }}</span><span class="pchev" aria-hidden="true">⌄</span></button>
@@ -69,6 +65,14 @@
           {% if freshness.compact %}<span class="freshness-time" aria-hidden="true">{{ freshness.compact }}</span>{% endif %}
         </a>
         <a class="freshness glass freshness-reading" data-freshness-reading href="{{ with_query('/settings/schedules', p=scope_key) }}"{% if not reading_work %} hidden{% endif %}>Reading…{{ bar() }}</a>
+        {% if in_pm %}
+        <div class="pm-refresh" data-read-control="TICK">
+          <form method="post" action="{{ with_query('/refresh', p=scope_key) }}" data-read-start="TICK" data-read-scope="{{ scope_key }}" data-pm-refresh{% for run in toolbar_runs if run.feed == 'TICK' and run.trigger == 'HAND' and (not scope_key or not run.scope or run.scope == scope_key) %}{% if loop.first %} data-refresh-run="{{ run.id }}"{% endif %}{% endfor %}>
+            <input type="hidden" name="back" value="{{ with_query(request.url.path ~ '?' ~ request.url.query, p=scope_key) }}">
+            <button class="btn glass" type="submit" data-read-button="↻ Refresh" data-reading-label="Refreshing…"{% if head.running %} disabled{% endif %}>{{ "Refreshing…" if head.running else "↻ Refresh" }}</button>
+          </form>
+        </div>
+        {% endif %}
         {% set finished = activity.visible_finished or activity.latest_finished %}
         <div id="page-activity" data-last-run-id="{{ activity.last_run_id }}" data-latest-finished="{{ finished.kind ~ ':' ~ finished.id if finished else '' }}">
           <div class="glass read-single" data-read-single{% if toolbar_runs|length != 1 %} hidden{% endif %}>
@@ -108,8 +112,7 @@
       {% endif %}
       {% if in_pm %}
       <nav class="seg glass" aria-label="PM work">
-        {{ page_link("units", "/units", "", "Units") }}
-        {{ page_link("people", "/people", "", "People") }}
+        {% for key, href, icon, label in pm_pages %}{{ page_link(key, href, "", label) }}{% endfor %}
       </nav>
       {% endif %}
       <div class="view{% if nav in ('settings', 'project', 'new') %} settings-view{% endif %}">
@@ -119,7 +122,7 @@
     <footer class="foot"><div class="wrap">pm·dash {{ version }}</div></footer>
   </div>
   <nav class="phone-tabs glass" id="phone-tabs" aria-label="Pages">
-    {% for active, url, icon, label in ((nav == "today" or nav == "changes", "/today", "☀︎", "Today"), (in_work, "/", "▦", "My work"), (nav == "timeline", "/timeline", "▤", "Timeline"), (nav == "graph", "/graph", "⤧", "Graph"), (in_pm, "/units", "◫", "PM work")) %}
+    {% for active, url, icon, label in ((in_work and nav != "agent", "/", "▦", "My work"), (nav == "agent", "/work/agent", "⟳", "Agent"), (nav in ("today", "changes"), "/today", "☀︎", "Today"), (nav == "timeline", "/timeline", "▤", "Timeline"), (nav in ("graph", "units", "people"), "/units", "◫", "PM work")) %}
     <a href="{{ with_query(url, p=scope_key) }}"{% if active %} aria-current="true"{% endif %}><span class="ic" aria-hidden="true">{{ icon }}</span>{{ label }}</a>
     {% endfor %}
   </nav>

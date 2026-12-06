@@ -97,6 +97,7 @@ def test_add_from_a_repository_review_and_run(live, conn):
 
 
 def test_stale_banner_after_a_missed_scheduled_run(live, conn):
+    hand.set_setting(conn, "schedule_enabled", "1")
     post(live, "/projects", {"team": "Robin", "sources": str(live.repo)})
     post(live, "/run", {})
     assert "Showing an old snapshot" not in live.get("/").text

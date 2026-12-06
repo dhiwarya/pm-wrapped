@@ -178,7 +178,7 @@ main.wrap { padding-block: 14px 48px; }
 .nav-foot { margin-top: auto; padding-top: 12px; }
 .nav a:hover, .pmenu :is(a,button):hover { background: var(--hover); text-decoration: none; }
 .nav a[aria-current], .pmenu a[aria-current] { background: var(--lens-bg); color: var(--blue); font-weight: 600; }
-.nav .work-top, .seg.work-subnav, .phone-tabs, .top .settings-button { display: none; }
+.seg.work-subnav, .phone-tabs, .top .settings-button { display: none; }
 .top { position: sticky; top: 0; z-index: 10; isolation: isolate; }
 .top.is-scrolled::before { content: ""; z-index: -1; position: absolute; inset: 0; border-width: 0 0 1px; pointer-events: none; }
 .top .wrap { display: flex; align-items: center; gap: 8px; min-height: var(--toolbar-height); padding-block: 8px; }
@@ -209,6 +209,9 @@ main.wrap { padding-block: 14px 48px; }
 .freshness { display: inline-flex; align-items: center; gap: 6px; flex: none; min-height: var(--button-height); padding: 0 12px; border-radius: var(--capsule); color: var(--ink); font-size: 13px; }
 .freshness i { color: var(--chip-colour, var(--gray)); font-style: normal; }
 .freshness-time { display: none; }
+.pm-refresh .btn { white-space: nowrap; }
+.top .wrap:has(.pm-refresh) :is(.pwrap, #page-activity) { min-width: 0; }
+.top:has(.pm-refresh) .freshness-reading { display: none; }
 #page-activity { position: relative; max-width: 260px; }
 #page-activity:not(:has(> :is(.read-single, .read-multiple, .read-complete):not([hidden]))) { display: none; }
 .read-single, .read-capsule { border-radius: var(--capsule); }
@@ -283,6 +286,8 @@ summary.read-capsule::-webkit-details-marker { display: none; }
 .read-refresh { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; width: fit-content; padding: 8px 14px; margin-bottom: 14px; border-radius: var(--capsule); }
 .read-start-error { margin-top: 6px; font-size: 13px; }
 .schedules-card > .read-progress { margin-block: 8px; }
+.schedules-off :is(#feed-schedules, .feeds tbody tr > :not(:last-child)) { opacity: .7; }
+.schedules-off input:disabled { cursor: default; }
 .seg, .phone-tabs { position: relative; isolation: isolate; }
 .seg {
   display: inline-flex;
@@ -867,6 +872,7 @@ body:has(.batch-sticky:not([hidden])) main { padding-bottom: 150px; }
   .pwrap { max-width: 49%; }
   .pbtn { padding-inline: 9px; }
   .freshness { padding-inline: 8px; white-space: nowrap; }
+  .pm-refresh .btn { padding-inline: 8px; }
   .freshness-full.has-time { display: none; }
   .freshness-time { display: inline; }
   .top .wrap:has(#page-activity > :is(.read-single, .read-multiple, .read-complete):not([hidden])) .pwrap { max-width: 33%; }

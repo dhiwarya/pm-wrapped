@@ -98,8 +98,9 @@ def test_baseline_progress_names_project_and_counts_model_batches(config, conn, 
     assert all(step["state"] == "DONE" for step in steps)
 
 
-def test_tick_shows_the_active_child_and_finished_feed_steps(client, config, conn, monkeypatch):
+def test_refresh_shows_the_active_child_and_finished_feed_steps(client, config, conn, monkeypatch):
     _, factory, _, _ = setup_linked(conn, monkeypatch)
+    hand.create_project(conn, "OTHER", "Other project")
     observed = []
 
     def fetch_with_observer(*args, progress, **kwargs):
@@ -111,17 +112,24 @@ def test_tick_shows_the_active_child_and_finished_feed_steps(client, config, con
         return fetch_pulls(*args, **kwargs, progress=report)
 
     monkeypatch.setattr(controller, "fetch_pulls", fetch_with_observer)
-    outcomes = dict(controller.tick(config, trigger="hand", now=NOW, github_factory=factory))
-    assert [outcome.result for outcome in outcomes.values()] == ["OK", "OK"]
+    outcomes = dict(controller.refresh(config, project_key="DEMO", now=NOW, github_factory=factory))
+    assert [(feed, outcome.result) for feed, outcome in outcomes.items()] == [
+        ("docs", "OK"), ("pulls", "OK"), ("issues", "OK"), ("health", "OK"),
+    ]
     tick, pulls = observed[0]["running"]
     assert (tick["feed"], pulls["feed"], pulls["parent_run_id"]) == ("TICK", "PULLS", tick["id"])
     assert tick["step"] == pulls["step"] == PULL_STEPS[1]
     assert tick["total"] == pulls["total"] > 0
-    assert [(step["label"], step["state"]) for step in views.run_steps(conn, tick["id"])] == [
-        ("Pull requests", "DONE"), ("Issues", "DONE"),
-    ]
+    assert (tick["trigger"], tick["scope"]) == ("HAND", "DEMO")
+    for feed, outcome in outcomes.items():
+        child = views.run_record(conn, outcome.run_id)
+        assert (child["feed"], child["scope"], child["trigger"], child["parent_run_id"]) == (
+            feed.upper(), "DEMO", "HAND", tick["id"],
+        )
+    labels = ("Documents and WBS", "Pull requests", "Issues", "Gate health")
+    assert [(step["label"], step["state"]) for step in views.run_steps(conn, tick["id"])] == [(label, "DONE") for label in labels]
     detail = client.get(f"/runs/{tick['id']}").text
-    for label, outcome in zip(("Pull requests", "Issues"), outcomes.values(), strict=True):
+    for label, outcome in zip(labels, outcomes.values(), strict=True):
         assert f'data-step-link href="/runs/{outcome.run_id}">{label}</a>' in detail
 
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -20,11 +20,12 @@ from ..rules.workdays import working_days_between
 from ..sources import git
 from ..sources.github import ISSUE_STEPS, PULL_STEPS, GitHubError, ReadOnlyGitHub, fetch_issues, fetch_pulls, fetch_repo, read_token
 from . import assessment, digest
-from .lock import Busy, exclusive, shared
+from .lock import Busy, exclusive, exclusive_run_inputs, shared
 from .progress import Progress
 
 GitHubFactory = Callable[[str | None, Callable], ReadOnlyGitHub]
 SOURCE_PARTS = ("DOCS", "PULLS", "ISSUES")
+REFRESH_FEEDS = ("docs", "pulls", "issues", "health")
 TABLE_PARTS = {
     "unit_state": "DOCS", "unit_stage_state": "DOCS", "task_state": "DOCS",
     "pr_state": "PULLS", "review_state": "PULLS", "issue_state": "ISSUES",
@@ -135,55 +136,81 @@ def _recover_interrupted_runs(conn, config, now):
 def tick(config: Config, *, trigger: str, now: datetime | None = None,
          github_factory: GitHubFactory = default_github, model_call=None):
     """Yield one result at a time so the caller can report it before the next read."""
-    scheduled = trigger.upper() == "SCHEDULE"
+    trigger = trigger.upper()
+    scheduled = trigger == "SCHEDULE"
     with closing(db.open_store(config.db_path)) as conn:
+        if scheduled and R.setting(conn, "schedule_enabled") != "1":
+            yield "", Outcome(None, "SKIPPED", "Scheduled reads are off")
+            return
         _recover_interrupted_runs(conn, config, now)
         if not R.projects(conn):
             yield "", Outcome(None, "SKIPPED", "no project is active")
             return
-        tz = tz_of(conn)
-        run_id = None
-        results = set()
-        result = "FAILED"
+        names = schedule.FEEDS if scheduled else ("pulls", "issues")
         with shared(config.data_dir / "locks" / "tick.lock", "tick"):
+            yield from _tick_feeds(conn, config, names, trigger, None, now, github_factory, model_call)
+
+
+def refresh(config: Config, *, project_key: str | None = None, now: datetime | None = None,
+            github_factory: GitHubFactory = default_github, model_call=None):
+    """Read the PM feeds in order, reserving the run inputs for the whole refresh."""
+    with closing(db.open_store(config.db_path)) as conn:
+        _recover_interrupted_runs(conn, config, now)
+        try:
+            with exclusive(config.data_dir / "locks" / "tick.lock", "refresh"), exclusive_run_inputs(config.data_dir, "refresh"):
+                if not R.projects(conn, project_key):
+                    yield "", Outcome(None, "REFUSED" if project_key else "SKIPPED",
+                                      f"no active project {project_key}" if project_key else "no project is active")
+                    return
+                yield from _tick_feeds(conn, config, REFRESH_FEEDS, "HAND", project_key, now, github_factory,
+                                       model_call, inputs_locked=True)
+        except Busy as exc:
+            yield "", Outcome(None, "REFUSED", str(exc))
+
+
+def _tick_feeds(conn, config, names, trigger, project_key, now, github_factory, model_call, *, inputs_locked=False):
+    scheduled = trigger == "SCHEDULE"
+    tz = tz_of(conn) if scheduled else None
+    run_id = None
+    results = set()
+    result = "FAILED"
+    try:
+        for name in names:
+            moment = now or datetime.now(UTC)
+            if scheduled and not _due(conn, name.upper(), moment, tz):
+                continue
+            if run_id is None:
+                run_id = R.start_run(conn, trigger, project_key or "", False, moment, feed="TICK")
+                labels = () if scheduled else tuple(schedule.FEED_LABELS[feed] for feed in names)
+                progress = Progress(config.db_path, run_id, labels)
+            progress.step(schedule.FEED_LABELS[name])
             try:
-                for name in schedule.FEEDS:
-                    moment = now or datetime.now(UTC)
-                    if scheduled and not _due(conn, name.upper(), moment, tz):
-                        continue
-                    if not scheduled and name not in ("pulls", "issues"):
-                        continue
-                    if run_id is None:
-                        run_id = R.start_run(conn, trigger.upper(), "", False, moment, feed="TICK")
-                        labels = () if scheduled else (schedule.FEED_LABELS["pulls"], schedule.FEED_LABELS["issues"])
-                        progress = Progress(config.db_path, run_id, labels)
-                    progress.step(schedule.FEED_LABELS[name])
-                    try:
-                        outcome = _execute(config, name.upper(), trigger, None, None, moment, github_factory,
-                                           model_call, check_due=scheduled, parent_run_id=run_id)
-                    except Exception as exc:  # the rest of the due feeds still run
-                        outcome = Outcome(None, "FAILED", f"{type(exc).__name__}: {exc}")
-                    if outcome.result == "REFUSED" and outcome.message.startswith("A run or onboarding is in progress"):
-                        outcome = Outcome(None, "SKIPPED", outcome.message)
-                    results.add(outcome.result)
-                    progress.finish_step({"OK": "DONE", "SKIPPED": "SKIPPED"}.get(outcome.result, "FAILED"))
-                    yield name, outcome
-                if "PARTIAL" in results or "OK" in results and "FAILED" in results:
-                    result = "PARTIAL"
-                elif results & {"FAILED", "REFUSED"}:
-                    result = "FAILED"
-                else:
-                    result = "OK" if "OK" in results else "SKIPPED"
-            finally:
-                if run_id is not None:
-                    R.end_run(conn, run_id, result)
+                outcome = _execute(config, name.upper(), trigger, project_key, None, moment, github_factory,
+                                   model_call, check_due=scheduled, parent_run_id=run_id, inputs_locked=inputs_locked)
+            except Exception as exc:  # the remaining feeds still run
+                outcome = Outcome(None, "FAILED", f"{type(exc).__name__}: {exc}")
+            if outcome.result == "REFUSED" and outcome.message.startswith("A run or onboarding is in progress"):
+                outcome = Outcome(None, "SKIPPED", outcome.message)
+            results.add(outcome.result)
+            progress.finish_step({"OK": "DONE", "SKIPPED": "SKIPPED"}.get(outcome.result, "FAILED"))
+            yield name, outcome
+        if "PARTIAL" in results or "OK" in results and "FAILED" in results:
+            result = "PARTIAL"
+        elif results & {"FAILED", "REFUSED"}:
+            result = "FAILED"
+        else:
+            result = "OK" if "OK" in results else "SKIPPED"
+    finally:
+        if run_id is not None:
+            R.end_run(conn, run_id, result)
 
 
 def _execute(config, name, trigger, project_key, source_key, now, github_factory, model_call, *, check_due=False,
-             parent_run_id=None):
+             parent_run_id=None, inputs_locked=False):
     now = now or datetime.now(UTC)
+    lock = nullcontext() if inputs_locked else exclusive(config.data_dir / "locks" / f"{name.lower()}.lock", name.lower())
     try:
-        with exclusive(config.data_dir / "locks" / f"{name.lower()}.lock", name.lower()):
+        with lock:
             with closing(db.open_store(config.db_path)) as conn:
                 _fail_interrupted_runs(conn, name, now)
                 if check_due and not _due(conn, name, now, tz_of(conn)):

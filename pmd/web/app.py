@@ -153,7 +153,8 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
             manual_scope = (scope is not None and "reason" in ctx and not ctx["reason"]
                             and not present.work_sources(conn, scope["key"]))
             feeds = ctx.get("feeds") or views.feed_status(conn)
-            freshness = present.freshness(feeds, present.zone(conn), head["snapshot"])
+            freshness = present.freshness(feeds, present.zone(conn), head["snapshot"], now_,
+                                          schedule_enabled=head["schedule_enabled"])
             agent = ctx.get("agent_queue") or work.agent_queue(conn, now_, data_dir=config.data_dir,
                                                                project_key=scope["key"] if scope else None)
             counts = {**counts, "agent": len(agent["working"]) + len(agent["queued"])}
@@ -946,15 +947,28 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
         projects = hand.list_projects(conn)
         return projects[0] if projects else None
 
-    def start_run(conn, arguments):
+    def start_run(conn, arguments, *, back="/settings/schedules"):
         if views.running(conn):
             raise InputError("A run or onboarding is in progress. Wait for it to end.")
         app.state.spawn(arguments)
-        return "Run started.", "/settings/schedules"
+        return "Run started.", back
 
     @app.post("/run")
     async def run_now(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
         return await act(request, "/settings/schedules", lambda _: start_run(conn, ["tick", "--trigger", "hand"]))
+
+    @app.post("/refresh")
+    async def refresh_now(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
+        def do(form):
+            args = ["refresh"]
+            if request.query_params.get("p"):
+                project = scoped_project(conn, request)
+                if not project:
+                    raise InputError("Choose an active project and try again.")
+                args += ["--project", project["key"]]
+            return start_run(conn, args, back=safe_back(form.get("back"), "/today"))
+
+        return await act(request, "/today", do)
 
     @app.post("/feeds/{name}/run")
     async def feed_now(request: Request, name: str, conn: sqlite3.Connection = Depends(get_conn)):
@@ -987,6 +1001,10 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
     @app.post("/settings/schedules")
     async def save_schedules(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
         def do(form):
+            if form.get("schedule_toggle") == "1":
+                enabled = form.get("schedule_enabled") == "1"
+                hand.set_setting(conn, "schedule_enabled", "1" if enabled else "0")
+                return "Scheduled reads are on." if enabled else "Scheduled reads are off."
             hours = str(form.get("work_hours", "")).strip()
             if not re.fullmatch(fr"{CLOCK_TIME}-{CLOCK_TIME}", hours):
                 raise InputError("Working hours must be HH:MM-HH:MM, for example 08:00-20:00.")
@@ -1013,6 +1031,8 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
                 raise InputError("Enter a daily prose budget from $0.01 to $100.00.")
             values[budget_key] = budget
             with db.transaction(conn):
+                if hand.get_setting(conn, "schedule_enabled") != "1":
+                    raise InputError("Turn on scheduled reads to edit feed schedules.")
                 for key, value in values.items():
                     hand.set_setting(conn, key, value)
             return "Schedules saved."

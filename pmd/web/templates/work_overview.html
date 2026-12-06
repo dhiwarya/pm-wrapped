@@ -9,7 +9,7 @@
   <p>{{ service_status(agent_status) }}{% if modes %} · {{ modes|join(" · ") }}{% endif %}</p>
   {{ work_reason(reason, scope, manual_scope) }}
   {% if not reason and not pull_rows and not issue_rows and not owed_rows %}
-  <p class="scope"><a href="{{ with_query('/settings/project', p=scope_key) }}">Project settings → Overview</a></p>
+  <p class="scope"><a href="{{ with_query('/settings/agent', p=scope_key) }}">Settings → Agent</a></p>
   {% endif %}
   <div class="tagrow">
     <form method="post" action="{{ with_query('/work/agent/pause', p=scope_key) }}">

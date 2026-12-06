@@ -371,12 +371,23 @@
   let latestFinished = initialActivity.dataset.latestFinished;
   let activityTimer, activityRequest, completionTimer;
   let activityRuns = [];
+  let refreshRunId = Number(document.querySelector("[data-pm-refresh]")?.dataset.refreshRun || 0);
+  let pmFormEdited = false;
   const startingReads = new Map();
   const readErrors = new Map();
   const getActivity = () => document.getElementById("page-activity");
   const workRead = run => ["PULLS", "ISSUES"].includes(run.feed) || (run.feed === "TICK" && run.trigger === "HAND");
   const readKey = run => run ? `${run.kind}:${run.id}` : "";
   const startKey = form => `${form.dataset.readStart}:${form.dataset.readScope}`;
+  const pmRefresh = () => document.querySelector("[data-pm-refresh]");
+  const refreshForPage = (run, form) => form && run?.kind === "run" && run.feed === "TICK" && run.trigger === "HAND" &&
+    (!form.dataset.readScope || !run.scope || run.scope === form.dataset.readScope);
+
+  for (const eventType of ["input", "change"]) {
+    document.addEventListener(eventType, event => {
+      if (event.target.form && pmRefresh()) pmFormEdited = true;
+    });
+  }
 
   function setText(parent, selector, value) {
     const el = parent.querySelector(selector);
@@ -422,7 +433,8 @@
         r.feed === feed && (!control.dataset.readScope || !r.scope || r.scope === control.dataset.readScope));
       const button = form.querySelector("[data-read-button]");
       button.disabled = pending || startingReads.size > 0 || activityRuns.some(run => run.kind !== "agent");
-      const label = pending ? "Starting…" : run ? button.dataset.readingLabel : button.dataset.readButton;
+      const busy = form.hasAttribute("data-pm-refresh") ? button.disabled : Boolean(run);
+      const label = pending && !form.hasAttribute("data-pm-refresh") ? "Starting…" : busy ? button.dataset.readingLabel : button.dataset.readButton;
       setText(form, "[data-read-button]", label);
       const history = control.querySelector("[data-read-history]");
       if (history) history.hidden = Boolean(run);
@@ -586,7 +598,9 @@
     if (agentPage) params.set("agent_page", "1");
     if (agentItem) params.set("item_id", agentItem.dataset.agentItem);
     if (detail) params.set("run_id", detail.dataset.activityDetail);
-    if (startingReads.size) params.set("after_id", Math.min(...Array.from(startingReads.values(), read => read.after)));
+    const afterIds = Array.from(startingReads.values(), read => read.after);
+    if (refreshRunId) afterIds.push(refreshRunId - 1);
+    if (afterIds.length) params.set("after_id", Math.min(...afterIds));
     try {
       const query = params.toString();
       const response = await fetch("/activity.json" + (query ? "?" + query : ""), {cache: "no-store", signal: controller.signal});
@@ -595,10 +609,12 @@
       if (document.hidden) return;
       activityRuns = data.running;
       lastRunId = data.last_run_id;
+      const recent = data.finished_since || [];
       for (const [key, read] of startingReads) {
-        const observed = activityRuns.concat(data.finished_since || []).some(run => run.kind === "run" &&
+        const observed = activityRuns.concat(recent).find(run => run.kind === "run" &&
           run.id > read.after && run.feed === read.feed && run.scope === read.scope && run.trigger === "HAND");
         if (observed) {
+          if (read.refresh) refreshRunId = observed.id;
           clearTimeout(read.timer);
           startingReads.delete(key);
           readErrors.delete(key);
@@ -617,7 +633,22 @@
       }
       const finished = data.visible_finished || data.latest_finished;
       const finishedKey = readKey(finished);
-      if (finishedKey && finishedKey !== latestFinished) showReadCompletion(finished.result, roots.length);
+      const refreshForm = pmRefresh();
+      const activeRefresh = roots.find(run => refreshForPage(run, refreshForm));
+      if (activeRefresh && !refreshRunId) refreshRunId = activeRefresh.id;
+      const newFinish = finishedKey && finishedKey !== latestFinished;
+      const completedRefresh = recent.find(run => run.id === refreshRunId) ||
+        (newFinish && refreshForPage(finished, refreshForm) ? finished : null);
+      if (completedRefresh) {
+        refreshRunId = activeRefresh?.id || 0;
+        if (!pmFormEdited && !saving) {
+          location.reload();
+          return;
+        }
+        showReadCompletion(completedRefresh.result, roots.length);
+      } else if (newFinish && (!activeRefresh || finished.parent_run_id !== activeRefresh.id)) {
+        showReadCompletion(finished.result, roots.length);
+      }
       latestFinished = finishedKey;
       if (detail && data.detail) {
         const run = activityRuns.find(r => r.kind === "run" && r.id === Number(detail.dataset.activityDetail));
@@ -642,20 +673,22 @@
 
   async function startRead(form, body) {
     const key = startKey(form);
-    const read = {after: lastRunId, feed: form.dataset.readStart, scope: form.dataset.readScope, expiresAt: Date.now() + 20000};
+    const refresh = form.hasAttribute("data-pm-refresh");
+    const read = {after: lastRunId, feed: form.dataset.readStart, scope: form.dataset.readScope, refresh, expiresAt: Date.now() + 20000};
     const fail = message => {
       if (startingReads.get(key) !== read) return;
       clearTimeout(read.timer);
       startingReads.delete(key);
       readErrors.set(key, message);
       updateActivityControls();
+      if (refresh) showError(message);
     };
     read.fail = fail;
     read.timer = setTimeout(() => { if (!document.hidden) fail("The read did not start."); }, 20000);
     startingReads.set(key, read);
     readErrors.delete(key);
     for (const button of $$("[data-read-button]")) button.disabled = true;
-    setText(form, "[data-read-button]", "Starting…");
+    setText(form, "[data-read-button]", refresh ? "Refreshing…" : "Starting…");
     for (const error of $$("[data-read-error]", form.closest("[data-read-control]"))) error.hidden = true;
     scheduleActivity(0);
     try {

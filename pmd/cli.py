@@ -115,10 +115,12 @@ def cmd_web(config: Config, config_path: Path | None = None) -> int:
 
 
 def cmd_run(config: Config, args) -> int:
-    from .run.controller import feed, run, tick
+    from .run.controller import feed, refresh, run, tick
 
     if args.command == "tick":
         outcomes = tick(config, trigger=args.trigger)
+    elif args.command == "refresh":
+        outcomes = refresh(config, project_key=args.project)
     elif args.command == "feed":
         outcomes = [(args.name, feed(config, args.name, trigger=args.trigger, project_key=args.project))]
     else:
@@ -181,7 +183,10 @@ def main(argv: list[str] | None = None) -> int:
     p_feed = sub.add_parser("feed", help="refresh one feed")
     p_feed.add_argument("name", choices=FEEDS)
     p_feed.add_argument("--project", help="one project key (default: all active projects)")
-    p_tick = sub.add_parser("tick", help="run each due feed")
+    p_refresh = sub.add_parser("refresh", help="read documents, pulls, issues and gate health")
+    p_refresh.add_argument("--project", help="one project key (default: all active projects)")
+    p_tick = sub.add_parser("tick", help="run each due feed when scheduled reads are on",
+                            description="Scheduled ticks do nothing unless scheduled reads are on.")
     for command in (p_feed, p_tick):
         command.add_argument("--trigger", choices=["schedule", "hand"], required=True)
     p_run = sub.add_parser("run", help="read a baseline for all active projects")
@@ -195,7 +200,7 @@ def main(argv: list[str] | None = None) -> int:
     p_restore.add_argument("backup", type=Path)
     args = parser.parse_args(argv)
     config = load(args.config)
-    if args.command in ("baseline", "feed", "tick", "run"):
+    if args.command in ("baseline", "feed", "refresh", "tick", "run"):
         return cmd_run(config, args)
     if args.command == "agent":
         from .work.service import run_service

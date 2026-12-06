@@ -70,6 +70,12 @@ def test_freshness_and_stale_notice_with_a_baseline_snapshot(client, conn):
     records.publish(conn, records.new_snapshot(conn, run, snapshot_at))
 
     page = client.get("/today").text
+    assert 'class="freshness glass neutral"' in page and "Updated Mon 23 Nov" in page
+    assert 'id="stale-banner" class="stale" role="status" hidden' in page
+    assert "Showing an old snapshot" not in page
+
+    hand.set_setting(conn, "schedule_enabled", "1")
+    page = client.get("/today").text
     assert "Read Mon 23 Nov" in page
     assert 'id="stale-banner" class="stale"' in page
     assert "Showing an old snapshot from Mon 23 Nov" in page
@@ -80,6 +86,11 @@ def test_freshness_and_stale_notice_with_a_baseline_snapshot(client, conn):
     assert 'id="stale-banner" class="stale crit"' in page
     assert "Run failed · snapshot from Mon 23 Nov" in page
     assert "1 feed failed" in page
+
+    hand.set_setting(conn, "schedule_enabled", "0")
+    page = client.get("/today").text
+    assert "Run failed · snapshot from Mon 23 Nov" in page
+    assert "Updated Mon 23 Nov" in page
 
 
 def test_problem_groups_replace_references_urls_and_numbers():

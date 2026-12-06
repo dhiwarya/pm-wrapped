@@ -10,7 +10,7 @@ import re
 import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from html import escape, unescape
 from itertools import groupby
 from urllib.parse import quote as url_quote
@@ -213,27 +213,37 @@ def header(conn: sqlite3.Connection, now: datetime) -> dict:
     tz = zone(conn)
     snap = views.current_snapshot(conn)
     last = views.last_run(conn)
+    schedule_enabled = hand.get_setting(conn, "schedule_enabled") == "1"
     linked = conn.execute("SELECT 1 FROM source s JOIN project p ON p.id = s.project_id WHERE p.state = 'ACTIVE' AND s.enabled = 1").fetchone()
     result = RUN_RESULT[last["result"]] if last else RUN_RESULT["NONE"]
     stale = None
-    if linked:
+    snap_time = local_stamp(snap["created_at"], tz) if snap else None
+    if last and last["result"] == "FAILED" and (not snap or last["id"] > snap["run_id"]):
+        stale = {"age": short_date(snap_time.isoformat()) if snap_time else "",
+                 "reason": last["error"] or "", "failed": True}
+    elif schedule_enabled and linked and snap_time:
         expected = expected_run_time(now, tz, hand.get_setting(conn, "run_time", "07:00") or "07:00")
         grace = expected + timedelta(minutes=30)
-        local_now = now.astimezone(tz) if tz else now.astimezone()
-        snap_time = local_stamp(snap["created_at"], tz) if snap else None
-        if last and last["result"] == "FAILED" and (not snap or last["id"] > snap["run_id"]):
-            stale = {"age": short_date(snap_time.isoformat()) if snap_time else "",
-                     "reason": last["error"] or "", "failed": True}
-        elif snap_time is not None and local_now >= grace and snap_time < expected:
-            stale = {"age": short_date(snap_time.isoformat()), "failed": bool(last and last["result"] == "FAILED"),
+        if now.astimezone(tz) >= grace and snap_time < expected:
+            stale = {"age": short_date(snap_time.isoformat()), "failed": False,
                      "reason": "No run has published a snapshot since the scheduled run time."}
     return {"run": last, "result": result, "snapshot": snap, "snap_when": when_text(snap["created_at"], tz, now) if snap else "",
-            "stale": stale, "running": views.running(conn), "linked": bool(linked)}
+            "stale": stale, "running": views.running(conn), "linked": bool(linked), "schedule_enabled": schedule_enabled}
 
 
-def freshness(feeds, tz, snapshot=None) -> dict:
+def freshness(feeds, tz, snapshot, now, *, schedule_enabled) -> dict:
+    if not schedule_enabled:
+        if not snapshot:
+            return RUN_RESULT["NONE"]
+        updated = local_stamp(snapshot["created_at"], tz)
+        stamp = f"{updated:%H:%M}" if updated.date() == now.astimezone(tz).date() else short_date(updated.isoformat())
+        return {"cls": "neutral", "icon": "●", "word": f"Updated {stamp}"}
+
+    cutoff = now.astimezone(UTC) - timedelta(hours=24)
     failed = sum(feed["settings"]["enabled"] == "1" and feed["last_run"] is not None
-                 and feed["last_run"]["result"] == "FAILED" for feed in feeds.values())
+                 and feed["last_run"]["result"] == "FAILED"
+                 and cutoff <= datetime.fromisoformat(feed["last_run"]["started_at"]) <= now
+                 for feed in feeds.values())
     if failed:
         return {"cls": "crit", "icon": "✕", "word": f"{failed} {plural(failed, 'feed')} failed"}
     stamps = [run["ended_at"] or run["started_at"] for feed in feeds.values() if (run := feed["last_success"])]

@@ -39,6 +39,7 @@ def test_due_intervals_and_times():
 
 
 def enable_feeds(conn, *enabled):
+    hand.set_setting(conn, "schedule_enabled", "1")
     for name in schedule.FEEDS:
         hand.set_setting(conn, f"feed.{name}.enabled", "1" if name in enabled else "0")
 
@@ -62,6 +63,20 @@ def test_partial_runs_follow_interval_and_daily_schedules(config, conn):
     assert [name for name, _ in controller.tick(config, trigger="schedule", now=opening + timedelta(hours=1))] == ["docs"]
     tomorrow = opening.replace(hour=7) + timedelta(days=1)
     assert [name for name, _ in controller.tick(config, trigger="schedule", now=tomorrow)] == ["health"]
+
+
+def test_scheduled_tick_is_off_until_enabled(config, conn):
+    hand.create_project(conn, "DEMO", "Invented")
+    moment = WED.replace(hour=9)
+    assert hand.get_setting(conn, "schedule_enabled") == "0"
+    assert list(controller.tick(config, trigger="schedule", now=moment)) == [
+        ("", controller.Outcome(None, "SKIPPED", "Scheduled reads are off")),
+    ]
+    assert views.feed_history(conn) == []
+    enable_feeds(conn, "docs")
+    assert [(name, outcome.result) for name, outcome in controller.tick(config, trigger="schedule", now=moment)] == [
+        ("docs", "OK"),
+    ]
 
 
 @pytest.mark.parametrize(("name", "delay"), [("pulls", 15), ("docs", 30), ("health", 30)])
@@ -125,6 +140,7 @@ def test_prose_daily_budget_uses_local_day_and_all_prose_runs(config, conn, clie
 
 
 def test_prose_daily_budget_can_be_edited_and_validated(client, conn):
+    hand.set_setting(conn, "schedule_enabled", "1")
     form = {f"feed.{name}.{key}": value for name, defaults in schedule.DEFAULTS.items() for key, value in defaults.items()}
     form["work_hours"] = schedule.WORK_HOURS
     for invalid in ("0", "5.001", "NaN", "100.01"):
@@ -136,6 +152,7 @@ def test_prose_daily_budget_can_be_edited_and_validated(client, conn):
 
 @pytest.mark.parametrize("entry_point", ["tick", "feed"])
 def test_start_recovers_all_interrupted_runs_except_held_locks(config, conn, entry_point):
+    hand.set_setting(conn, "schedule_enabled", "1")
     moment = SAT.replace(hour=9)
     stale = [records.start_run(conn, "HAND", "", name == "BASELINE", WED, feed=name) for name in ("PROSE", "BASELINE")]
     live = records.start_run(conn, "HAND", "", False, WED, feed="ISSUES")
@@ -153,6 +170,7 @@ def test_start_recovers_all_interrupted_runs_except_held_locks(config, conn, ent
 
 
 def test_partial_feed_has_warning_and_problem_count_without_counting_as_failed(client, conn):
+    hand.set_setting(conn, "schedule_enabled", "1")
     finished_run(conn, "DOCS", "OK", NOW - timedelta(minutes=10))
     partial = finished_run(conn, "DOCS", "PARTIAL", NOW)
     problem = "A source could not be read"
@@ -346,6 +364,7 @@ def test_interleaving_publishes_from_newest_snapshot(config, conn, monkeypatch):
 
 def test_tick_skips_busy_feed_and_records_feed_status(config, conn):
     hand.create_project(conn, "MANUAL", "Invented")
+    hand.set_setting(conn, "schedule_enabled", "1")
     hand.set_setting(conn, "feed.issues.enabled", "0")
     with exclusive(config.data_dir / "locks" / "pulls.lock", "another tick"):
         outputs = list(controller.tick(config, trigger="hand", now=SAT))
@@ -379,6 +398,8 @@ def test_cli_parses_baseline_feeds_tick_and_compatibility_run(config, conn, tmp_
     settings = tmp_path / "config.toml"
     settings.write_text(f'data_dir = "{config.data_dir}"\n')
     prefix = ["--config", str(settings)]
+    assert main([*prefix, "tick", "--trigger", "schedule"]) == 0
+    assert capsys.readouterr().out == "SKIPPED: run - Scheduled reads are off\n"
     assert main([*prefix, "tick", "--trigger", "hand"]) == 0
     assert "no project is active" in capsys.readouterr().out
     hand.create_project(conn, "DEMO", "Invented")
@@ -387,6 +408,13 @@ def test_cli_parses_baseline_feeds_tick_and_compatibility_run(config, conn, tmp_
     assert main([*prefix, "feed", "docs", "--trigger", "hand", "--project", "DEMO"]) == 0
     assert main([*prefix, "run"]) == 0
     assert [r["feed"] for r in views.feed_history(conn)] == ["BASELINE", "DOCS", "BASELINE"]
+    assert main([*prefix, "refresh", "--project", "DEMO"]) == 0
+    parents = [r for r in views.feed_history(conn) if r["feed"] == "TICK"]
+    assert [(parent["scope"], parent["trigger"], parent["result"]) for parent in parents] == [("DEMO", "HAND", "OK")]
+    with exclusive(config.data_dir / "locks" / "issues.lock", "live reader"):
+        assert main([*prefix, "refresh"]) == 1
+    assert "A run or onboarding is in progress (live reader" in capsys.readouterr().out
+    assert len([r for r in views.feed_history(conn) if r["feed"] == "TICK"]) == 1
 
 
 def test_web_actions_use_the_existing_guard(config, conn):
@@ -480,9 +508,21 @@ def test_migration_marks_existing_digest_snapshots_daily():
                      (records.stamp(WED), records.stamp(WED)))
         conn.execute("INSERT INTO digest(snapshot_id, day, text, cards) VALUES (2, ?, 'Invented', '[]')",
                      (WED.date().isoformat(),))
-        assert db.migrate(conn) == [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+        assert db.migrate(conn) == [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
         assert [r[0] for r in conn.execute("SELECT feed FROM run ORDER BY id")] == ["BASELINE", "BASELINE"]
         assert [r[0] for r in conn.execute("SELECT daily FROM snapshot ORDER BY id")] == [0, 1]
+
+
+@pytest.mark.parametrize("existing", [None, "1"])
+def test_schedule_migration_defaults_to_off_and_preserves_existing_value(conn, existing):
+    from pmd.data import db
+
+    conn.execute("DELETE FROM schema_version WHERE version = 19")
+    conn.execute("DELETE FROM setting WHERE key = 'schedule_enabled'")
+    if existing is not None:
+        hand.set_setting(conn, "schedule_enabled", existing)
+    assert db.migrate(conn) == [19]
+    assert hand.get_setting(conn, "schedule_enabled") == (existing or "0")
 
 
 @pytest.mark.parametrize(("feed", "table"), [("pulls", "pr_state"), ("issues", "issue_state")])
@@ -557,6 +597,7 @@ def test_hand_digest_refreshes_the_day_without_replacing_the_saved_digest(config
 
 
 def test_scoped_digest_leaves_the_all_project_tick_due(config, conn):
+    hand.set_setting(conn, "schedule_enabled", "1")
     hand.create_project(conn, "FIRST", "Invented first project")
     hand.create_project(conn, "SECOND", "Invented second project")
     morning = WED.replace(hour=7)

@@ -1,6 +1,16 @@
 {% from "_ui.html" import sticker %}
 {% from "_run_history.html" import run_list %}
 {% from "_activity.html" import progress, start_error %}
+<section class="card schedules-card">
+  <form method="post" action="/settings/schedules" data-auto-submit>
+    <input type="hidden" name="schedule_toggle" value="1">
+    <div class="row">
+      <label class="section-title" for="schedule-enabled">Read on a schedule</label>
+      <input id="schedule-enabled" class="switch" type="checkbox" role="switch" name="schedule_enabled" value="1" aria-describedby="schedule-description"{% if head.schedule_enabled %} checked{% endif %}>
+    </div>
+    <p id="schedule-description">Off: PM data updates when you click Refresh. On: the feeds below also run on their own schedule.</p>
+  </form>
+</section>
 {% set baseline_run = active_feeds.get("BASELINE") %}
 {% if baseline_run and baseline_project and baseline_run.scope and baseline_run.scope != baseline_project.key %}{% set baseline_run = none %}{% endif %}
 <section class="card schedules-card"{% if baseline_project %} data-read-control="BASELINE" data-read-scope="{{ baseline_project.key }}"{% endif %}>
@@ -27,12 +37,12 @@
   {% else %}<p>Add a project to run its baseline.</p>{% endif %}
 </section>
 
-<section class="card schedules-card">
+<section class="card schedules-card{% if not head.schedule_enabled %} schedules-off{% endif %}">
   <h2 class="section-title">Feeds</h2>
   <form id="feed-schedules" method="post" action="/settings/schedules">
     <div class="inline">
       <label for="work-hours">Working hours</label>
-      <input id="work-hours" name="work_hours" value="{{ work_hours }}" placeholder="08:00-20:00" maxlength="11" pattern="[0-9]{2}:[0-9]{2}-[0-9]{2}:[0-9]{2}" required>
+      <input id="work-hours" name="work_hours" value="{{ work_hours }}" placeholder="08:00-20:00" maxlength="11" pattern="[0-9]{2}:[0-9]{2}-[0-9]{2}:[0-9]{2}" required{% if not head.schedule_enabled %} disabled{% endif %}>
       <span class="hint">HH:MM-HH:MM · weekdays</span>
     </div>
   </form>
@@ -48,19 +58,19 @@
           <td class="feed-reads" role="cell">{{ reads }}</td>
           <td class="feed-control" role="cell"><span class="feed-label">Schedule</span>
             {% if "every_minutes" in feed.settings %}
-            <input form="feed-schedules" name="feed.{{ name }}.every_minutes" aria-label="{{ label }} interval in minutes" type="number" min="5" max="1440" required value="{{ feed.settings.every_minutes }}"> min
+            <input form="feed-schedules" name="feed.{{ name }}.every_minutes" aria-label="{{ label }} interval in minutes" type="number" min="5" max="1440" required value="{{ feed.settings.every_minutes }}"{% if not head.schedule_enabled %} disabled{% endif %}> min
             {% else %}
-            <input form="feed-schedules" name="feed.{{ name }}.at" aria-label="{{ label }} time" type="time" required value="{{ feed.settings.at }}">
+            <input form="feed-schedules" name="feed.{{ name }}.at" aria-label="{{ label }} time" type="time" required value="{{ feed.settings.at }}"{% if not head.schedule_enabled %} disabled{% endif %}>
             {% endif %}
             {% if name == "prose" %}
             <div class="field">
               <label for="prose-daily-budget">Daily budget (USD)</label>
-              <input id="prose-daily-budget" form="feed-schedules" name="prose_daily_budget_usd" type="number" min="0.01" max="100" step="0.01" required value="{{ prose_daily_budget_usd }}">
+              <input id="prose-daily-budget" form="feed-schedules" name="prose_daily_budget_usd" type="number" min="0.01" max="100" step="0.01" required value="{{ prose_daily_budget_usd }}"{% if not head.schedule_enabled %} disabled{% endif %}>
               {% if prose_limit_reached %}{{ sticker(dict(cls="warn", icon="▲", word="daily limit reached")) }}{% endif %}
             </div>
             {% endif %}
           </td>
-          <td class="feed-control" role="cell"><span class="feed-label">Enabled</span><input form="feed-schedules" class="switch" type="checkbox" name="feed.{{ name }}.enabled" aria-label="Enable {{ label }}" value="1"{% if feed.settings.enabled == "1" %} checked{% endif %}></td>
+          <td class="feed-control" role="cell"><span class="feed-label">Enabled</span><input form="feed-schedules" class="switch" type="checkbox" name="feed.{{ name }}.enabled" aria-label="Enable {{ label }}" value="1"{% if feed.settings.enabled == "1" %} checked{% endif %}{% if not head.schedule_enabled %} disabled{% endif %}></td>
           <td class="feed-last" role="cell">
             {{ progress(active, true) }}
             <div data-read-history{% if active %} hidden{% endif %}>
@@ -83,7 +93,7 @@
       </tbody>
     </table>
   </div>
-  <div class="row-end"><button class="btn primary" type="submit" form="feed-schedules">Save schedules</button></div>
+  <div class="row-end"><button class="btn primary" type="submit" form="feed-schedules"{% if not head.schedule_enabled %} disabled{% endif %}>Save schedules</button></div>
 </section>
 
 <section aria-labelledby="feed-history">

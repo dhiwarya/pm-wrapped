@@ -189,8 +189,46 @@ def test_sidebar_marks_current_page(client):
                  "/people", "/settings/project"):
         sidebar = client.get(path).text.split('id="page-sidebar"', 1)[1].split('</aside>', 1)[0]
         assert re.findall(r'<a href="([^"]*)" aria-current="page">', sidebar) == [path]
-        assert "My work" in sidebar and "PM work" in sidebar
+        my_work, pm_work = sidebar.split('<div class="sec">PM work</div>')
+        assert '<div class="sec">My work</div>' in my_work
+        assert re.findall(r'<a href="([^"]*)"', pm_work) == [
+            "/today", "/timeline", "/graph", "/units", "/people", "/settings/project",
+        ]
         assert 'href="/changes"' not in sidebar and 'href="/runs"' not in sidebar
+
+
+def test_pm_navigation_and_refresh_button(client, conn):
+    for path, crumb in (("/today", "Today"), ("/timeline", "Timeline"), ("/graph", "Graph"), ("/units", "Units"),
+                        ("/people", "People"), ("/changes", "Today / Changes")):
+        page = client.get(path).text
+        assert f'<span class="crumb">PM work / {crumb}</span>' in page
+        assert 'data-reading-label="Refreshing…">↻ Refresh</button>' in page
+        subnav = page.split('aria-label="PM work">', 1)[1].split("</nav>", 1)[0]
+        assert re.findall(r'<a href="([^"]*)"', subnav) == ["/today", "/timeline", "/graph", "/units", "/people"]
+        tabs = page.split('id="phone-tabs"', 1)[1].split("</nav>", 1)[0]
+        assert re.findall(r'</span>([^<]+)</a>', tabs) == ["My work", "Agent", "Today", "Timeline", "PM work"]
+    for path in ("/", "/work/pulls", "/work/issues", "/work/reviews", "/work/agent", "/settings/schedules"):
+        assert "data-pm-refresh" not in client.get(path).text
+    run_id = records.start_run(conn, "HAND", "", False, NOW, feed="TICK")
+    page = client.get("/today").text
+    assert f'data-pm-refresh data-refresh-run="{run_id}"' in page
+    assert 'data-reading-label="Refreshing…" disabled>Refreshing…</button>' in page
+
+
+def test_refresh_post_preserves_project_and_view_and_refuses_a_running_read(client, conn, monkeypatch):
+    hand.create_project(conn, "BETA", "Beta rollout")
+    spawned = []
+    monkeypatch.setattr(client.app.state, "spawn", spawned.append)
+    timeline = "/timeline?view=table&p=BETA"
+    assert 'action="/refresh?p=BETA"' in client.get(timeline).text
+    assert client.post("/refresh?p=BETA").status_code == 403
+    started = post(client, "/refresh?p=BETA", {"back": timeline})
+    assert started.url.path == "/timeline" and dict(started.url.params) == {"view": "table", "p": "BETA", "msg": "Run started."}
+    assert post(client, "/refresh").url.path == "/today"
+    assert "Choose an active project and try again." in post(client, "/refresh?p=MISSING").text
+    records.start_run(conn, "HAND", "BETA", False, NOW, feed="DOCS")
+    assert "A run or onboarding is in progress" in post(client, "/refresh?p=BETA", {"back": timeline}).text
+    assert spawned == [["refresh", "--project", "BETA"], ["refresh"]]
 
 
 def test_project_scope_filters_today(client, conn):
@@ -256,6 +294,7 @@ def test_today_summarizes_the_digest_and_links_to_the_story_and_history(client, 
     assert earlier.status_code == 200 and "PMD digest · 2026-11-23" in earlier.text
     story = client.get("/story/2026-11-24")
     assert story.status_code == 200 and 'class="card slide story-card' in story.text
+    assert "data-pm-refresh" in story.text and "data-pm-refresh" in earlier.text
     assert earlier.headers["content-security-policy"] == story.headers["content-security-policy"] == guard.CSP
 
 
@@ -281,6 +320,13 @@ def test_schedule_form_validates_and_saves_atomically(client, conn):
     form = {"work_hours": "08:30-19:15", "feed.pulls.every_minutes": "5", "feed.issues.every_minutes": "1440",
             "feed.docs.every_minutes": "60", "feed.prose.every_minutes": "120", "feed.health.at": "00:00",
             "feed.digest.at": "23:59", "feed.pulls.enabled": "1"}
+    page = client.get("/settings/schedules").text
+    assert "Read on a schedule" in page and 'class="card schedules-card schedules-off"' in page
+    assert re.search(r'name="feed.docs.every_minutes"[^>]* disabled>', page)
+    assert "Turn on scheduled reads to edit feed schedules." in post(client, "/settings/schedules", form).text
+    on = post(client, "/settings/schedules", {"schedule_toggle": "1", "schedule_enabled": "1"})
+    assert "Scheduled reads are on." in on.text and hand.get_setting(conn, "schedule_enabled") == "1"
+    assert not re.search(r'name="feed.docs.every_minutes"[^>]* disabled>', on.text)
     for key, value, error in (("feed.pulls.every_minutes", "4", "5 to 1440 minutes"),
                               ("feed.issues.every_minutes", "1441", "5 to 1440 minutes"),
                               ("feed.health.at", "24:00", "00:00 to 23:59"),
@@ -294,6 +340,9 @@ def test_schedule_form_validates_and_saves_atomically(client, conn):
     assert "Schedules saved." in result.text and 'value="08:30-19:15"' in result.text
     assert all(hand.get_setting(conn, key) == value for key, value in form.items())
     assert hand.get_setting(conn, "feed.issues.enabled") == "0"
+    off = post(client, "/settings/schedules", {"schedule_toggle": "1"})
+    assert "Scheduled reads are off." in off.text and hand.get_setting(conn, "schedule_enabled") == "0"
+    assert hand.get_setting(conn, "feed.pulls.every_minutes") == "5"
 
 
 def test_schedules_starts_scoped_reads_and_baseline(client, conn, monkeypatch):
@@ -318,23 +367,26 @@ def test_schedules_starts_scoped_reads_and_baseline(client, conn, monkeypatch):
 
 
 def test_freshness_uses_success_and_enabled_failures(client, conn):
+    hand.set_setting(conn, "schedule_enabled", "1")
+
     def finish(feed, result, minutes):
         start = NOW + timedelta(minutes=minutes - 1)
         run_id = records.start_run(conn, "SCHEDULE", "", False, start, feed=feed)
         conn.execute("UPDATE run SET result = ?, ended_at = ? WHERE id = ?",
                      (result, records.stamp(start + timedelta(minutes=1)), run_id))
 
-    finish("DOCS", "OK", 45)
-    finish("PULLS", "OK", 30)
-    assert "Up to date · 09:45" in client.get("/").text
-    finish("DOCS", "FAILED", 50)
+    finish("DOCS", "OK", -15)
+    finish("PULLS", "OK", -30)
+    finish("HEALTH", "FAILED", -24 * 60 - 1)
+    assert "Up to date · 08:45" in client.get("/").text
+    finish("DOCS", "FAILED", -10)
     assert "1 feed failed" in client.get("/").text
-    finish("PULLS", "FAILED", 51)
+    finish("PULLS", "FAILED", -9)
     assert "2 feeds failed" in client.get("/").text
     hand.set_setting(conn, "feed.pulls.enabled", "0")
     assert "1 feed failed" in client.get("/").text
-    finish("DOCS", "OK", 55)
-    assert "Up to date · 09:55" in client.get("/").text
+    finish("DOCS", "OK", -5)
+    assert "Up to date · 08:55" in client.get("/").text
 
 
 def test_not_found_page(client):

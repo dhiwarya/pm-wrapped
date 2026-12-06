@@ -126,7 +126,7 @@ def test_work_overview_matches_needs_you_and_sidebar(client, conn, saved_work):
     assert f'href="{GITHUB}{API}/pull/12"' in text and "Review widget caching" in text
     assert "Agent service not running" in text and f"OFF on {API}, {WEB}" in text
     sidebar = text.split('id="page-sidebar"', 1)[1].split("</aside>", 1)[0]
-    assert sidebar.index('href="/today?p=WIDGET"') < sidebar.index('href="/work/pulls?p=WIDGET"')
+    assert sidebar.index('href="/work/pulls?p=WIDGET"') < sidebar.index('href="/today?p=WIDGET"')
     assert sidebar.index('href="/timeline?p=WIDGET"') < sidebar.index('href="/graph?p=WIDGET"')
     assert all(label in sidebar for label in ("4 open pull requests", "1 open issue", "1 review owed"))
     assert '<span class="chip work"><i aria-hidden="true">⟳</i>agent</span>' in text

@@ -519,7 +519,7 @@ def test_merge_migration_keeps_action_escalation_and_request_history(config, mon
                          status=201)
 
     try:
-        assert db.migrate(conn) == [17, 18]
+        assert db.migrate(conn) == [17, 18, 19]
         assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         assert conn.execute("SELECT action_id FROM escalation").fetchone()[0] == action_id
