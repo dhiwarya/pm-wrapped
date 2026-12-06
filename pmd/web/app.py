@@ -290,6 +290,49 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
         ctx["agent_queue"] = work.agent_queue(conn, now_, data_dir=config.data_dir, project_key=scope["key"] if scope else None)
         return render(request, "work_detail.html", ctx, nav=page, conn=conn, scope_path=f"/work/{page}")
 
+    def chat_item(request, conn, source_key, number):
+        scope = scoped_project(conn, request)
+        item = work.visible_chat(conn, source_key, number, scope["key"] if scope else None)
+        if item is None:
+            raise StarletteHTTPException(status_code=404)
+        return item
+
+    @app.get("/work/pulls/{source_key}/{number:int}/chat.json")
+    def pull_chat_status(request: Request, source_key: str, number: int, conn: sqlite3.Connection = Depends(get_conn)):
+        item = chat_item(request, conn, source_key, number)
+        chat = present.work_chat(conn, item)
+        ctx = {"chat": chat}
+        result = {
+            "step": chat["step"], "pending": chat["pending"], "can_send": chat["can_send"],
+            "html": templates.get_template("_work_chat_messages.html").render(ctx),
+        }
+        rows = work._open_escalations(conn, item["id"])
+        events = {str(event["id"]): event for event in work._events(conn, item["id"])} if rows else {}
+        escalations = present.work_escalations(conn, item, rows, events, artifact_path)
+        result["escalations_html"] = templates.get_template("_work_escalations.html").render(escalations=escalations)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @app.post("/work/pulls/{source_key}/{number:int}/chat")
+    async def send_pull_chat(request: Request, source_key: str, number: int, conn: sqlite3.Connection = Depends(get_conn)):
+        item = chat_item(request, conn, source_key, number)
+        if item["github_state"] != "OPEN":
+            raise StarletteHTTPException(status_code=404)
+
+        def save(form):
+            body = form.get("body", "")
+            if not isinstance(body, str) or not body.strip() or "\x00" in body:
+                raise InputError("Enter a message for the agent.")
+            if len(body) > work.CHAT_MAX_LENGTH:
+                raise InputError(f"Message must be {work.CHAT_MAX_LENGTH:,} characters or fewer.")
+            with db.transaction(conn):
+                fresh = chat_item(request, conn, source_key, number)
+                if fresh["github_state"] != "OPEN":
+                    raise InputError("This pull request is closed.")
+                work.add_chat_message(conn, fresh["id"], "OWNER", body.strip(), at=app.state.now())
+            return "Message sent."
+
+        return await act(request, f"{work.work_href(item)}#work-chat", save)
+
     def artifact_path(action_id, name):
         root = config.data_dir.resolve()
         path = root / "actions" / str(action_id) / name

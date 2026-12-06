@@ -288,6 +288,59 @@ def agent_control(conn, item):
     return state.controls(_controls(conn, item), paused=agent_paused(conn))
 
 
+CHAT_MAX_LENGTH = 20000
+
+
+def chat_available(item, owners):
+    return (item["kind"] == "PR" and item["mode"] in ("ASK", "AUTO")
+            and item["author_raw"].lower() in owners and item["details"].get("active")
+            and not item["details"].get("fork"))
+
+
+def visible_chat(conn, source_key, number, project_key):
+    items = _detail_items(conn, source_key, "PR", number, project_key)
+    if len(items) != 1:
+        return None
+    item = items[0]
+    return item if chat_available(dict(item, mode=item["agent_mode"]), owner_logins(conn, item["project_id"])[0]) else None
+
+
+def add_chat_message(conn, item_id, role, body, *, action_id=None, at=None):
+    return conn.execute("""
+        INSERT INTO work_chat(work_item_id, role, body, action_id, at) VALUES (?, ?, ?, ?, ?) RETURNING id
+    """, (item_id, role, body, action_id, stamp(at))).fetchone()[0]
+
+
+def pending_chat(conn, item_id):
+    # A reply may be inserted after several owner messages have been queued.
+    return conn.execute("""
+        SELECT * FROM work_chat WHERE work_item_id = ? AND role = 'OWNER' AND action_id IS NULL ORDER BY id LIMIT 1
+    """, (item_id,)).fetchone()
+
+
+def chat_messages(conn, item_id):
+    return conn.execute("""
+        SELECT m.*, a.pushed_sha FROM work_chat m LEFT JOIN agent_action a ON a.id = m.action_id
+        WHERE m.work_item_id = ? ORDER BY m.id
+    """, (item_id,))
+
+
+def chat_step(conn, item_id):
+    row = conn.execute("""
+        SELECT a.step FROM agent_action a WHERE a.work_item_id = ? AND a.kind = 'CHAT' AND a.result IS NULL
+        ORDER BY a.id DESC LIMIT 1
+    """, (item_id,)).fetchone()
+    return row["step"] if row else ""
+
+
+def chat_approval_pending(conn, item_id):
+    return conn.execute("""
+        SELECT 1 FROM escalation e JOIN escalation_answer r ON r.escalation_id = e.id
+        JOIN agent_action a ON a.id = e.action_id
+        WHERE e.work_item_id = ? AND e.state = 'OPEN' AND e.kind = 'APPROVE_PUSH' AND a.kind = 'CHAT'
+    """, (item_id,)).fetchone() is not None
+
+
 def agent_events(conn, item):
     # Trust can change between polling and delivery. Use the current hand data.
     trusted = trusted_logins(conn, item["project_id"], item["source_id"])
@@ -657,9 +710,13 @@ def needs_you(conn, project_key=None, *, snapshot_id=None):
     return {"items": rows, "count": len(rows), "reason": _scope_reason(conn, project_key)}
 
 
+def _detail_items(conn, source_key, kind, number, project_key):
+    return [item for item in _items(conn, project_key)
+            if (item["source_key"], item["kind"], item["number"]) == (source_key, kind.upper(), number)]
+
+
 def work_item_detail(conn, source_key, kind, number, *, project_key=None):
-    candidates = [item for item in _items(conn, project_key)
-                  if (item["source_key"], item["kind"], item["number"]) == (source_key, kind.upper(), number)]
+    candidates = _detail_items(conn, source_key, kind, number, project_key)
     if len(candidates) != 1:
         reason = _scope_reason(conn, project_key)
         return {"item": None, "reason": reason or ("Choose a source unique to one project." if candidates else "Work item not found.")}

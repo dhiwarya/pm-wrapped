@@ -885,6 +885,28 @@ def work_escalation(conn, row, events, item, trusted, artifact):
                 inputs=inputs, head_short=context.get("head_sha", "")[:7])
 
 
+def work_chat(conn, item):
+    can_send = item["github_state"] == "OPEN"
+    step = work.chat_step(conn, item["id"]) if can_send else ""
+    return {
+        "can_send": can_send,
+        "step": step,
+        "pending": can_send and bool(step or work.pending_chat(conn, item["id"]) or work.chat_approval_pending(conn, item["id"])),
+        "messages": [
+            dict(row, html=digest_inline(row["body"]),
+                 commit_url=(f"https://github.com/{item['repository']}/commit/{url_quote(row['pushed_sha'], safe='')}"
+                             if row["role"] == "AGENT" and row["pushed_sha"] else ""))
+            for row in work.chat_messages(conn, item["id"])
+        ],
+    }
+
+
+def work_escalations(conn, item, rows, events, artifact):
+    trusted = (work.trusted_logins(conn, item["project_id"], item["source_id"])
+               if any(row["rule"] == "R-W6 case 4" for row in rows) else set())
+    return [work_escalation(conn, row, events, item, trusted, artifact) for row in rows]
+
+
 def work_detail(conn, now, detail, artifact):
     item = work_rows(conn, now, [detail["item"]])[0]
     sources = {row["id"]: row["github_repo"] for row in conn.execute("SELECT id, github_repo FROM source")}
@@ -940,12 +962,11 @@ def work_detail(conn, now, detail, artifact):
                              doubt_links=doubt_links[action["id"]]))
     activity.sort(key=lambda entry: (datetime.fromisoformat(entry["at"]), entry["id"]), reverse=True)
     events = {str(event["id"]): event for event in detail["events"]}
-    escalation_rows = detail["open_escalations"]
-    trusted = (work.trusted_logins(conn, item["project_id"], item["source_id"])
-               if any(row["rule"] == "R-W6 case 4" for row in escalation_rows) else set())
-    escalations = [work_escalation(conn, row, events, item, trusted, artifact) for row in escalation_rows]
+    escalations = work_escalations(conn, item, detail["open_escalations"], events, artifact)
+    owners, _ = work.owner_logins(conn, item["project_id"])
+    chat = work_chat(conn, item) if work.chat_available(dict(item, mode=item["agent_mode"]), owners) else None
     return {"item": item, "links": links, "activity": activity, "escalations": escalations, "closing_url": closing_url,
-            "item_control": control,
+            "item_control": control, "chat": chat,
             "agent_next_step": queue.pr_next_step(conn, item["id"], now.astimezone(tz)) if item["kind"] == "PR" else ""}
 
 

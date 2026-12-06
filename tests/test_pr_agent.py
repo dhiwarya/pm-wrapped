@@ -496,7 +496,7 @@ def test_delete_only_an_eligible_merged_head(agent, case, monkeypatch):
 
 def test_merge_migration_keeps_action_escalation_and_request_history(config, monkeypatch):
     migrations = list(db.resources.files("pmd.data.migrations").iterdir())
-    earlier = [path for path in migrations if not path.name.startswith("0017_")]
+    earlier = [path for path in migrations if path.name[:4] < "0017"]
     with monkeypatch.context() as patch:
         patch.setattr(db.resources, "files", lambda _: SimpleNamespace(iterdir=lambda: earlier))
         conn = db.open_store(config.db_path)
@@ -520,7 +520,7 @@ def test_merge_migration_keeps_action_escalation_and_request_history(config, mon
                          status=201)
 
     try:
-        assert db.migrate(conn) == [17]
+        assert db.migrate(conn) == [17, 18]
         assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         assert conn.execute("SELECT action_id FROM escalation").fetchone()[0] == action_id
@@ -644,6 +644,167 @@ def unchanged_pr_tree(agent, monkeypatch):
     monkeypatch.setattr(WorkTree, "credential_diff", lambda self, **kw: b"")
     monkeypatch.setattr(WorkTree, "unmodified_merge_paths", lambda self, entries: set())
     monkeypatch.setattr(WorkTree, "head", lambda self: agent.current_head())
+
+
+def test_chat_answers_queued_messages_before_escalations_and_ignores_attempt_limit(agent, unchanged_pr_tree):
+    agent.review(actor="fixture-outsider")
+    agent.conn.execute("""
+        INSERT INTO agent_action(work_item_id, kind, started_at, result, model_asked)
+        VALUES (?, 'APPLY_INPUT', ?, 'FAILED', 1), (?, 'APPLY_INPUT', ?, 'FAILED', 1)
+    """, (agent.item_id, STAMP, agent.item_id, STAMP))
+    tick = loop.WorkTick(agent.conn, agent.config, None, NOW, agent.factory)
+    tick.escalate(work.agent_item(agent.conn, agent.item_id), agent.action()["id"], "QUESTION", "Which label?")
+    card_id = agent.escalation()["id"]
+    agent.answer("I'll answer myself")
+    work.add_chat_message(agent.conn, agent.item_id, "OWNER", "What changed?")
+    original = agent.current_head()
+    seen = []
+
+    def model(task, inputs, **kwargs):
+        assert "Answer the owner's latest message." in task
+        seen.append(inputs)
+        if len(seen) == 1:
+            work.add_chat_message(agent.conn, agent.item_id, "OWNER", "Why was it changed?")
+        return cli.CliResult(dict(report(outcome="NO_CHANGE").data, reply=f"Example answer {len(seen)}"))
+
+    candidate, = queue.candidates(agent.conn, NOW)
+    assert candidate.kind == "CHAT" and candidate.take_slot and candidate.priority < decide.ORDER["ANSWER"]
+    agent.tick(model)
+    assert queue.candidates(agent.conn, NOW)[0].kind == "CHAT"
+    agent.tick(model)
+    agent.tick(model_that_must_not_run)
+    assert [data["latest_owner_message"] for data in seen] == ["What changed?", "Why was it changed?"]
+    assert seen[0]["title"] == agent.pr["title"] and seen[0]["description"] == agent.pr["body"]
+    assert seen[0]["events"][0]["author"] == "fixture-outsider"
+    assert seen[0]["escalations"] == ["Which label?"]
+    assert [action["kind"] for action in seen[1]["recent_actions"]][:1] == ["CHAT"]
+    assert {message["body"] for message in seen[1]["conversation"]} == {
+        "What changed?", "Why was it changed?", "Example answer 1",
+    }
+    assert [tuple(row) for row in agent.conn.execute(
+        "SELECT role, body FROM work_chat ORDER BY id"
+    )] == [("OWNER", "What changed?"), ("OWNER", "Why was it changed?"),
+           ("AGENT", "Example answer 1"), ("AGENT", "Example answer 2")]
+    assert agent.conn.execute("SELECT state FROM escalation WHERE id = ?", (card_id,)).fetchone()[0] == "ANSWERED"
+    assert agent.action()["result"] == "NO_CHANGE"
+    assert tick.attempts(work.agent_item(agent.conn, agent.item_id), "CHAT") == 0
+    assert agent.current_head() == original and agent.writes == []
+
+
+@pytest.mark.parametrize("hold", ["paused", "off", "budget"])
+def test_chat_stays_queued_when_held(agent, hold):
+    work.add_chat_message(agent.conn, agent.item_id, "OWNER", "Describe the fixture.")
+    if hold == "off":
+        agent.mode("OFF")
+    elif hold == "paused":
+        hand.control_work(agent.conn, work.agent_item(agent.conn, agent.item_id), "PAUSED", at=NOW)
+    else:
+        hand.set_setting(agent.conn, "agent_provider", "claude")
+        hand.set_setting(agent.conn, "agent_action_budget_usd", "0")
+    assert not any(c.take_slot for c in queue.candidates(agent.conn, NOW))
+    agent.tick(model_that_must_not_run)
+    assert work.pending_chat(agent.conn, agent.item_id)["body"] == "Describe the fixture."
+
+
+@pytest.mark.parametrize(("mode", "case", "expected"), [
+    ("AUTO", "oversized", "PUSHED"),
+    ("AUTO", "protected", "ESCALATED"),
+    ("AUTO", "credential", "ESCALATED"),
+    ("AUTO", "check", "FAILED"),
+    ("ASK", "oversized", "PREPARED"),
+])
+def test_chat_change_uses_validation_and_delivery(agent, monkeypatch, mode, case, expected):
+    agent.mode(mode)
+    original = agent.current_head()
+    changed = "ci/fixture.py" if case == "protected" else "outside-pr.txt"
+    changes = {changed: 201}
+    diff = b"fixture diff\n"
+    calls = []
+    work.add_chat_message(agent.conn, agent.item_id, "OWNER", "Make the fixture clearer.")
+    if mode == "ASK":
+        # A second chat can run without replacing the checked commit and approval card.
+        work.add_chat_message(agent.conn, agent.item_id, "OWNER", "Update the other example too.")
+    if case == "check":
+        agent.conn.execute("UPDATE source_agent SET check_command = 'exit 1', check_network = 1 WHERE source_id = ?",
+                           (agent.sid,))
+
+    def commit(tree, action_id, summary, urls):
+        assert summary == "Address the pull request" and urls == [PR_URL]
+        calls.append(("commit", action_id))
+        return f"{action_id:040x}"
+
+    def push(tree, conn, gh, action_id, start, end, *, authorize, approval_id):
+        assert authorize()["mode"] == mode
+        assert tree.item["chat_action_id"] == action_id and start == original
+        assert bool(approval_id) == (mode == "ASK")
+        calls.append(("push", action_id))
+        agent.sha = end
+
+    for name, method in {
+        "prepare": lambda self: None,
+        "pr_diff": lambda self: "PR diff",
+        "changed_paths": lambda self: {changed},
+        "markers": lambda self, paths: [],
+        "staged_paths": lambda self: set(),
+        "merge_parent": lambda self, end=None: None,
+        "first_parent": lambda self, end: original,
+        "stage": lambda self: None,
+        "conflicts": lambda self: set(),
+        "diff": lambda self, end=None: (changes, diff),
+        "credential_diff": lambda self, end=None, paths=None: (
+            b"diff --git a/item.txt b/item.txt\n+++ b/item.txt\n@@ -0,0 +1 @@\n+" + b"sk-" + b"y" * 32
+            if case == "credential" else b""
+        ),
+        "unmodified_merge_paths": lambda self, entries: set(),
+        "head": lambda self: original,
+        "commit": commit,
+        "push": push,
+    }.items():
+        monkeypatch.setattr(WorkTree, name, method)
+    if case == "check":
+        monkeypatch.setattr(checks, "check", lambda tree, item: (False, b"Fixture check exited with 1.\n", ""))
+
+    def model(task, inputs, **kwargs):
+        assert inputs["diff"] == "PR diff"
+        return cli.CliResult(dict(report().data, reply="I clarified the example."))
+
+    agent.tick(model)
+    if mode == "ASK":
+        agent.tick(model)
+    action = agent.action()
+    assert action["kind"] == "CHAT" and action["result"] == expected
+    message = list(work.chat_messages(agent.conn, agent.item_id))[-1]
+    if case == "protected":
+        assert "Changed protected paths" in message["body"]
+        assert agent.escalation()["rule"] == "R-W6 case 2" and not calls
+    elif case == "credential":
+        assert "looks like a credential in item.txt:1" in message["body"]
+        assert agent.escalation()["rule"] == "Credential scan" and not calls
+    elif case == "check":
+        assert "The source check command failed" in message["body"]
+        assert not work._open_escalations(agent.conn, agent.item_id) and not calls
+    elif mode == "ASK":
+        assert "waiting for approval on the card above" in message["body"]
+        cards = work._open_escalations(agent.conn, agent.item_id)
+        assert [card["kind"] for card in cards] == ["APPROVE_PUSH", "APPROVE_PUSH"]
+        assert calls == [("commit", card["action_id"]) for card in cards]
+        agent.answer("Push")
+        agent.tick(model_that_must_not_run)
+        assert calls[-1] == ("push", action["id"])
+        message = list(work.chat_messages(agent.conn, agent.item_id))[-1]
+        assert message["pushed_sha"] == agent.current_head() and message["body"] == "I clarified the example."
+    else:
+        assert calls == [("commit", action["id"]), ("push", action["id"])]
+        assert message["pushed_sha"] == agent.current_head() and message["body"] == "I clarified the example."
+    assert agent.writes == []
+
+
+def test_chat_model_error_is_a_failed_answer(agent, unchanged_pr_tree):
+    work.add_chat_message(agent.conn, agent.item_id, "OWNER", "Explain the change.")
+    agent.tick(lambda *args, **kwargs: cli.CliResult(None, error="The example model timed out."))
+    assert agent.action()["result"] == "FAILED"
+    assert list(work.chat_messages(agent.conn, agent.item_id))[-1]["body"] == "The example model timed out."
+    assert not work._open_escalations(agent.conn, agent.item_id) and agent.writes == []
 
 
 @pytest.mark.parametrize(("retry_post", "line"), ((False, True), (True, True), (False, False)))
@@ -1644,6 +1805,62 @@ def test_agent_queue_and_tick_share_order_and_observed_gate(agent, monkeypatch):
     tick.run({(agent.sid, 12): agent.payload()})
     issue.run(tick, {(agent.sid, 14): raw_issue})
     assert acted == [*expected[:2], expected[1], expected[2]]
+
+
+def test_tick_defers_a_pr_when_refresh_makes_no_progress(agent, monkeypatch):
+    work.add_chat_message(agent.conn, agent.item_id, "OWNER", "Explain the fixture.")
+    item = work.agent_item(agent.conn, agent.item_id)
+    other = work.upsert_item(agent.conn, dict(item, number=13, merge_state="CONFLICT"))
+    tick = loop.WorkTick(agent.conn, agent.config, None, NOW, agent.factory, cycle=loop.WorkCycle(remaining=1))
+    refreshed, acted = [], []
+
+    def before_action(item):
+        refreshed.append(item["id"])
+        assert len(refreshed) <= 3
+        return item["id"] == other
+
+    monkeypatch.setattr(tick, "act", lambda item, payload, kind, events: acted.append((item["id"], kind)))
+    tick.run({(agent.sid, 12): agent.payload(), (agent.sid, 13): agent.payload()}, before_action=before_action)
+    assert refreshed == [agent.item_id, agent.item_id, other]
+    assert acted == [(other, "RESOLVE_CONFLICT")]
+    assert work.pending_chat(agent.conn, agent.item_id)
+
+
+def test_tick_returns_busy_when_the_service_holds_the_work_lock(agent, monkeypatch):
+    hand.set_setting(agent.conn, "agent_service_seen_at", STAMP)
+    lock = loop.exclusive
+
+    def nonblocking_lock(path, what, *, wait=False):
+        assert not wait
+        return lock(path, what)
+
+    monkeypatch.setattr(loop, "exclusive", nonblocking_lock)
+    with lock(agent.config.data_dir / "work.lock", "agent service"):
+        result = loop.run_tick(agent.conn, agent.config, None, now=NOW, observed={}, github_factory=agent.factory)
+    assert result == "A work tick is in progress."
+
+
+def test_conflict_tick_returns_after_a_protected_path_escalation(agent, unchanged_pr_tree, monkeypatch):
+    agent.pr.update(mergeable=False, mergeable_state="dirty")
+    agent.observe()
+    checked_paths = {"item.txt", "CLAUDE.md"}
+    monkeypatch.setattr(WorkTree, "merge", lambda self: ({"item.txt"}, {}))
+    monkeypatch.setattr(WorkTree, "merge_entries", lambda self: set())
+    monkeypatch.setattr(WorkTree, "merge_parent", lambda self, end=None: "base")
+    monkeypatch.setattr(WorkTree, "changed_paths", lambda self, start=None: checked_paths)
+    calls = []
+
+    def model(task, inputs, **kwargs):
+        calls.append(inputs["conflicts"])
+        return report(conflicts=[{"path": "item.txt", "resolution": "BOTH", "why": "Keep both changes"}])
+
+    agent.tick(model)
+    assert calls == [["item.txt"]]
+    assert agent.action()["result"] == "ESCALATED"
+    assert agent.escalation()["rule"] == "R-W6 case 2"
+    assert agent.escalation()["question"] == "Changed protected paths: CLAUDE.md"
+    agent.tick(model_that_must_not_run)
+    assert agent.conn.execute("SELECT count(*) FROM agent_action").fetchone()[0] == 1
 
 
 def test_agent_queue_page_detail_and_live_activity(agent, client):

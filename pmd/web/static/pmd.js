@@ -541,11 +541,43 @@
     if (!document.hidden) activityTimer = setTimeout(pollActivity, delay);
   }
 
-  function updateAgentFragment(element, html) {
+  function updateAgentFragment(element, html, options) {
     if (!element?.isConnected || typeof html !== "string") return;
     const template = document.createElement("template");
     template.innerHTML = html.trim();
-    if (template.content.firstElementChild) window.morphdom(element, template.content.firstElementChild);
+    if (template.content.firstElementChild) window.morphdom(element, template.content.firstElementChild, options);
+  }
+
+  let chatTimer;
+  let chatPolling = false;
+
+  function scheduleChat() {
+    clearTimeout(chatTimer);
+    if (!document.hidden && !chatPolling && document.querySelector("[data-chat-pending]"))
+      chatTimer = setTimeout(pollChat, 3000);
+  }
+
+  async function pollChat() {
+    const card = document.getElementById("work-chat");
+    if (!card || document.hidden) return;
+    chatPolling = true;
+    try {
+      const response = await fetch(card.dataset.chatUrl, {cache: "no-store", signal: AbortSignal.timeout(8000)});
+      const messages = card.querySelector("#work-chat-messages");
+      if (response.status === 404) messages.removeAttribute("data-chat-pending");
+      if (!response.ok) return;
+      const data = await response.json();
+      if (!data.can_send) card.querySelector("form")?.remove();
+      updateAgentFragment(messages, data.html);
+      updateAgentFragment(document.getElementById("work-escalations"), data.escalations_html, {
+        onBeforeElUpdated: (from, to) => !from.isEqualNode(to)
+      });
+    } catch {
+      // Keep the last visible conversation while the connection recovers.
+    } finally {
+      chatPolling = false;
+      scheduleChat();
+    }
   }
 
   async function pollActivity() {
@@ -651,6 +683,7 @@
       activityRequest = null;
     }
     scheduleActivity(0);
+    scheduleChat();
   });
   window.addEventListener("focus", () => scheduleActivity(0));
   document.addEventListener("click", event => {
@@ -660,6 +693,7 @@
     }
   });
   scheduleActivity(0);
+  scheduleChat();
 
   document.addEventListener("submit", async function (event) {
     const form = event.target;

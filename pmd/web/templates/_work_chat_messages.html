@@ -1,0 +1,18 @@
+<div id="work-chat-messages"{% if chat.pending %} data-chat-pending{% endif %}>
+  {% if chat.messages %}
+  <ol class="group hist">
+    {% for message in chat.messages %}
+    <li class="row" id="chat-message-{{ message.id }}">
+      <div>
+        <b>{{ "You" if message.role == "OWNER" else "Agent" }}</b>
+        <div class="work-event-text">{{ message.html|safe }}</div>
+        {% if message.commit_url %}<a class="src" href="{{ message.commit_url }}">Commit {{ message.pushed_sha[:7] }}</a>{% endif %}
+      </div>
+    </li>
+    {% endfor %}
+  </ol>
+  {% endif %}
+  <p class="hint" role="status"{% if not chat.pending %} hidden{% endif %}>
+    {% if chat.step %}The agent is working: {{ chat.step }}{% elif chat.pending %}Waiting for the agent{% endif %}
+  </p>
+</div>

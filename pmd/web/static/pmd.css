@@ -620,6 +620,7 @@ dialog::backdrop { background: #0006; }
 .hist .when, .run .when { color: var(--ink-2); font-size: 13px; font-weight: 600; }
 .hist .row .row { padding: 0; }
 .work-event-text, .digest-paragraph { white-space: pre-line; }
+#work-chat .work-event-text { overflow-wrap: anywhere; white-space: pre-wrap; }
 .esc-ctx, .change-group pre, .quote { padding: 10px 12px; border-radius: 10px; background: var(--fill); }
 .quote { margin: 8px 0; }
 .esc { overflow-wrap: break-word; }

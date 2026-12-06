@@ -5,7 +5,7 @@ import math
 import re
 import sqlite3
 import time
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -18,11 +18,11 @@ from ..run.lock import Busy, exclusive
 from ..sources.git import GitError, SECRET_NAME
 from ..sources.github import GitHubError, GitHubNotFound, GitHubRateLimit, login, owner_pull, read_token
 from . import decide, queue, state
-from .actions import checks, conflict, review
+from .actions import chat, checks, conflict, review
 from .tree import BranchRefused, HeadMoved, WorkTree
 from .writer import GitHubWriter, PostError, WriteRefused, write_item, write_token_available
 
-ACTION_MODULE = {"RESOLVE_CONFLICT": conflict, "APPLY_INPUT": review, "FIX_CHECKS": checks}
+ACTION_MODULE = {"RESOLVE_CONFLICT": conflict, "APPLY_INPUT": review, "FIX_CHECKS": checks, "CHAT": chat}
 EDIT_ANSWER = {"do it this way", "change it", "try again with"}
 SELF_ANSWER = {"i'll do it myself", "i'll answer myself"}
 OPTIONS = {
@@ -156,23 +156,60 @@ class WorkTick:
         with (self.folder(action_id) / "action.log").open("a", encoding="utf-8") as log:
             log.write(_safe_text(message) + "\n")
 
-    def finish(self, action_id, result, summary, *, check_result=None):
-        self.conn.execute("""
-            UPDATE agent_action SET result = ?, summary = ?, ended_at = ?,
-              check_result = coalesce(?, check_result) WHERE id = ?
-        """, (result, _safe_text(summary), work.stamp(), check_result, action_id))
+    def finish(self, action_id, result, summary, *, check_result=None, chat_body=None):
+        action = self.conn.execute("""
+            SELECT id, work_item_id, prepared_sha FROM agent_action WHERE id = ? AND kind = 'CHAT'
+        """, (action_id,)).fetchone()
+        with transaction(self.conn) if action else nullcontext():
+            self.conn.execute("""
+                UPDATE agent_action SET result = ?, summary = ?, ended_at = ?,
+                  check_result = coalesce(?, check_result) WHERE id = ?
+            """, (result, _safe_text(summary), work.stamp(), check_result, action_id))
+            if action:
+                if action["prepared_sha"] and result in ("FAILED", "ABANDONED", "ESCALATED"):
+                    self.chat_reply(action, self.checked_chat_reply(action_id), status=summary, update=True)
+                else:
+                    self.chat_reply(action, chat_body or summary)
         self.note(action_id, f"{result} {summary}")
+
+    def checked_chat_reply(self, action_id):
+        try:
+            path = self.folder(action_id) / "output" / "checked.json"
+            return json.loads(path.read_text()).get("reply", "")
+        except (OSError, ValueError):
+            return ""
+
+    def chat_reply(self, action, body, *, status="", update=False):
+        body = _safe_text(body).replace("\x00", "").strip()
+        status = _safe_text(status).replace("\x00", "").strip()[:work.CHAT_MAX_LENGTH]
+        if body and status:
+            body = f"{body[:max(0, work.CHAT_MAX_LENGTH - len(status) - 2)]}\n\n{status}".strip()
+        body = (body or status)[:work.CHAT_MAX_LENGTH].rstrip()
+        body = body or "The action ended without a message."
+        existing = self.conn.execute("""
+            SELECT id FROM work_chat WHERE work_item_id = ? AND action_id = ? AND role = 'AGENT'
+        """, (action["work_item_id"], action["id"])).fetchone()
+        if not existing:
+            work.add_chat_message(self.conn, action["work_item_id"], "AGENT", body, action_id=action["id"])
+        elif update:
+            self.conn.execute("UPDATE work_chat SET body = ? WHERE id = ?", (body, existing["id"]))
 
     def escalate(self, item, action_id, kind, question, *, rule="", context=None, prepared="", choices=(), recommended=0):
         details = {"head_sha": item["head_sha"], **(context or {})}
         options = list(dict.fromkeys([*choices, *OPTIONS[kind]]))
         if choices:
             recommended = options.index(choices[recommended])
-        answer = self.conn.execute("SELECT answers_escalation_id FROM agent_action WHERE id = ?", (action_id,)).fetchone()
-        if answer and answer[0]:
-            self._close({"id": answer[0]})
-        row = self.conn.execute("SELECT * FROM escalation WHERE work_item_id = ? AND kind = ? AND state = 'OPEN'",
-                                (item["id"], kind)).fetchone()
+        action = self._action_row(action_id)
+        if action and action["answers_escalation_id"]:
+            self._close({"id": action["answers_escalation_id"]})
+        chat_push = kind == "APPROVE_PUSH" and action and action["kind"] == "CHAT"
+        if chat_push:
+            details["chat"] = 1
+        row = self.conn.execute("""
+            SELECT * FROM escalation WHERE work_item_id = ? AND kind = ? AND state = 'OPEN'
+              AND (kind <> 'APPROVE_PUSH' OR (
+                  CASE WHEN json_extract(context, '$.chat') = 1 THEN action_id = ? ELSE ? END))
+        """, (item["id"], kind, action_id if chat_push else None, not chat_push)).fetchone()
         if row:
             prior = json.loads(row["context"])
             cases = [*prior.get("cases", []), {"question": _safe_text(question), "rule": rule, **details}]
@@ -204,9 +241,11 @@ class WorkTick:
             outcome = "Nothing was pushed." if prepared else "Nothing was committed."
             reason = f"The change contains something that looks like a credential in {path}:{line}. {outcome}"
             (self.folder(action_id) / "diff.patch").write_bytes(b"")
-            self.finish(action_id, "ESCALATED", reason)
-            event_ids = json.loads(self._action_row(action_id)["answers_event_ids"])
-            self.escalate(item, action_id, "RULE", reason, rule="Credential scan", context={"event_ids": event_ids})
+            action = self._action_row(action_id)
+            event_ids = json.loads(action["answers_event_ids"])
+            with transaction(self.conn) if action["kind"] == "CHAT" else nullcontext():
+                self.finish(action_id, "ESCALATED", reason)
+                self.escalate(item, action_id, "RULE", reason, rule="Credential scan", context={"event_ids": event_ids})
             return True
         return False
 
@@ -224,22 +263,27 @@ class WorkTick:
     def run(self, observed, *, before_action=None, handed_off=None):
         self._recover(observed)
         skipped = set()
-        while self.cycle.remaining > 0:
+        refreshed = set()
+        deferred = set()
+        while self.cycle.remaining > 0 and time.monotonic() < self.deadline:
             payloads = {item["id"]: payload for item, payload in self.observed_items(observed)}
             for candidate in queue.candidates(self.conn, self.now, item_ids=payloads):
                 if not candidate.take_slot:
                     continue
                 item, kind = candidate.item, candidate.kind
-                if (item["id"], kind) in skipped:
+                if item["id"] in deferred or (item["id"], kind) in skipped:
                     continue
                 control = work.agent_control(self.conn, item)
                 if control["paused"] or control["owner_takes"]:
                     continue
-                if handed_off is not None and handed_off():
+                if time.monotonic() >= self.deadline or (handed_off is not None and handed_off()):
                     return
                 if before_action is not None and not before_action(item):
-                    # The read may remove this candidate or change its priority.
-                    # Select again using the updated observations and work items.
+                    # Re-select using the refreshed observations. A second refusal
+                    # defers the PR to the next cycle without spending an action slot.
+                    if item["id"] in refreshed:
+                        deferred.add(item["id"])
+                    refreshed.add(item["id"])
                     break
                 if not self.take_slot():
                     return
@@ -247,6 +291,8 @@ class WorkTick:
                     self.answer(item, payloads[item["id"]], candidate.events, candidate.record)
                 elif kind == "SEND_REPLY":
                     self.retry_replies(item, candidate.record)
+                elif kind == "CHAT":
+                    self.act(item, payloads[item["id"]], kind, candidate.events, message=candidate.record)
                 elif kind in decide.GITHUB_ACTIONS:
                     if not self.act_on_github(item, payloads[item["id"]], kind):
                         skipped.add((item["id"], kind))
@@ -280,8 +326,17 @@ class WorkTick:
                     if item := work.agent_item(self.conn, action["work_item_id"]):
                         self.rerequest_review(item, action, payload["pr"])
                 self.pushed(action, pushed_sha)
+            elif (action["kind"] == "CHAT" and action["prepared_sha"] and action["step"] == "Pushing"
+                  and head == action["start_sha"] and self.conn.execute("""
+                      SELECT 1 FROM escalation e JOIN escalation_answer r ON r.escalation_id = e.id
+                      WHERE e.action_id = ? AND e.kind = 'APPROVE_PUSH' AND e.state = 'OPEN'
+                  """, (action["id"],)).fetchone()):
+                self.finish(action["id"], "PREPARED", action["summary"])
             else:
                 self.finish(action["id"], "FAILED", "The previous action ended before recording a result.")
+            if action["kind"] == "CHAT":
+                if item := work.agent_item(self.conn, action["work_item_id"], include_off=True):
+                    self._remove_finished_chat_tree(item, self._action_row(action["id"]))
 
     def recover_github_action(self, action, pr):
         status = self.conn.execute("""
@@ -360,9 +415,12 @@ class WorkTick:
                 self.note(action_id, f"Branch kept: {exc}")
         return True
 
-    def act(self, item, payload, kind, events, *, answer=None, owner_text=""):
+    def act(self, item, payload, kind, events, *, answer=None, owner_text="", message=None):
         selection = work.agent_model(self.conn)
-        action_id = self.action(item, kind, events, answer, selection=selection)
+        with transaction(self.conn) if message else nullcontext():
+            action_id = self.action(item, kind, events, answer, selection=selection)
+            if message:
+                self.conn.execute("UPDATE work_chat SET action_id = ? WHERE id = ?", (action_id, message["id"]))
         self.start_artifacts(action_id)
         work.refresh_pr_turn(self.conn, item, at=self.at, mode=item["mode"])
         self.note(action_id, f"{kind} at {item['head_sha']}")
@@ -380,21 +438,38 @@ class WorkTick:
                     "event_ids": [e["id"] for e in events], "input_urls": [e["url"] for e in events],
                 })
                 return
-            if self._stacked(item):
+            if kind != "CHAT" and self._stacked(item):
                 self.finish(action_id, "NO_CHANGE", "Waiting for the lower PR to resolve its conflict.", check_result="NOT_STARTED")
                 return
             write_item(self.conn, item["id"])
             attempt = Attempt(self, action_id, item, events, kind, selection=selection)
-            attempt.run(payload, owner_text, answer)
+            attempt.run(payload, owner_text, answer, message=message)
         except HeadMoved as exc:
             self.finish(action_id, "ABANDONED", str(exc))
         except BranchRefused as exc:
-            self.finish(action_id, "ESCALATED", str(exc))
-            self.escalate(item, action_id, "RULE", str(exc), rule="R-W3")
+            with transaction(self.conn) if kind == "CHAT" else nullcontext():
+                self.finish(action_id, "ESCALATED", str(exc))
+                self.escalate(item, action_id, "RULE", str(exc), rule="R-W3")
         except (GitError, GitHubError, OSError, WriteRefused, ValueError) as exc:
             self.finish(action_id, "FAILED", str(exc))
             if kind == "FIX_CHECKS" and self.attempts(item, kind) >= self.attempt_limit():
                 self.escalate(item, action_id, "CHECKS", "The attempts did not fix the checks.", rule="R-W8")
+        finally:
+            if kind == "CHAT":
+                self._remove_finished_chat_tree(item, self._action_row(action_id))
+
+    def _action_tree(self, item, action_id, kind, *, deadline):
+        if kind == "CHAT":
+            item = dict(item, chat_action_id=action_id)
+        return self.tree_factory(self.config, item, deadline=deadline)
+
+    def _remove_finished_chat_tree(self, item, action):
+        if action["result"] in (None, "PREPARED"):
+            return
+        try:
+            self._action_tree(item, action["id"], "CHAT", deadline=self.deadline).remove()
+        except (GitError, OSError) as exc:
+            self.note(action["id"], f"Work tree cleanup pending: {exc}")
 
     def _action_row(self, action_id):
         row = self.conn.execute("SELECT * FROM agent_action WHERE id = ?", (action_id,)).fetchone()
@@ -415,7 +490,10 @@ class WorkTick:
                 else:
                     self._answer_push(item, action, escalation)
             elif choice == "drop it" and kind == "APPROVE_PUSH" and action:
-                self.tree_factory(self.config, item).remove()
+                if action["kind"] == "CHAT":
+                    self._action_tree(item, action["id"], "CHAT", deadline=self.deadline).remove()
+                else:
+                    self.tree_factory(self.config, item).remove()
                 self.finish(action["id"], "ABANDONED", "The owner dropped the prepared change.")
                 self._close(escalation)
             elif choice in {"send", "send the drafted answer"} and kind == "QUESTION":
@@ -427,6 +505,8 @@ class WorkTick:
             ):
                 if action["result"] == "PREPARED":
                     self.finish(action["id"], "ABANDONED", "The owner requested a revision.")
+                    if action["kind"] == "CHAT":
+                        self._remove_finished_chat_tree(item, self._action_row(action["id"]))
                 prior_ids = set(json.loads(action["answers_event_ids"]))
                 trusted = [event for event in events if event["trusted"] and event["id"] in prior_ids]
                 if escalation["rule"] == "R-W6 case 4":
@@ -466,8 +546,10 @@ class WorkTick:
         if action["start_sha"] != item["head_sha"] or action["branch"] != item["head"]:
             self.finish(action["id"], "ABANDONED", "The remote PR head moved before approval.")
             self._close(escalation)
+            if action["kind"] == "CHAT":
+                self._remove_finished_chat_tree(item, self._action_row(action["id"]))
             return
-        tree = self.tree_factory(self.config, item, deadline=self.deadline)
+        tree = self._action_tree(item, action["id"], action["kind"], deadline=self.deadline)
         try:
             self.deliver(item, action, tree, approved=escalation)
         except HeadMoved as exc:
@@ -477,6 +559,9 @@ class WorkTick:
             self.finish(action["id"], "ESCALATED", str(exc))
             self._close(escalation)
             self.escalate(item, action["id"], "RULE", str(exc), rule="R-W11")
+        finally:
+            if action["kind"] == "CHAT":
+                self._remove_finished_chat_tree(item, self._action_row(action["id"]))
 
     def _answer_rule(self, item, action, escalation):
         if not action or action["result"] != "ESCALATED" or "Go ahead" not in json.loads(escalation["options"]):
@@ -550,7 +635,7 @@ class WorkTick:
             raise HeadMoved("The PR target changed before delivery.")
         if fresh["mode"] == "ASK" and not approved and not pushed:
             raise WriteRefused("The owner must approve delivery in ASK mode.")
-        if self._stacked(fresh):
+        if action["kind"] != "CHAT" and self._stacked(fresh):
             raise WriteRefused("The lower PR still has a conflict.")
         if pushed:
             return fresh
@@ -573,7 +658,10 @@ class WorkTick:
             saved = json.loads((folder / "output" / "checked.json").read_text())
             changes, patch = tree.diff(end)
             merged_base = tree.merge_parent(end)
-            parent_matches = merged_base is None or tree.first_parent(end) == item["head_sha"]
+            if action["kind"] == "CHAT":
+                parent_matches = merged_base is None and tree.first_parent(end) == action["start_sha"]
+            else:
+                parent_matches = merged_base is None or tree.first_parent(end) == item["head_sha"]
             paths, counted = _own_changes(tree, changes, merged_base, end=end, conflicts=set(saved.get("conflicts", ())))
             checked_patch = (folder / "diff.patch").read_bytes()
         except (OSError, ValueError, GitError):
@@ -582,9 +670,10 @@ class WorkTick:
             raise BranchRefused("The prepared change no longer matches the checked, unprotected diff.")
         if (saved["check_command"], saved["check_network"]) != (fresh["check_command"], fresh["check_network"]):
             raise BranchRefused("The source check command changed. Request a new action to run the current checks.")
-        rule = decide.diff_rule(counted, set(saved["allowed"]), max_files=fresh["max_files"], max_lines=fresh["max_lines"])
-        if rule and not override:
-            raise BranchRefused(rule)
+        if action["kind"] != "CHAT" and not override:
+            rule = decide.diff_rule(counted, set(saved["allowed"]), max_files=fresh["max_files"], max_lines=fresh["max_lines"])
+            if rule:
+                raise BranchRefused(rule)
         if self.credential_block(item, action_id, tree.credential_diff(end, paths=paths if merged_base else None),
                                  prepared=True):
             if approved:
@@ -602,6 +691,13 @@ class WorkTick:
                 if approved:
                     self.finish(action_id, action["result"], summary)
                 raise
+            if action["kind"] == "CHAT":
+                self.pushed(action, action["prepared_sha"])
+                try:
+                    self._reread(item, gh, action["prepared_sha"])
+                except (GitHubError, GitError, ValueError, OSError) as exc:
+                    self.note(action_id, f"PR refresh pending: {exc}")
+                return
             self.pushed(action, action["prepared_sha"], posting=True)
             if approved:
                 self._close(approved)
@@ -623,6 +719,12 @@ class WorkTick:
                               (sha, None if posting else "PUSHED", None if posting else work.stamp(),
                                "Posting replies" if posting else action["step"], action["id"]))
             work.mark_handled(self.conn, action["id"], json.loads(action["answers_event_ids"]))
+            if action["kind"] == "CHAT":
+                self.chat_reply(action, self.checked_chat_reply(action["id"]) or action["summary"], update=True)
+                self.conn.execute("""
+                    UPDATE escalation SET state = 'ANSWERED', closed_at = ?
+                    WHERE action_id = ? AND kind = 'APPROVE_PUSH' AND state = 'OPEN'
+                """, (work.stamp(), action["id"]))
         self.note(action["id"], f"PUSHED {sha}")
 
     def _reread(self, item, gh, expected_head):
@@ -757,6 +859,10 @@ class WorkTick:
             WHERE w.kind = 'PR' AND w.github_state IN ('MERGED', 'CLOSED') AND w.changed_at < ? AND s.github_repo <> ''
         """, (cutoff,)):
             self.tree_factory(self.config, dict(row), deadline=self.deadline).remove()
+            for action in self.conn.execute("""
+                SELECT id FROM agent_action WHERE work_item_id = ? AND kind = 'CHAT'
+            """, (row["id"],)):
+                self._action_tree(dict(row), action["id"], "CHAT", deadline=self.deadline).remove()
 
 
 class Attempt:
@@ -764,7 +870,7 @@ class Attempt:
         self.tick, self.id, self.item, self.events, self.kind = tick, action_id, item, events, kind
         self.folder = tick.folder(action_id)
         seconds = int(work.setting(tick.conn, "agent_action_timeout_s"))
-        self.tree = tick.tree_factory(tick.config, item, deadline=min(tick.deadline, time.monotonic() + seconds))
+        self.tree = tick._action_tree(item, action_id, kind, deadline=min(tick.deadline, time.monotonic() + seconds))
         self.conflicts = set()
         self.merge_entries = set()
         self.input_urls = [event["url"] for event in events]
@@ -773,9 +879,9 @@ class Attempt:
     def can_retry(self, remaining):
         return self.selection["provider"] == "codex" or remaining >= 0.01
 
-    def run(self, payload, owner_text, answer):
+    def run(self, payload, owner_text, answer, *, message=None):
         self.tree.prepare()
-        self.allowed = self.tree.pr_files() | {e["path"] for e in self.events if e["path"]}
+        self.allowed = set() if self.kind == "CHAT" else self.tree.pr_files() | {e["path"] for e in self.events if e["path"]}
         if self.kind == "RESOLVE_CONFLICT":
             self.tick.step(self.id, "Merging main")
             self.conflicts, history = self.tree.merge()
@@ -789,13 +895,16 @@ class Attempt:
                 inputs["events"] = review.event_inputs(payload, self.events)
         elif self.kind == "APPLY_INPUT":
             inputs = review.inputs(self.tree, payload, self.events)
+        elif self.kind == "CHAT":
+            inputs = chat.inputs(self.tree, payload, self.tick.conn, self.item, message, owner_text, self.id)
         else:
             with self.tick.read_client(self.id) as gh:
                 inputs = checks.inputs(self.tree, gh, self.item["repository"])
             self.input_urls.extend(check["url"] for check in inputs["checks"] if check["url"])
-        if owner_text:
-            inputs["owner_answer"] = owner_text
-        inputs["allowed_files"] = sorted(self.allowed)
+        if self.kind != "CHAT":
+            if owner_text:
+                inputs["owner_answer"] = owner_text
+            inputs["allowed_files"] = sorted(self.allowed)
         cost = self.tick.budget()
         for attempt in (1, 2):
             result = self.model(inputs, attempt, cost)
@@ -810,7 +919,7 @@ class Attempt:
                     inputs["retry"] = str(exc)
                     cost = min(cost, self.tick.budget())
                     continue
-                if exc.check == "markers":
+                if exc.check == "markers" and self.kind != "CHAT":
                     self.escalate("UNSURE", str(exc), "R-W6 case 1")
                 else:
                     self.fail_checks(str(exc))
@@ -839,7 +948,10 @@ class Attempt:
             label = "Codex" if result.provider == "codex" else "Claude"
             reason = (f"{label} reported a usage limit." if result.limited
                       else f"{label} used the action's remaining budget.")
-            self.escalate("LIMIT", reason, "R-W6 case 9")
+            if self.kind == "CHAT":
+                self.tick.finish(self.id, "FAILED", reason)
+            else:
+                self.escalate("LIMIT", reason, "R-W6 case 9")
             return None
         if result.data is None and result.error and result.error != "the answer did not match the output form":
             self.tick.finish(self.id, "FAILED", result.error)
@@ -859,12 +971,13 @@ class Attempt:
     def escalate(self, kind, reason, rule="", **options):
         context = {"event_ids": [e["id"] for e in self.events], "input_urls": [e["url"] for e in self.events]}
         context.update(options.pop("context", {}))
-        self.tick.finish(self.id, "ESCALATED", reason)
-        self.tick.escalate(self.item, self.id, kind, reason, rule=rule, context=context, **options)
+        with transaction(self.tick.conn) if self.kind == "CHAT" else nullcontext():
+            self.tick.finish(self.id, "ESCALATED", reason)
+            self.tick.escalate(self.item, self.id, kind, reason, rule=rule, context=context, **options)
 
     def fail_checks(self, reason):
         self.tick.finish(self.id, "FAILED", reason, check_result="FAILED")
-        if self.tick.attempts(self.item, self.kind) >= self.tick.attempt_limit():
+        if self.kind != "CHAT" and self.tick.attempts(self.item, self.kind) >= self.tick.attempt_limit():
             self.tick.escalate(self.item, self.id, "CHECKS", "The source check command still fails.",
                                rule="R-W8", prepared=str(self.folder / "check.log"))
 
@@ -873,6 +986,17 @@ class Attempt:
 
     def validate(self, report, answer):
         self.tick.step(self.id, "Checking the result")
+        if self.kind == "CHAT":
+            if (report is None or report.plan is not None or report.outcome == "UNSURE"
+                    or report.inputs or report.conflicts):
+                self.tick.finish(self.id, "FAILED", "The model report did not match the chat action form.")
+                return
+            if report.outcome == "NO_CHANGE":
+                if self.tree.changed_paths() or self.tree.head() != self.item["head_sha"] or self.tree.merge_parent():
+                    self.tick.finish(self.id, "FAILED", "The model reported no change, but the work tree changed.")
+                else:
+                    self.tick.finish(self.id, "NO_CHANGE", report.summary, chat_body=report.reply.strip())
+                return
         if report is None or report.plan is not None:
             self.escalate("UNSURE", "The model report did not match the PR action form.", "R-W6 case 1")
             return
@@ -890,6 +1014,9 @@ class Attempt:
         if markers := self.tree.markers(paths):
             raise RetryCheck("markers", "Conflict markers remain in: " + ", ".join(markers))
         merged_base = self.tree.merge_parent()
+        if self.kind == "CHAT" and merged_base:
+            self.tick.finish(self.id, "FAILED", "The chat action attempted to merge into the PR head.")
+            return
         own = self._own_worktree_paths(paths, merged_base)
         staged = self.tree.staged_paths()
         # A secret-like name that only came from the merged base is already on the base branch.
@@ -906,7 +1033,8 @@ class Attempt:
         changes, patch = self.tree.diff()
         paths, counted = _own_changes(self.tree, changes, merged_base, conflicts=self.conflicts)
         allowed = self.allowed | self.tree.unmodified_merge_paths(self.merge_entries)
-        rule = decide.diff_rule(counted, allowed, max_files=self.item["max_files"], max_lines=self.item["max_lines"])
+        rule = (decide.diff_rule(counted, allowed, max_files=self.item["max_files"], max_lines=self.item["max_lines"])
+                if self.kind != "CHAT" else "")
         if self.tick.credential_block(self.item, self.id, self.tree.credential_diff(paths=paths if merged_base else None)):
             return
         self._record_diff(counted, patch)
@@ -942,6 +1070,12 @@ class Attempt:
         return True
 
     def complete(self, report, changes, allowed, answer):
+        if self.kind == "CHAT":
+            if changes:
+                self.prepare(report, allowed, answer)
+            else:
+                self.tick.finish(self.id, "FAILED", "The model reported a change but produced no diff.")
+            return
         if self.review_questions(report):
             return
         if report.outcome == "NO_CHANGE" and changes and self.kind != "RESOLVE_CONFLICT":
@@ -1023,21 +1157,29 @@ class Attempt:
         checked = dict(allowed=sorted(allowed), check_command=self.item["check_command"], check_network=self.item["check_network"])
         if self.conflicts:
             checked["conflicts"] = sorted(self.conflicts)
+        if self.kind == "CHAT":
+            checked["reply"] = report.reply.strip() or report.summary
         _json_file(self.folder / "output" / "checked.json", checked)
         with transaction(self.tick.conn):
             self.tick.conn.execute("UPDATE agent_action SET prepared_sha = ?, summary = ? WHERE id = ?",
                                    (sha, report.summary, self.id))
-            self.queue_replies(report, sha)
+            if self.kind != "CHAT":
+                self.queue_replies(report, sha)
         patch = str(self.folder / "diff.patch")
         if override:
             self.tick.deliver(self.item, self.tick._action_row(self.id), self.tree, approved=answer, override=True)
         elif write_item(self.tick.conn, self.item["id"])["mode"] == "ASK":
             self.tick.step(self.id, "Waiting for your approval")
-            self.tick.finish(self.id, "PREPARED", report.summary)
             action = self.tick._action_row(self.id)
             stat = f"{action['files_changed']} files, {action['lines_changed']} changed lines"
-            self.tick.escalate(self.item, self.id, "APPROVE_PUSH", f"Push the checked commit? {stat}.",
-                               context={"diff_stat": stat}, prepared=patch)
+            body = None
+            if self.kind == "CHAT":
+                waiting = "\n\nThe change is waiting for approval on the card above."
+                body = checked["reply"][:work.CHAT_MAX_LENGTH - len(waiting)] + waiting
+            with transaction(self.tick.conn) if self.kind == "CHAT" else nullcontext():
+                self.tick.finish(self.id, "PREPARED", report.summary, chat_body=body)
+                self.tick.escalate(self.item, self.id, "APPROVE_PUSH", f"Push the checked commit? {stat}.",
+                                   context={"diff_stat": stat}, prepared=patch)
         else:
             self.tick.deliver(self.item, self.tick._action_row(self.id), self.tree)
 
@@ -1113,7 +1255,7 @@ def run_tick(conn, config, tick_id, *, now, observed, github_factory, model=None
         return part == "PULLS" and not service and work.agent_service_age(conn, moment) is not None
 
     try:
-        with exclusive(config.data_dir / "work.lock", "work tick", wait=handed_off()):
+        with exclusive(config.data_dir / "work.lock", "work tick"):
             tick = WorkTick(conn, config, tick_id, now, github_factory, model=model, transport=transport,
                             tree_factory=tree_factory, cycle=cycle)
             can_write = write_token_available(config.data_dir)

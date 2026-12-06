@@ -21,73 +21,21 @@
 </div>
 {% if agent_next_step %}<p class="hint">{{ agent_next_step }}</p>{% endif %}
 <div class="layout-grid">
-  {% for escalation in escalations %}
-  <section class="card esc s12" id="escalation-{{ escalation.id }}">
-    <div class="section-title">⚑ {{ escalation.kind_label }}</div>
-    <h2 class="esc-q">{{ escalation.question }}</h2>
-    {% if escalation.reason %}<p class="esc-reason">{{ escalation.reason }}{% if escalation.team_href %} <a href="{{ escalation.team_href }}">Add them to the project team</a>. This closes the card and the agent applies their input at its next run.{% endif %}</p>{% endif %}
-    {% if escalation.also_asked %}
-    <p class="esc-label">Also asked</p>
-    <ul class="esc-also">
-      {% for question in escalation.also_asked %}<li>{{ question }}</li>{% endfor %}
-    </ul>
-    {% endif %}
-    {% if escalation.has_diff %}<a class="src" href="/work/actions/{{ escalation.action_id }}/diff">Show prepared diff</a>{% endif %}
-    {% if escalation.has_log %}<a class="src" href="/work/actions/{{ escalation.action_id }}/check-log">Show check log</a>{% endif %}
-    {% if escalation.answered_at %}
-      {% if escalation.prepared %}<pre class="esc-ctx">{{ escalation.prepared }}</pre>{% endif %}
-      <p>Answer saved. The agent will apply it when it checks this item.</p>
-    {% else %}
-    {% if escalation.choices %}
-    <form method="post" action="/work/escalations/{{ escalation.id }}/answer" class="esc-form">
-      {% if escalation.prepared %}
-        {% if escalation.editable %}
-        <label class="esc-field">
-          <span class="esc-label">{{ "Prepared plan" if escalation.kind == "PLAN" else "Drafted reply" }}</span>
-          <textarea name="draft" rows="{{ 10 if escalation.kind == 'PLAN' else 4 }}" maxlength="16000">{{ escalation.prepared }}</textarea>
-        </label>
-        {% else %}<pre class="esc-ctx">{{ escalation.prepared }}</pre>{% endif %}
-      {% endif %}
-      <div class="esc-choices">
-        {% for c in escalation.choices %}
-        <button class="btn esc-choice{% if c.recommended %} primary{% endif %}" type="submit" name="choice" value="{{ c.value }}"><span>{{ c.label }}</span>{% if c.recommended %}<small>Recommended</small>{% endif %}</button>
-        {% endfor %}
-      </div>
+  {% include "_work_escalations.html" %}
+  {% if chat is not none %}
+  <section class="card s12" id="work-chat"
+           data-chat-url="{{ item.href|replace('?', '/chat.json?', 1) }}">
+    <h2 class="section-title">Chat with the agent</h2>
+    {% include "_work_chat_messages.html" %}
+    {% if chat.can_send %}
+    <form method="post" action="{{ item.href|replace('?', '/chat?', 1) }}" class="esc-form esc-instruct">
+      <label class="esc-label" for="work-chat-body">Message</label>
+      <textarea id="work-chat-body" name="body" rows="3" maxlength="20000" required></textarea>
+      <div class="row-end"><button type="submit" class="btn primary">Send</button></div>
     </form>
-    {% endif %}
-    {% set instruction = escalation.instruction %}
-    {% if instruction %}
-    <form method="post" action="/work/escalations/{{ escalation.id }}/answer" class="esc-form esc-instruct">
-      <label class="esc-label" for="esc-text-{{ escalation.id }}">{{ "Or tell the agent what to do" if escalation.choices else instruction.label }}</label>
-      <textarea id="esc-text-{{ escalation.id }}" name="text" rows="3" maxlength="16000" required placeholder="{{ instruction.placeholder }}"></textarea>
-      <div class="row-end">
-        <button class="btn{% if instruction.recommended %} primary{% endif %}" type="submit" name="choice" value="{{ instruction.value }}">{{ instruction.label }}</button>
-      </div>
-    </form>
-    {% endif %}
-    {% endif %}
-    {% if escalation.inputs or escalation.head_short or escalation.rule %}
-    <details class="esc-more">
-      <summary class="esc-more-sum"><span class="chev" aria-hidden="true">›</span> Details{% if escalation.inputs %} · {{ escalation.inputs|length }} {{ plural(escalation.inputs|length, "input") }}{% endif %}</summary>
-      <dl class="kv">
-        {% if escalation.head_short %}<dt>Commit</dt><dd><code>{{ escalation.head_short }}</code></dd>{% endif %}
-        {% if escalation.rule %}<dt>Rule</dt><dd><code>{{ escalation.rule }}</code></dd>{% endif %}
-      </dl>
-      {% if escalation.inputs %}
-      <ul class="esc-inputs">
-        {% for input in escalation.inputs %}
-        <li>
-          {% if input.author %}<b>{{ input.author }}</b> · {% endif %}{{ input.label }}
-          {% if input.excerpt %}<span class="soft">{{ input.excerpt }}</span>{% endif %}
-          {% if input.url %}<a class="src" href="{{ input.url }}">Open on GitHub</a>{% endif %}
-        </li>
-        {% endfor %}
-      </ul>
-      {% endif %}
-    </details>
     {% endif %}
   </section>
-  {% endfor %}
+  {% endif %}
   <section class="card s7">
     <h2 class="section-title">Timeline</h2>
     <ul class="group hist">

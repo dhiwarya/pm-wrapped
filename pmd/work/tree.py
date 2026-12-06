@@ -73,6 +73,8 @@ class WorkTree:
         self.source = source
         self.clone = source / "clone"
         self.path = source / "trees" / f"{item['kind'].lower()}-{item['number']}"
+        if chat_action_id := item.get("chat_action_id"):
+            self.path = self.path.with_name(f"{self.path.name}-chat-{chat_action_id}")
 
     def seconds_left(self):
         remaining = self.deadline - time.monotonic()

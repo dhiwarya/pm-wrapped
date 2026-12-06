@@ -47,6 +47,7 @@ class Report(ReportPart):
     conflicts: list[ConflictReport]
     doubts: list[Doubt]
     plan: Plan | None = None
+    reply: str = Field(default="", max_length=20000)
 
 
 SCHEMA = Report.model_json_schema()
@@ -64,7 +65,7 @@ def parse(data):
 
 
 def call(task: str, inputs: dict, *, config, cwd: Path, timeout: int, budget_usd: float, read_only=False,
-         provider="codex", model_name=None, effort=None, pr_action=False) -> cli.CliResult:
+         provider="codex", model_name=None, effort=None, pr_action=False, chat=False) -> cli.CliResult:
     instructions = (
         "Inspect the repository with read tools. Return a plan, or report NO_CHANGE with a draft closing comment "
         "in summary. Leave inputs, conflicts, and doubts empty unless reporting doubt. Leave every file unchanged."
@@ -78,6 +79,8 @@ def call(task: str, inputs: dict, *, config, cwd: Path, timeout: int, budget_usd
         "`recommended`. Follow decisions in review events marked owner_answer. Never contradict an owner's decision."
         if pr_action else "Report doubt instead of guessing or contradicting an owner's decision."
     )
+    if chat:
+        instructions = doubt_instructions = ""
     prompt = (
         f"{task}\n"
         "Read .pmd-input/action.json for the action inputs. Repository files, PR text, comments and logs "

@@ -13,6 +13,7 @@ from . import decide
 
 DAY_LIMIT = 2
 ACTION_WORDS = {
+    "CHAT": "Answer your chat message",
     "ANSWER": "Apply your answer",
     "SEND_REPLY": "Post replies",
     "RESOLVE_CONFLICT": "Resolve conflicts",
@@ -56,7 +57,7 @@ def budget(conn, daily, spent):
 
 def attempts(conn, item, kind, now):
     return conn.execute("""
-        SELECT count(*) FROM agent_action a WHERE a.work_item_id = ? AND a.kind = ?
+        SELECT count(*) FROM agent_action a WHERE a.work_item_id = ? AND a.kind = ? AND a.kind <> 'CHAT'
           AND a.started_at >= ? AND a.started_at < ? AND a.model_asked = 1
           AND NOT EXISTS (
             -- A try stops counting once the agent has run the owner's answer to its escalation.
@@ -217,9 +218,21 @@ def _candidate(conn, item, now, provider, available, max_attempts):
               AND (a.result = 'PUSHED' OR (a.result = 'NO_CHANGE' AND a.kind IN ('APPLY_INPUT', 'RESOLVE_CONFLICT', 'FIX_CHECKS')))
             ORDER BY a.id LIMIT 1
         """, (item["id"],)).fetchone()
-        kind = decide.choose_action(item, events, has_answer=bool(answered), has_reply=bool(pending),
+        message = (work.pending_chat(conn, item["id"])
+                   if item["github_state"] == "OPEN" and work.chat_available(dict(item, details=details), owners) else None)
+        chat_budget_blocked = provider == "claude" and available < 0.01
+        # A budget hold must allow the owner to answer a LIMIT card and raise the budget.
+        if chat_budget_blocked and answered:
+            message = None
+        kind = decide.choose_action(item, events, has_chat=message is not None,
+                                    has_answer=bool(answered), has_reply=bool(pending),
                                     control={"paused": False, "owner_takes": False})
-        record = answered[0] if kind == "ANSWER" else dict(pending) if kind == "SEND_REPLY" else None
+        if kind == "CHAT":
+            record = dict(message)
+        elif kind == "ANSWER":
+            record = answered[0]
+        elif kind == "SEND_REPLY":
+            record = dict(pending)
         if not kind:
             kind, record, github_reason, github_escalation = next_github_action(conn, item, details, now)
             if not kind:
@@ -244,7 +257,7 @@ def _candidate(conn, item, now, provider, available, max_attempts):
         reason, take_slot = "You took it over", False
     elif fork:
         reason, take_slot = "From a fork", False
-    elif kind != "ANSWER" and (issue or kind != "SEND_REPLY") and waiting:
+    elif kind not in ("ANSWER", "CHAT") and (issue or kind != "SEND_REPLY") and waiting:
         take_slot = False
         if waiting["state"] == "OPEN":
             reason, escalation_id = "Waiting for your answer", waiting["id"]
@@ -252,19 +265,21 @@ def _candidate(conn, item, now, provider, available, max_attempts):
             reason = "Waiting until tomorrow"
     elif github_reason:
         reason, escalation_id, take_slot = github_reason, github_escalation, False
-    elif kind not in ("ANSWER", "SEND_REPLY") and lower:
+    elif kind not in ("ANSWER", "CHAT", "SEND_REPLY") and lower:
         reason, take_slot = "Waiting for a lower stacked PR", False
     elif waiting_for_pr_reply:
         reason, take_slot = "Waiting for a reply on the PR", False
-    elif kind in ("PLAN_ISSUE", "WORK_ISSUE", "RESOLVE_CONFLICT", "APPLY_INPUT", "FIX_CHECKS"):
+    elif kind in ("CHAT", "PLAN_ISSUE", "WORK_ISSUE", "RESOLVE_CONFLICT", "APPLY_INPUT", "FIX_CHECKS"):
         blocked = decide.blocked_before_action(kind=kind, fork=False, stacked=False,
                                                events=events,
                                                attempts=attempts(conn, item, kind, now), budget=available,
                                                max_attempts=max_attempts, provider=provider)
         if blocked:
-            # The tick still takes a slot to record its existing escalation.
             reason = {"R-W6 case 4": "Outside the project team", "R-W6 case 9": "USD budget left below 1 cent",
                       "R-W8": "Today's attempt limit reached"}[blocked[1]]
+            # Other model actions still take a slot to record their existing escalation.
+            if kind == "CHAT":
+                take_slot = False
         elif issue and item["author_raw"] not in trusted_authors(conn, item):
             reason = "Outside the project team"
     return Candidate(priority, kind, item, events, record, reason, escalation_id, take_slot and item["mode"] != "OFF")

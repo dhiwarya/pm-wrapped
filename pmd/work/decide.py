@@ -9,7 +9,7 @@ from pathlib import PurePosixPath
 from ..sources.git import EXCLUDED_NAMES, SECRET_NAME
 
 INPUT_KINDS = {"REVIEW", "REVIEW_COMMENT", "COMMENT"}
-ORDER = {"ANSWER": 0, "SEND_REPLY": 1, "RESOLVE_CONFLICT": 2, "APPLY_INPUT": 3, "FIX_CHECKS": 4,
+ORDER = {"CHAT": -1, "ANSWER": 0, "SEND_REPLY": 1, "RESOLVE_CONFLICT": 2, "APPLY_INPUT": 3, "FIX_CHECKS": 4,
          "UPDATE_BRANCH": 5, "MERGE": 6}
 GITHUB_ACTIONS = {"UPDATE_BRANCH", "MERGE"}
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
@@ -42,9 +42,11 @@ def pull_repository(pr, repo):
                for side in ("head", "base"))
 
 
-def choose_action(item, events, *, has_answer=False, has_reply=False, waiting=False, control):
+def choose_action(item, events, *, has_chat=False, has_answer=False, has_reply=False, waiting=False, control):
     if control["paused"] or control["owner_takes"]:
         return None
+    if has_chat:
+        return "CHAT"
     if has_answer:
         return "ANSWER"
     if has_reply:
@@ -96,13 +98,13 @@ def pending_inputs(events, *, owners, dismissed, deleted):
 def blocked_before_action(*, kind, fork, stacked, events, attempts, budget, max_attempts=2, provider="claude"):
     if fork:
         return "RULE", "R-W1 fork", "The pull request is from another repository."
-    if stacked:
+    if stacked and kind != "CHAT":
         return None
-    if any(not event["trusted"] for event in events):
+    if kind != "CHAT" and any(not event["trusted"] for event in events):
         return "RULE", "R-W6 case 4", "An input came from outside the project team."
     if provider == "claude" and budget < 0.01:
         return "LIMIT", "R-W6 case 9", "The remaining action budget is below one cent."
-    if attempts >= max_attempts:
+    if kind != "CHAT" and attempts >= max_attempts:
         return ("CHECKS" if kind in ("FIX_CHECKS", "WORK_ISSUE") else "UNSURE"), "R-W8", "Today's attempt limit was reached."
     return None
 

@@ -393,6 +393,55 @@ def test_pause_item_dismiss_and_answer_once(client, conn, saved_work):
     assert calls == [["tick", "--trigger", "hand"]]
 
 
+def test_pr_chat_stores_messages_and_validates_form(client, conn, saved_work):
+    page = f"{PR}?p=WIDGET"
+    endpoint = f"{PR}/chat?p=WIDGET"
+    assert "Chat with the agent" not in client.get(page).text
+    assert post(client, endpoint, {"body": "Off"}).status_code == 404
+    conn.execute("INSERT INTO source_agent(source_id, mode) VALUES (?, 'ASK')", (saved_work,))
+    assert client.post(endpoint, data={"body": "Unverified request"}).status_code == 403
+
+    for body, error in ((" \n ", "Enter a message"), ("a" * 20001, "20,000 characters or fewer")):
+        assert error in post(client, endpoint, {"body": body}).text
+    assert conn.execute("SELECT count(*) FROM work_chat").fetchone()[0] == 0
+
+    message = "**What changed?** <script>example()</script> [unsafe](javascript:example)"
+    response = post(client, endpoint, {"body": message})
+    assert "Chat with the agent" in response.text and "<strong>What changed?</strong>" in response.text
+    assert "&lt;script&gt;example()" in response.text and 'href="javascript:' not in response.text
+    assert [tuple(row) for row in conn.execute("SELECT role, body FROM work_chat")] == [("OWNER", message)]
+    conn.execute("UPDATE work_item SET github_state = 'CLOSED' WHERE source_id = ? AND number = 11", (saved_work,))
+    closed = client.get(page).text
+    assert "<strong>What changed?</strong>" in closed and 'id="work-chat-body"' not in closed
+    assert post(client, endpoint, {"body": "This cannot be sent."}).status_code == 404
+
+
+def test_pr_chat_status_shows_work_step_and_pushed_reply(client, conn, saved_work):
+    endpoint = f"{PR}/chat.json?p=WIDGET"
+    conn.execute("INSERT INTO source_agent(source_id, mode) VALUES (?, 'AUTO')", (saved_work,))
+    item = conn.execute("SELECT id FROM work_item WHERE source_id = ? AND number = 11", (saved_work,)).fetchone()[0]
+    message = work.add_chat_message(conn, item, "OWNER", "Make the example clearer.", at=NOW)
+    action = conn.execute("""
+        INSERT INTO agent_action(work_item_id, kind, started_at, step)
+        VALUES (?, 'CHAT', ?, 'Running checks') RETURNING id
+    """, (item, WHEN)).fetchone()[0]
+    conn.execute("UPDATE work_chat SET action_id = ? WHERE id = ?", (action, message))
+    running = client.get(endpoint).json()
+    assert running["pending"] and running["step"] == "Running checks"
+    assert "The agent is working: Running checks" in running["html"]
+
+    sha = "3" * 40
+    with conn:
+        conn.execute("UPDATE agent_action SET result = 'PUSHED', ended_at = ?, pushed_sha = ? WHERE id = ?", (WHEN, sha, action))
+        work.add_chat_message(conn, item, "AGENT", "The **example** is clearer.", action_id=action, at=NOW)
+    response = client.get(endpoint)
+    finished = response.json()
+    assert response.headers["Cache-Control"] == "no-store"
+    assert not finished["pending"] and finished["step"] == ""
+    assert finished["html"].index("Make the example clearer.") < finished["html"].index("The <strong>example</strong> is clearer.")
+    assert f"{GITHUB}{API}/commit/{sha}" in finished["html"]
+
+
 def test_action_artifacts_are_plain_text_and_missing_ids_404(config, client, conn, saved_work):
     action_id = conn.execute("SELECT id FROM agent_action").fetchone()[0]
     escalation_id = conn.execute("SELECT id FROM escalation").fetchone()[0]
