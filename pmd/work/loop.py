@@ -260,7 +260,7 @@ class WorkTick:
                 continue
             yield item, payload
 
-    def run(self, observed, *, before_action=None, handed_off=None):
+    def run(self, observed, *, before_action=None):
         self._recover(observed)
         skipped = set()
         refreshed = set()
@@ -276,7 +276,7 @@ class WorkTick:
                 control = work.agent_control(self.conn, item)
                 if control["paused"] or control["owner_takes"]:
                     continue
-                if time.monotonic() >= self.deadline or (handed_off is not None and handed_off()):
+                if time.monotonic() >= self.deadline:
                     return
                 if before_action is not None and not before_action(item):
                     # Re-select using the refreshed observations. A second refusal
@@ -311,7 +311,8 @@ class WorkTick:
         # A process can exit after starting delivery but before saving the result.
         for action in self.conn.execute("""
             SELECT a.*, w.source_id, w.number FROM agent_action a JOIN work_item w ON w.id = a.work_item_id
-            WHERE a.result IS NULL AND w.kind = 'PR'
+            JOIN source_agent s ON s.source_id = w.source_id
+            WHERE a.result IS NULL AND w.kind = 'PR' AND s.mode IN ('ASK', 'AUTO')
         """).fetchall():
             payload = observed.get((action["source_id"], action["number"]))
             if not payload:
@@ -1247,29 +1248,25 @@ class RetryCheck(Exception):
 
 
 def run_tick(conn, config, tick_id, *, now, observed, github_factory, model=None, transport=None, tree_factory=WorkTree,
-             part="PULLS", cycle=None, service=False, service_now=None, before_action=None):
-    started = time.monotonic()
-
-    def handed_off():
-        moment = (service_now or now) + timedelta(seconds=time.monotonic() - started)
-        return part == "PULLS" and not service and work.agent_service_age(conn, moment) is not None
-
+             part="PULLS", cycle=None, service=False, before_action=None, prune=None):
+    if prune is None:
+        prune = not service
     try:
         with exclusive(config.data_dir / "work.lock", "work tick"):
             tick = WorkTick(conn, config, tick_id, now, github_factory, model=model, transport=transport,
                             tree_factory=tree_factory, cycle=cycle)
             can_write = write_token_available(config.data_dir)
-            if can_write and not handed_off():
+            if can_write:
                 if part == "ISSUES":
                     from .actions import issue
 
                     issue.run(tick, observed)
                 else:
-                    tick.run(observed, before_action=before_action, handed_off=None if service else handed_off)
-            if part == "PULLS" and (not can_write or handed_off()):
+                    tick.run(observed, before_action=before_action)
+            if part == "PULLS" and not can_write:
                 for item, _ in tick.observed_items(observed):
-                    work.refresh_pr_turn(conn, item, at=tick.at, mode=item["mode"] if can_write else "OFF")
-            if part == "PULLS" and not service:
+                    work.refresh_pr_turn(conn, item, at=tick.at, mode="OFF")
+            if part == "PULLS" and prune:
                 tick.prune()
     except Busy:
         return "A work tick is in progress."

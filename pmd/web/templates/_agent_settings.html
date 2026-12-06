@@ -1,5 +1,6 @@
 {% from "_ui.html" import sticker %}
 <div class="layout-grid">
+  <p class="s12">{% if work_login %}My work follows GitHub user {{ work_login }} (the read token's user).{% else %}{{ work_login_reason }}{% endif %}</p>
   <section class="settings-section s12">
     <h2 class="section-title">Model</h2>
     <form class="group settings-form" method="post" action="/settings/agent/model" data-agent-model>
@@ -22,16 +23,11 @@
     <p class="hint">Codex runs use your Codex plan; the USD budgets limit Claude only. Codex edits run isolated from PM Dash's secrets.</p>
   </section>
   <h2 class="subh s12">Agent mode per source</h2>
-  {% if agent_sources %}<p class="hint s12">Anyone who can comment suits a private repository, where only people with access can comment.</p>{% endif %}
   {% for source in agent_sources %}
   <section class="settings-section s12">
     <h2 class="section-title"><code>{{ source.github_repo }}</code> · {{ source.project }}</h2>
     <form class="group settings-form" method="post" action="/settings/agent/sources/{{ source.id }}" data-agent-source>
         <label class="row setting-row"><span>Mode</span><select name="mode">{% for mode in ('OFF', 'ASK', 'AUTO') %}<option{% if source.mode == mode %} selected{% endif %}>{{ mode }}</option>{% endfor %}</select></label>
-        <label class="row setting-row"><span>Act on input from</span><select name="input_from">
-          <option value="TEAM"{% if source.input_from == 'TEAM' %} selected{% endif %}>Project team only</option>
-          <option value="ANYONE"{% if source.input_from == 'ANYONE' %} selected{% endif %}>Anyone who can comment</option>
-        </select></label>
         <label class="row setting-row"><span>Check command</span><input name="check_command" value="{{ source.check_command }}"></label>
         <label class="row setting-row"><span>Extra protected paths</span><textarea name="protected_paths" rows="2">{{ source.protected_paths }}</textarea></label>
         <label class="row setting-row"><span>Branch prefix</span><input name="branch_prefix" value="{{ source.branch_prefix }}" required></label>

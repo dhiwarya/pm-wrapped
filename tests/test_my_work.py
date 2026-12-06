@@ -3,7 +3,7 @@
 import json
 import sqlite3
 from datetime import timedelta
-from types import SimpleNamespace
+from threading import Event
 from xml.etree import ElementTree
 
 import pytest
@@ -12,11 +12,8 @@ from pmd.adapters import links, object_ref
 from pmd.data import hand, run as records, work
 from pmd.graph.layout import layout, render_svg
 from pmd.run import controller, digest
-from pmd.work import queue
-from pmd.work.actions import issue
-from pmd.work.loop import WorkTick
+from pmd.work import service
 from pmd.work.state import State, controls, issue_state, pr_state
-from pmd.work.writer import WriteRefused, write_item
 
 from .fixtures import saved_work
 from .test_feeds import setup_linked
@@ -27,15 +24,18 @@ ROOT = f"/repos/{REPO}"
 
 
 def test_owner_detection(conn):
-    hand.create_project(conn, "OWNER", "Owner fixture")
-    assert work.my_prs(conn)["reason"] == "Choose who My work tracks in Settings → Project → Overview."
-    person = hand.add_person(conn, "Robin")
-    hand.set_setting(conn, "owner_person_id", str(person))
-    hand.add_alias(conn, person, "DOC", "Robin")
-    assert work.owner_logins(conn)[0] == set()
-    assert work.my_issues(conn)["reason"] == "Add a GitHub username for Robin in Settings → Project → Team."
-    hand.add_alias(conn, person, "GITHUB", "Mixed-Case")
-    assert work.owner_logins(conn) == ({"mixed-case"}, "")
+    pid = hand.create_project(conn, "OWNER", "Owner fixture")
+    owner = hand.add_person(conn, "Digest person")
+    hand.set_project_team(conn, pid, "Other person")
+    other = hand.project_team_details(conn, pid)[0]["id"]
+    hand.set_setting(conn, "owner_person_id", str(owner))
+    hand.set_project_owner(conn, pid, str(other))
+    hand.add_alias(conn, owner, "GITHUB", "digest-fixture")
+    hand.add_alias(conn, other, "GITHUB", "project-fixture")
+    assert work.owner_logins(conn, pid) == (set(),
+        "My work needs the GitHub read token; the agent service reads your GitHub login from it.")
+    hand.set_setting(conn, "work_login", "token-fixture")
+    assert work.owner_logins(conn) == work.owner_logins(conn, pid) == ({"token-fixture"}, "")
 
 
 @pytest.fixture
@@ -44,6 +44,7 @@ def source(config, conn, monkeypatch):
     owner = hand.add_person(conn, "Owner")
     hand.add_alias(conn, owner, "GITHUB", "RANI-P")
     hand.set_setting(conn, "owner_person_id", str(owner))
+    hand.set_setting(conn, "work_login", "rani-p")
     hand.set_project_team(conn, pid, "Reviewer")
     reviewer = hand.project_team(conn, pid)[0]
     reviewer_id = conn.execute("SELECT id FROM person WHERE display_name = ?", (reviewer,)).fetchone()[0]
@@ -52,19 +53,35 @@ def source(config, conn, monkeypatch):
                  ("unit/<unit>; <unit>/<topic>", r"\b\d\.\d{3}\b", pid))
     answers = saved_work(REPO, mock["pulls"])
     mock["github_answers"] = {ROOT + path: answer for path, answer in answers.items()}
+    mock["github_answers"]["/user"] = ({"login": "Rani-P"}, None)
+    mock["github_answers"][ROOT + "/branches/beta/stubs"] = ({"commit": {"sha": "bbb"}}, None)
+    monkeypatch.setattr(service, "read_token", lambda path: "invented-read-placeholder")
+    now = WED
+    agent = service.AgentService(conn, config, factory, lambda: now, Event())
 
     def run(name="BASELINE", minute=0):
-        kwargs = {"now": WED + timedelta(minutes=minute), "github_factory": factory}
+        nonlocal now
+        now = WED + timedelta(minutes=minute)
+        if name == "agent":
+            agent.cycle(model=None, transport=None, tree_factory=None)
+            assert not work.setting(conn, "agent_service_error")
+            return None
+        kwargs = {"now": now, "github_factory": factory}
         out = controller.run(config, **kwargs) if name == "BASELINE" else controller.feed(config, name, trigger="hand", **kwargs)
         assert out.result == "OK", out
         return out
 
-    return mock, run, pid, gate
+    try:
+        yield mock, run, pid, gate
+    finally:
+        agent.close()
 
 
-def test_baseline_and_feeds_publish_work_and_links(conn, source):
+def test_service_publishes_work_and_links_independently_of_baseline(conn, source):
     mock, run, _, _ = source
     baseline = run()
+    assert not work.my_prs(conn)["items"]
+    run("agent")
     mine = work.my_prs(conn, "DEMO")["items"]
     assert [(w["number"], w["state"], w["turn"]) for w in mine] == [(12, "CONFLICT", "OWNER")]
     assert [w["number"] for w in work.reviews_owed(conn)["items"]] == [13]
@@ -73,12 +90,14 @@ def test_baseline_and_feeds_publish_work_and_links(conn, source):
     assert work.my_prs(conn, "OTHER")["items"] == []
     detail = work.work_item_detail(conn, "demo", "PR", 12)
     events = {e["kind"]: e for e in detail["events"]}
-    assert (events["COMMENT"]["trusted"], events["REVIEW_COMMENT"]["trusted"]) == (1, 0)
+    assert (events["COMMENT"]["trusted"], events["REVIEW_COMMENT"]["trusted"]) == (1, 1)
     assert events["REVIEW_COMMENT"]["line"] == 7 and detail["item"]["base"] == "beta/stubs"
     assert detail["details"]["reviewers"][0]["reviewer_raw"] == "bayu-dev"
     assert work.work_item_detail(conn, "demo", "ISSUE", 1)["details"]["closing_pr"]["number"] == 12
     snapshot = rows(conn, "link", baseline.snapshot_id)
-    assert {r["kind"] for r in snapshot} == {"CLOSES", "REFERENCES", "DEPENDS_ON", "STACKED_ON", "PARENT_OF", "SAME_TASK", "SAME_UNIT"}
+    live = conn.execute("SELECT * FROM work_link WHERE gone_at IS NULL").fetchall()
+    assert {r["kind"] for r in live} >= {"CLOSES", "REFERENCES", "DEPENDS_ON", "STACKED_ON", "PARENT_OF"}
+    assert "PARENT_OF" not in {r["kind"] for r in snapshot}
     assert all(r["src_path"] or r["src_url"] for r in snapshot)
     assert {(r["from_number"], r["to_number"]) for r in snapshot if r["kind"] == "CLOSES"} == {(12, 1)}
     outside = next(r for r in snapshot if r["to_source_id"] is None)
@@ -89,81 +108,32 @@ def test_baseline_and_feeds_publish_work_and_links(conn, source):
     graph = work.graph_data(conn, "DEMO", "mine", True, True)
     assert {n["kind"] for n in graph["nodes"]} == {"PR", "ISSUE", "OUTSIDE", "GATE"}
     assert "EVIDENCE_FOR" in {edge["kind"] for edge in graph["links"]}
-    assert conn.execute("SELECT count(*) FROM work_link WHERE gone_at IS NULL").fetchone()[0] == len(snapshot)
     starting_events = conn.execute("SELECT count(*) FROM work_event").fetchone()[0]
-    pulls = run("pulls", 15)
-    issues = run("issues", 30)
-    run("pulls", 45)
-    run("issues", 60)
+    run("pulls", 15)
+    run("issues", 30)
+    run("agent", 45)
     assert conn.execute("SELECT count(*) FROM work_event").fetchone()[0] == starting_events
     requests = mock["requests"]
     assert any(path.endswith("/pulls/12/comments") and params["since"] == mine[0]["checked_at"]
                for path, params, _ in requests if "since" in params)
-    assert any(path.endswith("/issues/1/sub_issues") and etag == '"sub-issues"' for path, _, etag in requests)
-    for outcome in (baseline, pulls, issues):
-        logged = conn.execute("SELECT method, status FROM work_request WHERE tick_id = ?", (outcome.run_id,)).fetchall()
-        assert logged and all(m == "GET" for m, _ in logged)
-        assert len(logged) == conn.execute("SELECT count(*) FROM request_log WHERE run_id = ?", (outcome.run_id,)).fetchone()[0]
+    assert len([1 for path, _, _ in requests if path.endswith("/issues/1/sub_issues")]) == 1
 
 
-def test_project_owners_apply_to_feeds_pages_and_agents(conn, client, source, monkeypatch):
-    mock, run, first, _ = source
+def test_same_work_login_applies_to_projects_and_digest_keeps_its_people(conn, client, source):
+    _, run, first, _ = source
     global_person = work.owner_person_id(conn)
     second = hand.create_project(conn, "SECOND", "Second fixture")
     hand.set_project_team(conn, second, "Reviewer")
     teammate = hand.project_team_details(conn, second)[0]["id"]
     hand.set_project_owner(conn, second, str(teammate))
-    second_source = hand.add_source(conn, second, f"https://github.com/{REPO}", key="demo")
-    first_source = hand.list_sources(conn, first)[0]["id"]
-    assert work.owner_logins(conn, first) == ({"rani-p"}, "")
-    assert work.owner_logins(conn, second) == ({"bayu-dev"}, "")
-    assert work.owner_logins(conn) == ({"rani-p", "bayu-dev"}, "")
+    hand.add_source(conn, second, f"https://github.com/{REPO}", key="demo")
 
-    answers = mock["github_answers"]
-    for path in ("/issues/13/comments", "/pulls/13/comments"):
-        answers[ROOT + path] = ([], None)
-    other_pull = mock["pulls"][1]["pr"]
-    other_pull["assignees"] = [{"login": "rani-p"}]
-    run("pulls")
-    issues = run("issues", 15)
-    assert work.work_item_detail(conn, "demo", "PR", 12, project_key="DEMO")["item"]["turn_person_id"] == global_person
-    assert work.work_item_detail(conn, "demo", "ISSUE", 2, project_key="SECOND")["item"]["turn_person_id"] == teammate
-    # Work previously recorded under the default owner must disappear after an override.
-    previous = conn.execute("SELECT * FROM work_item WHERE source_id = ? AND kind = 'PR' AND number = 12",
-                            (first_source,)).fetchone()
-    work.upsert_item(conn, dict(previous, source_id=second_source))
-    assert {(item["source_id"], item["number"]) for item in work.my_prs(conn)["items"]} == {
-        (first_source, 12), (first_source, 13), (second_source, 13)}
-    for page, expected, unexpected in (
-        ("/work/pulls?p=DEMO", "/work/pulls/demo/12?p=DEMO", "/work/pulls/demo/13?p=SECOND"),
-        ("/work/pulls?p=SECOND", "/work/pulls/demo/13?p=SECOND", "/work/pulls/demo/12?p=SECOND"),
-        ("/work/issues?p=SECOND", "/work/issues/demo/2?p=SECOND", "/work/issues/demo/1?p=DEMO"),
-    ):
-        html = client.get(page).text
-        assert expected in html and unexpected not in html
-
-    conn.executemany("INSERT INTO source_agent(source_id, mode) VALUES (?, 'AUTO')", [(first_source,), (second_source,)])
-    tick = SimpleNamespace(conn=conn, now=WED)
-    observed = {(sid, entry["pr"]["number"]): entry for sid in (first_source, second_source) for entry in mock["pulls"][:2]}
-    assert {(item["source_id"], item["number"]) for item, _ in WorkTick.observed_items(tick, observed)} == {
-        (first_source, 12), (second_source, 13)}
-    assigned_pr = work.work_item_detail(conn, "demo", "PR", 13, project_key="DEMO")["item"]
-    with pytest.raises(WriteRefused, match="outside the owner's work items"):
-        write_item(conn, assigned_pr["id"])
-    considered = []
-    def consider(conn, now, *, item_ids):
-        considered.extend((item["source_id"], item["number"]) for item_id in item_ids
-                          if (item := work.agent_item(conn, item_id)))
-        return []
-
-    monkeypatch.setattr(queue, "candidates", consider)
-    raw_issues = answers[ROOT + "/issues"][0]
-    issue.run(tick, {(sid, raw["number"]): raw for sid in (first_source, second_source) for raw in raw_issues})
-    assert considered == []  # First issue has an open closing PR. Second project's issues are only authored.
-    raw_issues[1]["assignees"] = [{"login": "bayu-dev"}]
-    issue.run(tick, {(sid, 2): raw_issues[1] for sid in (first_source, second_source)})
-    assert considered == [(second_source, 2)]
-
+    issues = run("issues")
+    run("agent")
+    for project in ("DEMO", "SECOND"):
+        item = work.work_item_detail(conn, "demo", "PR", 12, project_key=project)["item"]
+        assert item["turn_person_id"] is None
+        assert f"/work/pulls/demo/12?p={project}" in client.get(f"/work/pulls?p={project}").text
     for pid, person, message in ((first, global_person, "First waits"), (first, teammate, "First other"),
                                  (second, teammate, "Second waits"), (second, global_person, "Second other")):
         records.insert(conn, "blocker", {"snapshot_id": issues.snapshot_id, "project_id": pid, "kind": "TASK_LATE",
@@ -173,11 +143,9 @@ def test_project_owners_apply_to_feeds_pages_and_agents(conn, client, source, mo
                            [hand.get_project(conn, "DEMO"), hand.get_project(conn, "SECOND")], WED.date(), [], WED)
     assert "First waits" in text and "Second waits" in text
     assert "First other" not in text and "Second other" not in text
-    hand.set_project_state(conn, second, "PAUSED")
-    assert work.owner_logins(conn) == ({"rani-p"}, "")
 
 
-def test_feeds_keep_fetched_comments_with_github_comment_counts(conn, source):
+def test_service_keeps_fetched_comments_separate_from_pm_counts(conn, source):
     mock, run, _, _ = source
     answers = mock["github_answers"]
     # Give the comments references that do not overlap with links from the PR body.
@@ -199,6 +167,7 @@ def test_feeds_keep_fetched_comments_with_github_comment_counts(conn, source):
 
     for minute in (0, 30):
         run("issues", minute)
+        run("agent", minute)
         pulls = run("pulls", minute + 15)
         saved = {(r["part"], r["number"]): json.loads(r["payload"]) for r in rows(conn, "github_input", pulls.snapshot_id)}
         assert saved["ISSUES", 2]["comments"] == 2
@@ -211,16 +180,23 @@ def test_feeds_keep_fetched_comments_with_github_comment_counts(conn, source):
                     if e["kind"] in ("COMMENT", "REVIEW_COMMENT")} == expected
         assert expected_links <= {
             (r["from_kind"], r["from_number"], r["to_kind"], r["to_number"], r["src_url"])
-            for r in rows(conn, "link", pulls.snapshot_id) if r["kind"] == "REFERENCES"
+            for r in conn.execute("SELECT * FROM work_link WHERE kind = 'REFERENCES' AND gone_at IS NULL")
         }
         # Later comment polls return only changes since the previous observation.
         for path in ("/issues/1/comments", "/issues/12/comments", "/pulls/12/comments"):
             answers[ROOT + path] = ([], None)
+        if minute == 0:
+            issues = answers[ROOT + "/issues"][0]
+            issues[0]["updated_at"] = "2026-11-25T02:25:00Z"
+            answers[ROOT + "/issues"] = (issues, '"changed-comment-count"')
+    assert any(path == ROOT + "/issues/1/comments" and params.get("since") == work.stamp(WED)
+               for path, params, _ in mock["requests"])
 
 
 def test_escalation_stales_on_deleted_input_and_work_remains_after_close(conn, source):
     mock, run, _, _ = source
     run()
+    run("agent")
     item = work.work_item_detail(conn, "demo", "PR", 12)
     event = next(e for e in item["events"] if e["kind"] == "REVIEW_COMMENT")
     conn.execute("INSERT INTO escalation(work_item_id, kind, question, context, recommended, created_at) "
@@ -228,12 +204,17 @@ def test_escalation_stales_on_deleted_input_and_work_remains_after_close(conn, s
                  (item["item"]["id"], json.dumps({"event_id": event["id"]}), WED.isoformat()))
     mock["github_answers"][ROOT + "/pulls/12/comments"] = ([], '"deleted"')
     mock["github_answers"][ROOT + "/pulls/comments/42"] = ({"message": "Not Found"}, None, 404)
-    run("pulls", 15)
+    run("agent", 15)
     item = work.work_item_detail(conn, "demo", "PR", 12)
     assert item["escalation"] is None and item["escalation_history"][0]["state"] == "STALE"
     assert any(e["github_id"] == event["github_id"] for e in item["events"])
     mock["pulls"][0]["pr"].update(state="closed", merged_at="2026-11-25T02:18:00Z", updated_at="2026-11-25T02:18:00Z")
-    mock["github_answers"][ROOT + "/issues"][0][0]["state"] = "closed"
+    answers = mock["github_answers"]
+    answers[ROOT + "/issues"][0][0]["state"] = "closed"
+    answers[ROOT + "/issues"] = (answers[ROOT + "/issues"][0], '"closed-issues"')
+    answers[ROOT + "/issues/1"] = (answers[ROOT + "/issues"][0][0], None)
+    answers[ROOT + "/pulls/12"][0].update(mock["pulls"][0]["pr"])
+    run("agent", 30)
     run("pulls", 30)
     out = run("issues", 45)
     assert work.my_prs(conn)["items"][0]["state"] == "MERGED"
@@ -257,6 +238,8 @@ def test_needs_you_counts_each_category(conn, source):
     for path in ("/issues/19/timeline", "/issues/19/comments", "/pulls/19/comments"):
         mock["github_answers"][ROOT + path] = ([], None)
     run()
+    mock["github_answers"][ROOT + "/branches/dev"] = ({"commit": {"sha": "fixture-dev"}}, None)
+    run("agent")
     pr = work.work_item_detail(conn, "demo", "PR", 19)
     assert pr["item"]["state"] == "NEW_INPUT"
     conn.execute("INSERT INTO work_control(source_id, kind, number, control, note, at) VALUES (?, 'PR', 19, 'DISMISS_INPUT', ?, ?)",
@@ -264,16 +247,17 @@ def test_needs_you_counts_each_category(conn, source):
     initial = work.work_item_detail(conn, "demo", "PR", 12)["item"]
     conn.execute("INSERT INTO escalation(work_item_id, kind, question, recommended, created_at) VALUES (?, 'UNSURE', ?, 0, ?)",
                  (initial["id"], "Which colour?", WED.isoformat()))
-    run("pulls", 15)
+    run("agent", 15)
     needs = work.needs_you(conn, "DEMO")
     assert needs["count"] == 4
     assert {entry["kind"] for entry in needs["items"]} == {"ESCALATION", "READY_TO_MERGE", "REVIEW_OWED", "GATE"}
     assert next(entry["gate"]["id"] for entry in needs["items"] if entry["kind"] == "GATE") == gate
 
 
-def test_newer_live_links_replace_snapshot_links_including_empty_updates(conn, source):
+def test_live_links_replace_snapshot_links_including_empty_updates(conn, source):
     mock, run, _, _ = source
     snapshot = run().snapshot_id
+    run("agent")
     sid = work.my_prs(conn)["items"][0]["source_id"]
     keys = {(sid, "PR", 12)}
     current = rows(conn, "link", snapshot)
@@ -290,8 +274,11 @@ def test_newer_live_links_replace_snapshot_links_including_empty_updates(conn, s
     timeline.append(dict(timeline[1], id=76, source={"issue": {
         "html_url": "https://github.com/synthetic-neighbour/untracked/pull/9"}}))
     mock["github_answers"][ROOT + "/issues/1/timeline"] = timeline, '"reconnected"'
-    snap = run("issues", 90).snapshot_id
-    assert {(link["from_number"], link["to_number"]) for link in rows(conn, "link", snap)
+    issues = mock["github_answers"][ROOT + "/issues"][0]
+    issues[0]["updated_at"] = "2026-11-25T03:20:00Z"
+    mock["github_answers"][ROOT + "/issues"] = (issues, '"updated-issues"')
+    run("agent", 90)
+    assert {(link["from_number"], link["to_number"]) for link in conn.execute("SELECT * FROM work_link WHERE gone_at IS NULL")
             if link["kind"] == "CLOSES" and link["to_source_id"] is not None} == {(12, 1), (13, 1)}
     assert any(edge["kind"] == "CLOSES" and edge["source"][1] == "OUTSIDE" and edge["target"] == (sid, "ISSUE", 1)
                for edge in work.graph_data(conn)["links"])
@@ -299,16 +286,16 @@ def test_newer_live_links_replace_snapshot_links_including_empty_updates(conn, s
 
 def test_source_modes_and_controls_are_audited(conn, source):
     _, run, _, _ = source
-    run()
+    run("agent")
     sid = work.my_prs(conn)["items"][0]["source_id"]
     conn.execute("INSERT INTO source_agent(source_id) VALUES (?)", (sid,))
     assert work.my_prs(conn)["items"][0]["agent_mode"] == "OFF"
     conn.execute("UPDATE source_agent SET mode = 'ASK' WHERE source_id = ?", (sid,))
-    run("pulls", 15)
+    run("agent", 15)
     assert work.my_prs(conn)["items"][0]["turn"] == "OWNER"  # Write credentials are absent.
     conn.execute("INSERT INTO work_control(source_id, kind, number, control, at) VALUES (?, 'PR', 12, 'PAUSED', ?)",
                  (sid, WED.isoformat()))
-    run("pulls", 30)
+    run("agent", 30)
     assert work.my_prs(conn)["items"][0]["turn"] == "OWNER"
     with pytest.raises(sqlite3.IntegrityError, match="append only"):
         conn.execute("DELETE FROM work_control")
@@ -318,7 +305,7 @@ def test_source_modes_and_controls_are_audited(conn, source):
 def test_program_link_wins_and_model_carries_quote(conn, source):
     _, run, pid, _ = source
     snap = run().snapshot_id
-    sid = work.my_prs(conn)["items"][0]["source_id"]
+    sid = hand.list_sources(conn, pid)[0]["id"]
     items = {}
     for table, kind in (("pr_state", "PR"), ("issue_state", "ISSUE")):
         for row in rows(conn, table, snap):

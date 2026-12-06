@@ -103,22 +103,10 @@ def test_team_file_upload_and_project_owner_forms(client, conn, monkeypatch):
     outsider = hand.add_person(conn, "Outside fixture")
     hand.set_setting(conn, "owner_person_id", str(outsider))
 
-    overview = client.get("/settings/project?p=TPL").text
-    assert "My work tracks" in overview and "Default (Outside fixture)" in overview
-    assert 'value="%d" selected' % alex not in overview
-    outside = post(client, "/p/TPL/my-work", {"owner_person_id": str(outsider)})
-    assert "My work settings saved." in outside.text
-    assert hand.get_project(conn, "TPL")["owner_person_id"] == outsider
-    assert outsider in {member["id"] for member in hand.project_team_details(conn, project)}
-
-    selected = post(client, "/p/TPL/my-work", {"owner_person_id": str(alex)})
-    assert 'value="%d" selected' % alex in selected.text and "alexchen-example" in selected.text
-    post(client, "/p/TPL/my-work", {"person_id": str(alex), "github_login": "@Alex-New"})
-    assert work.owner_logins(conn, project) == ({"alex-new"}, "")
     general = client.get("/settings/general").text
-    assert "Default My work person (used when a project has none)" in general
-    assert "Alex-New" in general and hand.get_project(conn, "TPL")["name"] in general
-    failed = post(client, f"/settings/people/{sam}", {"name": "Renamed fixture", "github_login": "alex-new"})
+    assert "You in the People list (used by the daily digest)" in general
+    assert "alexchen-example" in general and hand.get_project(conn, "TPL")["name"] in general
+    failed = post(client, f"/settings/people/{sam}", {"name": "Renamed fixture", "github_login": "alexchen-example"})
     assert "already belongs to Alex Chen" in failed.text
     assert hand.person_with_github(conn, sam)["display_name"] == "Sam Rivera"
     post(client, f"/settings/people/{sam}", {"name": "Renamed fixture", "github_login": "Sam-New"})
@@ -126,7 +114,7 @@ def test_team_file_upload_and_project_owner_forms(client, conn, monkeypatch):
     assert (sam_row["display_name"], sam_row["github_login"]) == ("Renamed fixture", "Sam-New")
 
     sources = client.get("/settings/project?p=TPL&tab=sources").text
-    assert "Developer" in sources and "Alex-New" in sources and "Sam-New" in sources
+    assert "Developer" in sources and "alexchen-example" in sources and "Sam-New" in sources
     post(client, "/p/TPL/onboard", {"action": "save-team", "team": "Renamed fixture"})
     assert hand.project_team(conn, project) == ["Renamed fixture"]
     assert hand.project_team_details(conn, project)[0]["role"] == "Reviewer"

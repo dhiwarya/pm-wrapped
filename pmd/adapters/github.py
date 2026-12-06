@@ -118,6 +118,14 @@ def pull_rows(entry, *, base, patterns, task_rx):
     return row, reviews
 
 
+def issue_row(issue, *, base):
+    return {**base, "number": issue["number"], "title": issue.get("title", "")[:300], "state": issue.get("state", ""),
+            "assignees": ";".join(a.get("login", "") for a in issue.get("assignees") or []),
+            "labels": ";".join(lbl.get("name", "") for lbl in issue.get("labels") or []),
+            "updated_at": issue.get("updated_at", "") or "",
+            **object_ref(base["source_id"], "ISSUE", issue["number"], issue.get("html_url", ""))}
+
+
 def extract(folder: Path, *, source_id: int, project_id: int, snapshot_id: int, branch_pattern: str, task_key_pattern: str) -> Result:
     result = Result()
     pulls_file, issues_file = folder / "pulls.json", folder / "issues.json"
@@ -135,9 +143,5 @@ def extract(folder: Path, *, source_id: int, project_id: int, snapshot_id: int, 
             result.add("review_state", review)
     if issues_file.is_file():
         for issue in json.loads(issues_file.read_text(encoding="utf-8")):
-            result.add("issue_state", {**base, "number": issue["number"], "title": issue.get("title", "")[:300], "state": issue.get("state", ""),
-                                       "assignees": ";".join(a.get("login", "") for a in issue.get("assignees") or []),
-                                       "labels": ";".join(lbl.get("name", "") for lbl in issue.get("labels") or []),
-                                       "updated_at": issue.get("updated_at", "") or "",
-                                       **object_ref(source_id, "ISSUE", issue["number"], issue.get("html_url", ""))})
+            result.add("issue_state", issue_row(issue, base=base))
     return result

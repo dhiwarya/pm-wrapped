@@ -4,11 +4,10 @@ import json
 import math
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from ..data import work
-from ..rules import schedule
 from . import decide
 
 DAY_LIMIT = 2
@@ -275,13 +274,13 @@ def _candidate(conn, item, now, provider, available, max_attempts):
                                                attempts=attempts(conn, item, kind, now), budget=available,
                                                max_attempts=max_attempts, provider=provider)
         if blocked:
-            reason = {"R-W6 case 4": "Outside the project team", "R-W6 case 9": "USD budget left below 1 cent",
+            reason = {"R-W6 case 4": "GitHub login missing", "R-W6 case 9": "USD budget left below 1 cent",
                       "R-W8": "Today's attempt limit reached"}[blocked[1]]
             # Other model actions still take a slot to record their existing escalation.
             if kind == "CHAT":
                 take_slot = False
         elif issue and item["author_raw"] not in trusted_authors(conn, item):
-            reason = "Outside the project team"
+            reason = "Issue author login missing"
     return Candidate(priority, kind, item, events, record, reason, escalation_id, take_slot and item["mode"] != "OFF")
 
 
@@ -328,35 +327,6 @@ def candidates(conn, now, *, item_ids=None, financials=None):
     return sorted(selected, key=lambda c: (c.item["kind"] == "ISSUE", c.priority, c.item["id"]))
 
 
-def _next_cycle(conn, now):
-    from ..run.controller import _due, tz_of
-
-    zone = tz_of(conn)
-    local = now.astimezone(zone)
-    try:
-        start, end = map(time.fromisoformat, work.setting(conn, "work_hours", schedule.WORK_HOURS).split("-"))
-    except ValueError:
-        return None, ()
-    feeds = [name for name in ("PULLS", "ISSUES") if work.setting(conn, f"feed.{name.lower()}.enabled", "1") == "1"]
-    if not feeds:
-        return None, ()
-    # This is the installed weekday systemd timer's 07..19:00/15 cadence.
-    host = now.astimezone()
-    first = host.replace(minute=host.minute // 15 * 15, second=0, microsecond=0) + timedelta(minutes=15)
-    for step in range(7 * 24 * 4):
-        moment = datetime.fromtimestamp(first.timestamp() + step * 900).astimezone()
-        displayed = moment.astimezone(zone)
-        if moment.weekday() < 5 and 7 <= moment.hour < 20 and start <= displayed.time() < end:
-            due = tuple(feed for feed in feeds if _due(conn, feed, moment, zone))
-            if due:
-                return displayed, due
-    return None, ()
-
-
-def next_tick(conn, now):
-    return _next_cycle(conn, now)[0]
-
-
 def _seconds(start, end):
     return max(0, int((end - datetime.fromisoformat(start)).total_seconds()))
 
@@ -371,20 +341,14 @@ def snapshot(conn, now, *, data_dir=None, project_key=None):
     token = work.write_token_status(data_dir) if data_dir is not None else "Missing"
     financials = spend(conn, local)
     daily, spent, count = financials
-    slots = int(work.setting(conn, "agent_actions_per_tick"))
-    upcoming, due = _next_cycle(conn, now)
     heartbeat_age = work.agent_service_age(conn, now)
     polled_at = work.setting(conn, "agent_service_polled_at")
     status = {
-        **work.agent_model(conn), "write_token": token, "paused": work.agent_paused(conn), "actions_per_tick": slots,
+        **work.agent_model(conn), "write_token": token, "paused": work.agent_paused(conn),
         "daily_budget": daily, "claude_spend": spent, "action_count": count,
         "service_running": heartbeat_age is not None,
         "service_poll_age": _seconds(polled_at, now) if heartbeat_age is not None and polled_at else heartbeat_age,
         "service_error": work.setting(conn, "agent_service_error", ""),
-        "next_tick": upcoming.isoformat() if upcoming else None,
-        "tick_label": upcoming.strftime("%H:%M") if upcoming else "",
-        "tick_display": (upcoming.strftime("%H:%M") if upcoming.date() == local.date()
-                         else upcoming.strftime("%a %H:%M")) if upcoming else "Unscheduled",
     }
     sources = [dict(row) for row in conn.execute("""
         SELECT s.id, s.github_repo AS repository, p.key AS project_key, coalesce(a.mode, 'OFF') AS mode
@@ -427,11 +391,7 @@ def snapshot(conn, now, *, data_dir=None, project_key=None):
 
     queued, held, off_counts = [], [], Counter()
     position = 0
-    tick_position = 0
-    in_cycle = lambda c: ("ISSUES" if c.item["kind"] == "ISSUE" else "PULLS") in due
-    in_service = lambda c: status["service_running"] and c.item["kind"] == "PR"
-    for candidate in sorted(candidates(conn, local, financials=financials), key=lambda c: (
-            not in_service(c), not in_cycle(c) if not in_service(c) else False)):
+    for candidate in candidates(conn, local, financials=financials):
         item = visible.get(candidate.item["id"])
         if not item or item["id"] in active:
             continue
@@ -442,7 +402,6 @@ def snapshot(conn, now, *, data_dir=None, project_key=None):
         reason = candidate.reason or ("Write token missing" if token == "Missing" else "")
         if candidate.take_slot and token != "Missing":
             position += 1
-            tick_position += not in_service(candidate)
         if reason:
             if in_scope(item):
                 entry.update(reason=reason, escalation_href=(
@@ -451,8 +410,7 @@ def snapshot(conn, now, *, data_dir=None, project_key=None):
                 held.append(entry)
         else:
             if in_scope(item):
-                entry.update(position=position, service=in_service(candidate),
-                             next_tick=in_cycle(candidate) and tick_position <= slots)
+                entry.update(position=position, service=status["service_running"])
                 queued.append(entry)
     needs_you = [dict(escalation, item=item, href=f"{item['href']}#escalation-{escalation['id']}")
                  for item in visible.values() if in_scope(item) and item["github_state"] == "OPEN"

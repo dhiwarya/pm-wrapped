@@ -8,19 +8,17 @@ from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
-from time import monotonic
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ..adapters import Result, aidlc, github as gh_adapter, links as link_adapter, object_list, wbs
 from ..config import Config
-from ..data import db, retention, run as R, work as W
+from ..data import db, retention, run as R
 from ..data.views import local_day_bounds, prose_limit_reached
 from ..model import provider
 from ..rules import compare, schedule
 from ..rules.workdays import working_days_between
 from ..sources import git
 from ..sources.github import ISSUE_STEPS, PULL_STEPS, GitHubError, ReadOnlyGitHub, fetch_issues, fetch_pulls, fetch_repo, read_token
-from ..work import state as work_state
 from . import assessment, digest
 from .lock import Busy, exclusive, shared
 from .progress import Progress
@@ -137,9 +135,6 @@ def _recover_interrupted_runs(conn, config, now):
 def tick(config: Config, *, trigger: str, now: datetime | None = None,
          github_factory: GitHubFactory = default_github, model_call=None):
     """Yield one result at a time so the caller can report it before the next read."""
-    from ..work.loop import WorkCycle
-
-    work_cycle = WorkCycle()
     scheduled = trigger.upper() == "SCHEDULE"
     with closing(db.open_store(config.db_path)) as conn:
         _recover_interrupted_runs(conn, config, now)
@@ -165,7 +160,7 @@ def tick(config: Config, *, trigger: str, now: datetime | None = None,
                     progress.step(schedule.FEED_LABELS[name])
                     try:
                         outcome = _execute(config, name.upper(), trigger, None, None, moment, github_factory,
-                                           model_call, check_due=scheduled, work_cycle=work_cycle, parent_run_id=run_id)
+                                           model_call, check_due=scheduled, parent_run_id=run_id)
                     except Exception as exc:  # the rest of the due feeds still run
                         outcome = Outcome(None, "FAILED", f"{type(exc).__name__}: {exc}")
                     if outcome.result == "REFUSED" and outcome.message.startswith("A run or onboarding is in progress"):
@@ -185,7 +180,7 @@ def tick(config: Config, *, trigger: str, now: datetime | None = None,
 
 
 def _execute(config, name, trigger, project_key, source_key, now, github_factory, model_call, *, check_due=False,
-             work_cycle=None, parent_run_id=None):
+             parent_run_id=None):
     now = now or datetime.now(UTC)
     try:
         with exclusive(config.data_dir / "locks" / f"{name.lower()}.lock", name.lower()):
@@ -194,14 +189,13 @@ def _execute(config, name, trigger, project_key, source_key, now, github_factory
                 if check_due and not _due(conn, name, now, tz_of(conn)):
                     return Outcome(None, "SKIPPED", "the feed is no longer due")
                 return _run(conn, config, name, trigger.upper(), project_key, source_key, now,
-                            github_factory, model_call or provider.call, work_cycle=work_cycle, parent_run_id=parent_run_id)
+                            github_factory, model_call or provider.call, parent_run_id=parent_run_id)
     except Busy as exc:
         return Outcome(None, "REFUSED", str(exc))
 
 
 def _run(conn, config, name, trigger, project_key, source_key, now, github_factory, model_call, *,
-         work_cycle=None, parent_run_id=None):
-    started = monotonic()
+         parent_run_id=None):
     tz = tz_of(conn)
     local_now = now.astimezone(tz)
     day = local_now.date()
@@ -266,7 +260,7 @@ def _run(conn, config, name, trigger, project_key, source_key, now, github_facto
                 snapshot_time = max(now, datetime.fromisoformat(current["created_at"])) if current else now
                 snap = R.new_snapshot(conn, run_id, snapshot_time)
                 _merge(conn, prior, snap, run_id, name, projects, sources, source_key, fetched, prose, local_now,
-                       publish_work=True)
+                       report_link_problems=True)
                 if name in HEALTH_REFRESH:
                     _publish_health(conn, prior, snap, projects, local_now, judgments, preserve=name not in ("BASELINE", "HEALTH"))
                 digest_text = _write_changes(conn, run_id, name, snap, current, projects, now, local_now)
@@ -274,14 +268,6 @@ def _run(conn, config, name, trigger, project_key, source_key, now, github_facto
                 R.publish(conn, snap)
                 R.end_run(conn, run_id, result, **R.model_totals(conn, run_id))
         published = True
-        if name in ("PULLS", "ISSUES"):
-            from ..work.loop import run_tick
-
-            observed = {(sid, number): payload for (sid, part), read in fetched.items() if part == name and read.read
-                        for number, payload in read.objects.items()}
-            if problem := run_tick(conn, config, run_id, now=local_now, observed=observed, github_factory=github_factory,
-                                   part=name, cycle=work_cycle, service_now=now + timedelta(seconds=monotonic() - started)):
-                problems.append(problem)
         if digest_text is not None:
             _write_digest_file(conn, config, run_id, day, digest_text)
         return Outcome(run_id, result, snapshot_id=snap, problems=problems)
@@ -359,11 +345,8 @@ def _fetch(conn, config, run_id, name, projects, sources, source_key, checkpoint
 
     def log_request(method, host, path, status):
         R.log_request(conn, run_id=run_id, onboarding_id=None, method=method, host=host, path=path, status=status)
-        if owners:
-            W.log_request(conn, tick_id=run_id, method=method, host=host, path=path, status=status, at=R.stamp())
 
     for p in projects:
-        owners, _ = W.owner_logins(conn, p["id"])
         for s in sources[p["id"]].values():
             if source_key and s["key"] != source_key:
                 continue
@@ -408,9 +391,7 @@ def _fetch(conn, config, run_id, name, projects, sources, source_key, checkpoint
                         read_at = legacy[0] if legacy else ""
                     since = datetime.fromisoformat(read_at) if read_at else None
                     fetch = {"BASELINE": fetch_repo, "PULLS": fetch_pulls, "ISSUES": fetch_issues}[name]
-                    known = W.poll_records(conn, sid, owners)
-                    counts = fetch(client, s["github_repo"], folder, since=since, now=now, owners=owners,
-                                   known_work=known if name == "BASELINE" else known[name],
+                    counts = fetch(client, s["github_repo"], folder, since=since, now=now,
                                    progress=progress.reporter(prefix))
                     client.save_cache(cache)
                 parsed = gh_adapter.extract(folder, source_id=sid, project_id=p["id"], snapshot_id=0,
@@ -708,7 +689,7 @@ def _github_inputs(conn, previous, snap, sid, part, objects):
     return inputs
 
 
-def _merge(conn, previous, snap, run_id, name, projects, sources, source_key, fetched, prose, local_now, *, publish_work=False):
+def _merge(conn, previous, snap, run_id, name, projects, sources, source_key, fetched, prose, local_now, *, report_link_problems=False):
     """Apply the prepared source reads to whichever snapshot precedes this one."""
     scope = {p["id"]: p for p in projects}
     parts = SOURCE_PARTS if name == "BASELINE" else (name,) if name in SOURCE_PARTS else ()
@@ -849,13 +830,11 @@ def _merge(conn, previous, snap, run_id, name, projects, sources, source_key, fe
                                        source_ids=prose.keys())
 
     if name in LINK_REFRESH:
-        items, repositories, links, problems = _rebuild_links(conn, previous, snap, local_now.date())
-        if publish_work:
+        problems = _rebuild_links(conn, previous, snap, local_now.date())
+        if report_link_problems:
             for problem in problems:
                 R.add_problem(conn, run_id=run_id, stage="ST-2", adapter=problem.adapter,
                               path=problem.path, reason=problem.reason)
-            if {"PULLS", "ISSUES"} & set(parts):
-                _update_work(conn, snap, stamp, fetched, items, repositories, links)
 
 
 def _rebuild_links(conn, previous, snap, today):
@@ -904,94 +883,7 @@ def _rebuild_links(conn, previous, snap, today):
     # DEPENDS_ON and STACKED_ON may both point to the same open PR.
     R.insert_many(conn, "blocker", list({(r["src_source_id"], r["subject_type"], r["subject_key"], r["kind"], r["detail"]): r
                                         for r in found}.values()))
-    return items, sources, links, derived.problems
-
-
-def _update_work(conn, snap, stamp, fetched, items, sources, links):
-    owners = {pid: W.owner_logins(conn, pid)[0] for pid in {source["project_id"] for source in sources.values()}}
-    if not any(owners.values()):
-        return
-    reviews = {}
-    for row in conn.execute("SELECT * FROM review_state WHERE snapshot_id = ? ORDER BY reviewer_raw", (snap,)):
-        reviews.setdefault((row["source_id"], "PR", row["pr_number"]), []).append(dict(row))
-    def owner_items():
-        return W.my_prs(conn)["items"] + W.my_issues(conn)["items"]
-
-    def identity(item):
-        return item["source_id"], item["kind"], item["number"]
-
-    prior = {identity(item) for item in owner_items() if item["github_state"] == "OPEN"}
-    service_poll = W.setting(conn, "agent_service_polled_at")
-    seen_pulls = {}
-    for key, item in items.items():
-        sid, kind, number = key
-        read = fetched.get((sid, "PULLS"))
-        if kind != "PR" or not read or not read.read or number not in read.objects:
-            continue
-        for role in ("PR", "REVIEW_OWED"):
-            source = sources[sid]
-            if role == "PR" and service_poll and conn.execute("""
-                SELECT 1 FROM work_item WHERE source_id = ? AND kind = 'PR' AND number = ? AND checked_at > ?
-            """, (sid, number, stamp)).fetchone():
-                # An overlapping poll has already published a newer work item.
-                continue
-            outcome = W.update_item(conn, source, item["row"], item["payload"], role,
-                                    owners[source["project_id"]], reviews.get(key, []), stamp)
-            if role == "PR" and outcome:
-                seen_pulls[key] = outcome
-
-    closing = {}
-    for link in links:
-        if link["kind"] != "CLOSES":
-            continue
-        start, target = link_adapter.endpoints(link)
-        if start in items and items[start]["row"]["state"] == "OPEN":
-            classification = seen_pulls.get(start)
-            if not classification:
-                saved = conn.execute("SELECT state, turn, details, github_state FROM work_item "
-                                     "WHERE source_id = ? AND kind = ? AND number = ?", start).fetchone()
-                if saved and saved["github_state"] == "OPEN":
-                    classification = work_state.State(saved["state"], saved["turn"],
-                                                      json.loads(saved["details"]).get("turn_reviewer", ""))
-                else:
-                    classification = work_state.pr_state(items[start]["row"], reviews=reviews.get(start, ()))
-            closing.setdefault(target, []).append({
-                "classification": classification, "item": {"source_key": sources[start[0]]["key"],
-                "repository": sources[start[0]]["github_repo"], "number": start[2], "title": items[start]["row"]["title"],
-                "url": items[start]["row"]["src_url"], "state": classification.state},
-            })
-    for key, item in items.items():
-        sid, kind, number = key
-        if kind != "ISSUE":
-            continue
-        read = fetched.get((sid, "ISSUES"))
-        observed = bool(read and read.read and number in read.objects)
-        if observed or key in prior:
-            candidates = sorted(closing.get(key, ()), key=lambda value: (
-                value["item"]["repository"], value["item"]["number"]))
-            chosen = next(iter(candidates), None)
-            if not chosen:
-                # A draft created after publication is a work item before the
-                # pulls feed has published its first snapshot row.
-                saved = conn.execute("""
-                    SELECT json_extract(details, '$.closing_pr') FROM work_item
-                    WHERE source_id = ? AND kind = 'ISSUE' AND number = ?
-                """, (sid, number)).fetchone()
-                if saved and saved[0]:
-                    linked = json.loads(saved[0])
-                    if linked["repository"] == sources[sid]["github_repo"] and (sid, "PR", linked["number"]) not in items:
-                        pr = conn.execute("""
-                            SELECT state, turn FROM work_item WHERE source_id = ? AND kind = 'PR'
-                              AND number = ? AND github_state = 'OPEN'
-                        """, (sid, linked["number"])).fetchone()
-                        if pr:
-                            chosen = {"item": linked, "classification": work_state.State(pr["state"], pr["turn"])}
-            source = sources[sid]
-            W.update_item(conn, source, item["row"], item["payload"], kind, owners[source["project_id"]], [], stamp,
-                          closing_pr=chosen, observed=observed)
-    keys = {identity(item) for item in owner_items()}
-    link_stamp = conn.execute("SELECT created_at FROM snapshot WHERE id = ?", (snap,)).fetchone()[0]
-    W.replace_links(conn, keys, links, link_stamp, removed=prior - keys)
+    return derived.problems
 
 
 def _holidays(conn, pid):

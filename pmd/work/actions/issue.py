@@ -96,7 +96,7 @@ def act(tick, item, raw, kind, *, response=None, approval=None, owner_text="", o
             return
         write_item(tick.conn, item["id"])
         if login(raw.get("user")) not in queue.trusted_authors(tick.conn, item):
-            attempt.escalate("RULE", "The issue was opened by someone outside the project team.", "R-W6 case 4")
+            attempt.escalate("RULE", "The issue author has no GitHub login.", "R-W6 case 4")
             return
         inputs = issue_input(tick, item, raw)
         if owner_text:
@@ -275,7 +275,7 @@ def _fresh_issue(tick, item, gh):
             or not owner_issue(raw, owners)):
         raise BranchRefused("GitHub did not confirm that this issue is open and assigned to the owner.")
     if login(raw.get("user")) not in queue.trusted_authors(tick.conn, item):
-        raise BranchRefused("The issue author is no longer on the project team.")
+        raise BranchRefused("GitHub did not confirm the issue author’s login.")
     return item
 
 
@@ -362,7 +362,7 @@ def _deliver(tick, item, action, checked, tree, gh, approval):
 
 
 def _record_pull(tick, item, pr, branch, base, sha, url):
-    # The pulls feed will hydrate reviews and CI on its next read.
+    # The service will hydrate reviews and CI on its next read.
     owners, _ = work.owner_logins(tick.conn, item["project_id"])
     if pr.get("state") != "open" or not owner_pull(pr, owners) or not decide.pull_repository(pr, item["repository"]):
         return

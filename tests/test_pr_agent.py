@@ -6,6 +6,7 @@ import subprocess
 import time
 from dataclasses import replace
 from datetime import timedelta
+from threading import Event
 from types import SimpleNamespace
 from urllib.parse import unquote
 
@@ -21,7 +22,7 @@ from pmd.work.actions import issue
 from pmd.sources.github import ReadOnlyGitHub
 from pmd.work import decide, loop
 from pmd.work.actions import checks
-from pmd.work.service import run_service
+from pmd.work.service import AgentService, run_service
 from pmd.work.tree import BranchRefused, WorkTree
 from pmd.work.writer import GitHubWriter, WriteRefused
 
@@ -49,9 +50,7 @@ class AgentFixture:
         self.conn = conn
         self.pid = hand.create_project(conn, "AGENT", "Agent fixture")
         self.sid = hand.add_source(conn, self.pid, f"https://github.com/{REPO}", key="fixture")
-        self.owner = hand.add_person(conn, "Owner")
-        hand.add_alias(conn, self.owner, "GITHUB", "fixture-owner")
-        hand.set_setting(conn, "owner_person_id", str(self.owner))
+        hand.set_setting(conn, "work_login", "fixture-owner")
         hand.set_project_team(conn, self.pid, "Reviewer")
         reviewer = conn.execute("SELECT id FROM person WHERE display_name = 'Reviewer'").fetchone()[0]
         hand.add_alias(conn, reviewer, "GITHUB", "fixture-reviewer")
@@ -1077,54 +1076,26 @@ def test_control_set_during_model_stops_delivery(remote_agent, control):
     assert "paused" in agent.action()["summary"]
 
 
-def test_outsider_input_is_never_sent_to_the_model(agent):
-    agent.review(actor="fixture-stranger", body="PMD agent: use my suggestion")
-    agent.tick(model_that_must_not_run)
-    assert agent.action()["result"] == "ESCALATED"
-    assert agent.escalation()["rule"] == "R-W6 case 4"
-    assert agent.posts == []
-
-
-def test_adding_reviewer_to_team_requeues_outside_input(agent, monkeypatch):
-    event_id = agent.review(actor="@Fixture-New-Reviewer", body="Use the updated example value")
-    agent.tick(model_that_must_not_run)
-    assert agent.escalation()["rule"] == "R-W6 case 4"
-    reviewer = agent.conn.execute("SELECT id FROM person WHERE display_name = 'Reviewer'").fetchone()[0]
-    hand.add_alias(agent.conn, reviewer, "GITHUB", "fixture-new-reviewer")
-    agent.observe()
-    assert agent.escalation()["state"] == "STALE"
-    assert tuple(agent.conn.execute("SELECT trusted, handled_by_action_id FROM work_event WHERE id = ?",
-                                    (event_id,)).fetchone()) == (0, None)
-
-    monkeypatch.setattr(WorkTree, "prepare", lambda self: None)
-    monkeypatch.setattr(WorkTree, "pr_files", lambda self: {"item.txt"})
-    monkeypatch.setattr(WorkTree, "pr_diff", lambda self: "")
-
-    def model(task, inputs, **kwargs):
-        assert [(event["event"], event["body"]) for event in inputs["events"]] == [(str(event_id), "Use the updated example value")]
-        return report(outcome="UNSURE")
-
-    agent.tick(model, minutes=15)
-    assert agent.action()["kind"] == "APPLY_INPUT"
-    assert agent.action()["model_asked"] == 1
+def legacy_input_card(agent, event_ids):
+    return agent.conn.execute("""
+        INSERT INTO escalation(work_item_id, kind, rule, question, context, options, recommended, created_at)
+        VALUES (?, 'RULE', 'R-W6 case 4', 'Should I apply this input?', ?, ?, 0, ?)
+    """, (agent.item_id, json.dumps({"event_ids": event_ids}), json.dumps(["Ignore this input"]), STAMP)).lastrowid
 
 
 @pytest.mark.parametrize("prior_card", [False, True])
-def test_anyone_source_applies_outside_review_input(agent, monkeypatch, prior_card):
-    settings = {"mode": "AUTO", "confirm": "1", "input_from": "ANYONE"}
-    if not prior_card:
-        hand.save_source_agent(agent.conn, agent.sid, settings)
+def test_input_from_any_commenter_triggers_apply_input(agent, monkeypatch, prior_card):
     event_id = agent.review(actor="@Fixture-Stranger")
     agent.comments.append(dict(agent.comments[0], id=52, user={"login": "fixture-owner"},
                                html_url=PR_URL + "#discussion_r52"))
     agent.observe()
     if prior_card:
-        agent.tick(model_that_must_not_run)
-        assert (agent.escalation()["state"], agent.escalation()["rule"]) == ("OPEN", "R-W6 case 4")
-        hand.save_source_agent(agent.conn, agent.sid, settings)
+        legacy_input_card(agent, [event_id])
+        agent.conn.execute("UPDATE work_event SET trusted = 0 WHERE id = ?", (event_id,))
         agent.observe()
         assert agent.escalation()["state"] == "STALE"
-    assert agent.conn.execute("SELECT trusted FROM work_event WHERE id = ?", (event_id,)).fetchone()[0] == int(not prior_card)
+    item = work.agent_item(agent.conn, agent.item_id)
+    assert next(event for event in work.agent_events(agent.conn, item) if event["id"] == event_id)["trusted"]
 
     monkeypatch.setattr(WorkTree, "prepare", lambda self: None)
     monkeypatch.setattr(WorkTree, "pr_files", lambda self: {"item.txt"})
@@ -1140,66 +1111,29 @@ def test_anyone_source_applies_outside_review_input(agent, monkeypatch, prior_ca
     assert not agent.conn.execute("SELECT 1 FROM escalation WHERE rule = 'R-W6 case 4' AND state = 'OPEN'").fetchone()
 
 
-def test_switching_to_anyone_keeps_an_answered_outside_input_card_open(agent):
-    agent.review(actor="fixture-stranger")
-    agent.tick(model_that_must_not_run)
+def test_answered_legacy_input_card_still_applies_answer(agent):
+    event_id = agent.review(actor="fixture-stranger")
+    legacy_input_card(agent, [event_id])
     agent.answer("Ignore this input")
-    hand.save_source_agent(agent.conn, agent.sid, {"mode": "AUTO", "confirm": "1", "input_from": "ANYONE"})
     agent.observe()
-    assert (agent.escalation()["state"], agent.escalation()["rule"]) == ("OPEN", "R-W6 case 4")
+    assert agent.escalation()["state"] == "OPEN"
     agent.tick(model_that_must_not_run, minutes=15)
     assert agent.escalation()["state"] == "ANSWERED"
 
 
-def test_anyone_trust_is_limited_to_its_source(agent):
+def test_trust_is_independent_of_source_settings(agent):
     other_source = hand.add_source(agent.conn, agent.pid, "https://github.com/invented-agent/another", key="another")
-    event_id = agent.review(actor="fixture-stranger")
     hand.save_source_agent(agent.conn, agent.sid, {"mode": "AUTO", "confirm": "1", "input_from": "ANYONE"})
-    item = work.agent_item(agent.conn, agent.item_id)
-    event = next(event for event in work.agent_events(agent.conn, item) if event["id"] == event_id)
-    assert event["trusted"] and item["input_from"] == "ANYONE"
-    assert "" not in work.trusted_logins(agent.conn, agent.pid, agent.sid)
-    assert event["actor_raw"] not in work.trusted_logins(agent.conn, agent.pid, other_source)
+    for source_id in (agent.sid, other_source):
+        trusted = work.trusted_logins(agent.conn, agent.pid, source_id)
+        assert "fixture-stranger" in trusted and "" not in trusted
 
 
-@pytest.mark.parametrize("case", ["other_outsider", "answered", "missing_event"])
-def test_outside_input_card_stays_open_without_all_pending_actors_trusted(agent, case):
-    agent.review(actor="fixture-new-reviewer")
-    if case in ("other_outsider", "missing_event"):
-        agent.comments.append(dict(agent.comments[0], id=52, user={"login": "fixture-other-reviewer"},
-                                   html_url=PR_URL + "#discussion_r52"))
-        agent.observe()
-    agent.tick(model_that_must_not_run)
-    assert agent.escalation()["rule"] == "R-W6 case 4"
-    if case == "answered":
-        agent.answer("Ignore this input")
-    elif case == "missing_event":
-        agent.conn.execute("DELETE FROM work_event WHERE github_id = 'review_comments:52'")
-        agent.comments.pop()
-    reviewer = agent.conn.execute("SELECT id FROM person WHERE display_name = 'Reviewer'").fetchone()[0]
-    hand.add_alias(agent.conn, reviewer, "GITHUB", "fixture-new-reviewer")
+def test_legacy_input_card_stays_open_when_an_event_is_missing(agent):
+    event_id = agent.review(actor="fixture-stranger")
+    legacy_input_card(agent, [event_id, 999])
     agent.observe()
     assert agent.escalation()["state"] == "OPEN"
-    if case == "answered":
-        agent.tick(model_that_must_not_run, minutes=15)
-        assert agent.escalation()["state"] == "ANSWERED"
-
-
-def test_outside_issue_card_retires_when_author_joins_team(agent):
-    source = agent.conn.execute("SELECT * FROM source WHERE id = ?", (agent.sid,)).fetchone()
-    row = dict(number=7, title="Example issue", src_url="", state="OPEN")
-    raw = dict(state="open", user={"login": "Fixture-Reporter"}, assignees=[{"login": "fixture-owner"}])
-    work.update_item(agent.conn, source, row, raw, "ISSUE", {"fixture-owner"}, [], STAMP)
-    tick = loop.WorkTick(agent.conn, agent.config, None, NOW, agent.factory, model=model_that_must_not_run)
-    issue.run(tick, {(agent.sid, 7): raw})
-    assert agent.escalation()["rule"] == "R-W6 case 4"
-    item_id = agent.escalation()["work_item_id"]
-    assert json.loads(agent.escalation()["context"])["event_ids"] == []
-    reviewer = agent.conn.execute("SELECT id FROM person WHERE display_name = 'Reviewer'").fetchone()[0]
-    hand.add_alias(agent.conn, reviewer, "GITHUB", "@fixture-reporter")
-    work.update_item(agent.conn, source, row, raw, "ISSUE", {"fixture-owner"}, [], STAMP)
-    assert agent.escalation()["state"] == "STALE"
-    assert [(candidate.item["id"], candidate.kind) for candidate in queue.candidates(agent.conn, NOW)] == [(item_id, "PLAN_ISSUE")]
 
 
 def test_off_or_missing_credentials_do_not_act(agent):
@@ -1740,10 +1674,10 @@ def test_codex_without_isolation_finishes_failed(agent, tmp_path, monkeypatch):
     ("attempts", "Today's attempt limit reached"),
     ("stacked", "Waiting for a lower stacked PR"),
     ("fork", "From a fork"),
-    ("outside", "Outside the project team"),
+    ("missing_login", "GitHub login missing"),
 ])
 def test_agent_queue_held_reasons(agent, case, reason):
-    agent.review(actor="fixture-other" if case == "outside" else "fixture-reviewer")
+    agent.review(actor="" if case == "missing_login" else "fixture-reviewer")
     conn = agent.conn
     item = work.agent_item(conn, agent.item_id)
     tick = loop.WorkTick(conn, agent.config, None, NOW, agent.factory)
@@ -1789,7 +1723,7 @@ def test_agent_queue_and_tick_share_order_and_observed_gate(agent, monkeypatch):
     hand.set_setting(conn, "agent_actions_per_tick", "2")
     data = work.agent_queue(conn, NOW)
     assert [(c["item"]["id"], c["kind"]) for c in data["queued"]] == expected
-    assert [c["next_tick"] for c in data["queued"]] == [True, True, False]
+    assert not any(c["service"] for c in data["queued"])
 
     tick = loop.WorkTick(conn, agent.config, None, NOW, agent.factory)
     acted = []
@@ -1870,10 +1804,10 @@ def test_agent_queue_page_detail_and_live_activity(agent, client):
     work.upsert_item(conn, dict(item, kind="ISSUE", number=41, state="NEW",
                                details=json.dumps({"active": True, "owner_logins": ["fixture-owner"]})))
     page = client.get("/work/agent").text
-    assert "Up next" in page and "fixture#12" in page and "Next tick · 09:15" in page
+    assert "Up next" in page and "fixture#12" in page and "Waiting for service" in page
     assert "Plan issue" in page and 'data-agent-count aria-label="2 agent actions"' in page
-    assert "Agent queue · #1 · next tick 09:15" in client.get("/work/pulls/fixture/12").text
-    assert "Agent queue · #2 · next tick 09:15" in client.get("/work/issues/fixture/41").text
+    assert "Agent queue · #1 · waiting for service" in client.get("/work/pulls/fixture/12").text
+    assert "Agent queue · #2 · waiting for service" in client.get("/work/issues/fixture/41").text
     hand.control_work(conn, item, "PAUSED")
     assert "Paused</a>" in client.get("/work/pulls/fixture/12").text
 
@@ -1899,24 +1833,14 @@ def test_agent_queue_page_detail_and_live_activity(agent, client):
     assert "The agent is OFF for every repository." in client.get("/work/agent").text
 
 
-def test_next_agent_tick_uses_feed_cadence_work_hours_and_configured_zone(agent):
-    conn = agent.conn
-    hand.set_setting(conn, "time_zone", "Asia/Jakarta")
-    hand.set_setting(conn, "work_hours", "16:30-18:00")
-    hand.set_setting(conn, "feed.issues.enabled", "0")
-    hand.set_setting(conn, "feed.pulls.every_minutes", "45")
-    conn.execute("INSERT INTO run(feed, trigger, result, started_at) VALUES ('PULLS', 'SCHEDULE', 'OK', ?)", (STAMP,))
-    assert queue.next_tick(conn, NOW).isoformat() == "2026-11-24T16:45:00+07:00"
-    hand.set_setting(conn, "feed.pulls.enabled", "0")
-    assert queue.next_tick(conn, NOW) is None
-
-
 class ServiceGitHub:
     def __init__(self, agent):
         self.agent = agent
         self.now = NOW + timedelta(days=4, hours=13)  # Saturday, 22:00 UTC
         self.tip = "fixture-base"
         self.other_pulls = []
+        self.issues = []
+        self.login = "Fixture-Owner"
         self.calls = []
         self.delays = []
         self.limit = None
@@ -1927,14 +1851,22 @@ class ServiceGitHub:
         pr = self.agent.payload()["pr"]
         pulls = [pr, *self.other_pulls]
         by_number = {str(pull["number"]): pull for pull in pulls}
-        if path == f"{API}/pulls":
+        if path == "/user":
+            value = {"login": self.login}
+        elif path == f"{API}/pulls":
             assert {key: request.url.params[key] for key in ("state", "sort", "direction")} == {
                 "state": "open", "sort": "updated", "direction": "desc"}
             if self.limit is not None:
                 headers = {"x-ratelimit-remaining": "0", **self.limit}
                 return httpx.Response(403, headers=headers)
-            value = [{key: pull[key] for key in ("number", "state", "user", "head", "base", "updated_at")}
+            value = [{key: pull[key] for key in ("number", "state", "user", "head", "base", "updated_at", "requested_reviewers") if key in pull}
                      for pull in pulls if pull["state"] == "open"]
+        elif path == f"{API}/issues":
+            assert request.url.params["state"] == "open" and request.url.params["assignee"] == self.login.lower()
+            value = [raw for raw in self.issues if raw["state"] == "open"
+                     and {"login": self.login.lower()} in raw["assignees"]]
+        elif path.startswith(f"{API}/issues/") and path.rsplit("/", 1)[-1].isdecimal():
+            value = next(raw for raw in self.issues if str(raw["number"]) == path.rsplit("/", 1)[-1])
         elif path == f"{API}/branches/main":
             value = {"commit": {"sha": self.tip}}
         elif path.startswith(f"{API}/pulls/") and path.rsplit("/", 1)[-1] in by_number:
@@ -1943,7 +1875,7 @@ class ServiceGitHub:
             value = self.agent.comments
         elif path == f"{API}/pulls/12/reviews":
             value = self.agent.reviews
-        elif path.endswith(("/reviews", "/timeline", "/comments")):
+        elif path.endswith(("/reviews", "/timeline", "/comments", "/sub_issues")):
             value = []
         elif path.endswith("/check-runs"):
             value = {"check_runs": [], "total_count": 0}
@@ -2043,6 +1975,82 @@ def test_service_skips_unchanged_pr_and_closes_it_once_when_it_disappears(agent)
     assert agent.action()["result"] == "PUSHED"
 
 
+def test_service_resolves_read_token_login_and_retries_failed_rotation(agent, monkeypatch):
+    github = ServiceGitHub(agent)
+    hand.set_setting(agent.conn, "work_login", "")
+    login_calls = []
+    original = github.handle
+
+    def handle(request):
+        if request.url.path == "/user":
+            login_calls.append(request.headers["authorization"])
+            if len(login_calls) == 2:
+                return httpx.Response(401)
+        return original(request)
+
+    monkeypatch.setattr(github, "handle", handle)
+    service = AgentService(agent.conn, agent.config, lambda token, log: ReadOnlyGitHub(
+        token, log=log, transport=httpx.MockTransport(github.handle)), lambda: github.now, Event())
+    try:
+        def poll():
+            service.cycle(model=model_that_must_not_run, transport=None, tree_factory=agent.tree)
+        poll()
+        poll()
+        assert work.setting(agent.conn, "work_login") == "fixture-owner"
+        assert len(login_calls) == 1
+        (agent.config.data_dir / "secrets" / "github-token").write_text("rotated-read-placeholder")
+        github.login = "Fixture-Next"
+        poll()
+        assert work.setting(agent.conn, "work_login") == "fixture-owner"
+        assert "GitHub refused the token (401)" in work.setting(agent.conn, "agent_service_error")
+        poll()
+        assert work.setting(agent.conn, "work_login") == "fixture-next"
+        assert len(login_calls) == 3 and login_calls[0] != login_calls[1] == login_calls[2]
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize("merged", [False, True])
+def test_service_retires_reviews_no_longer_requested(agent, merged):
+    github = ServiceGitHub(agent)
+    other = dict(agent.pr, number=13, user={"login": "fixture-other"},
+                 requested_reviewers=[{"login": "Fixture-Owner"}])
+    github.other_pulls = [other]
+
+    def remove_request():
+        assert [item["number"] for item in work.reviews_owed(agent.conn)["items"]] == [13]
+        if merged:
+            other.update(state="closed", merged_at=STAMP)
+        else:
+            other["requested_reviewers"] = []
+
+    github.run(on_wait=remove_request)
+    assert not work.reviews_owed(agent.conn)["items"]
+    assert [path for path, _ in github.calls if path.startswith(f"{API}/pulls/13")] == (
+        [f"{API}/pulls/13"] if merged else [])
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_service_reconciles_missing_assigned_issue(agent, closed):
+    github = ServiceGitHub(agent)
+    agent.mode("OFF")
+    raw = dict(number=41, title="Fixture issue", state="open", user={"login": "fixture-owner"},
+               assignees=[{"login": "fixture-owner"}], updated_at=STAMP)
+    github.issues = [raw]
+
+    def remove_issue():
+        assert [(item["number"], item["turn"]) for item in work.my_issues(agent.conn)["items"]] == [(41, "OWNER")]
+        if closed:
+            raw["state"] = "closed"
+        else:
+            raw["assignees"] = []
+
+    github.run(on_wait=remove_issue)
+    assert [item["github_state"] for item in work.my_issues(agent.conn)["items"]] == (["CLOSED"] if closed else [])
+    assert [path for path, _ in github.calls].count(f"{API}/issues/41") == 1
+    assert not agent.conn.execute("SELECT 1 FROM agent_action").fetchone()
+
+
 def test_service_rechecks_mergeability_after_base_branch_moves(agent, monkeypatch):
     github = ServiceGitHub(agent)
     acted = []
@@ -2071,10 +2079,53 @@ def test_service_selects_one_action_in_queue_order_and_skips_other_authors(agent
     assert acted == [(12, "RESOLVE_CONFLICT")]
     assert (f"{API}/pulls/13", 200) in github.calls
     assert not any(path.startswith(f"{API}/pulls/14") for path, _ in github.calls)
+    tick = loop.WorkTick(agent.conn, agent.config, None, NOW, agent.factory)
+    action_id = tick.action(work.agent_item(agent.conn, agent.item_id), "APPLY_INPUT")
     agent.mode("OFF")
     github.calls.clear()
     github.run(once=True)
-    assert github.calls == []
+    assert (f"{API}/pulls", 304) in github.calls
+    assert acted == [(12, "RESOLVE_CONFLICT")]
+    assert tick._action_row(action_id)["result"] is None
+
+
+def test_service_runs_issue_queue_after_pr_queue_and_keeps_closing_links(agent, monkeypatch):
+    github = ServiceGitHub(agent)
+    agent.pr.update(mergeable=False, mergeable_state="dirty", body="Closes #41")
+    github.issues = [dict(number=number, title=f"Fixture issue {number}", state="open",
+                          user={"login": "fixture-reporter"}, assignees=[{"login": "fixture-owner"}],
+                          updated_at=STAMP) for number in (41, 42, 43)]
+    github.issues[-1]["pull_request"] = {"html_url": f"https://github.com/{REPO}/pull/43"}
+    acted = []
+
+    def pr_action(tick, item, payload, kind, events):
+        acted.append((item["number"], kind))
+        agent.pr.update(mergeable=True, mergeable_state="clean", updated_at=work.stamp(github.now + timedelta(seconds=1)))
+
+    original = github.handle
+
+    def handle(request):
+        if request.url.path == f"{API}/issues/42/comments":
+            return httpx.Response(200, json=[dict(id=43, user={"login": "fixture-commenter"},
+                                                 body="Add a fixture example.", created_at=STAMP)])
+        return original(request)
+
+    def issue_action(tick, item, raw, kind, **kwargs):
+        assert [entry["body"] for entry in issue.issue_input(tick, item, raw)["comments"]] == ["Add a fixture example."]
+        acted.append((item["number"], kind))
+        signal.raise_signal(signal.SIGTERM)
+
+    monkeypatch.setattr(github, "handle", handle)
+    monkeypatch.setattr(loop.WorkTick, "act", pr_action)
+    monkeypatch.setattr(issue, "act", issue_action)
+    github.run()
+    assert acted == [(12, "RESOLVE_CONFLICT"), (42, "PLAN_ISSUE")]
+    details = work.work_item_detail(agent.conn, "fixture", "ISSUE", 41)["details"]
+    assert details["closing_pr"]["number"] == 12
+    assert [status for path, status in github.calls if path == f"{API}/issues"] == [200, 304]
+    assert [status for path, status in github.calls if path == f"{API}/issues/41/timeline"] == [200]
+    assert not any(path.startswith(f"{API}/issues/43/") for path, _ in github.calls)
+    assert agent.conn.execute("SELECT 1 FROM work_link WHERE kind = 'CLOSES' AND gone_at IS NULL").fetchone()
 
 
 def test_service_rereads_queued_pr_even_when_listing_is_unchanged(agent, monkeypatch):
@@ -2125,28 +2176,10 @@ def test_service_continues_after_one_source_fails(agent, monkeypatch):
     assert agent.conn.execute("SELECT github_state FROM work_item WHERE source_id = ? AND number = 12", (sid,)).fetchone()[0] == "OPEN"
 
 
-def test_feed_hands_pr_actions_to_fresh_service_and_still_refreshes_turns(agent, monkeypatch):
-    agent.review()
-    conn = agent.conn
-    seen = []
-    monkeypatch.setattr(loop.WorkTick, "act", lambda *args: seen.append("acted"))
-    monkeypatch.setattr(loop.WorkTick, "prune", lambda *args: seen.append("pruned"))
-    hand.set_setting(conn, "agent_service_seen_at", work.stamp(NOW - timedelta(seconds=119)))
-    conn.execute("UPDATE work_item SET state = 'IDLE', turn = 'NOBODY' WHERE id = ?", (agent.item_id,))
-    agent.tick(model_that_must_not_run)
-    assert seen == ["pruned"]
-    current = work.agent_item(conn, agent.item_id)
-    assert (current["state"], current["turn"]) == ("NEW_INPUT", "AGENT")
-
-    hand.set_setting(conn, "agent_service_seen_at", work.stamp(NOW - timedelta(minutes=2)))
-    agent.tick(model_that_must_not_run)
-    assert seen == ["pruned", "acted", "pruned"]
-
-
 def test_agent_service_page_status_and_live_counts(agent, client):
     agent.review()
     conn = agent.conn
-    fallback = "Agent service not running · actions run with the 15-minute refresh"
+    fallback = "Agent service not running"
     assert fallback in client.get("/work/agent").text
     hand.set_setting(conn, "agent_service_seen_at", work.stamp(NOW - timedelta(seconds=4)))
     queued = client.get("/work/agent").text

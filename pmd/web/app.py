@@ -174,6 +174,7 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
             "manual_scope": manual_scope,
             "freshness": freshness,
             "activity": status_data,
+            "agent_status": agent["status"],
             "toolbar_runs": [r for r in status_data["running"] if r["parent_run_id"] is None],
             "reading_work": any(activity.reading_work(r) for r in status_data["running"]),
             "active_feeds": {r["feed"]: r for r in reversed(status_data["running"])},
@@ -308,7 +309,7 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
         }
         rows = work._open_escalations(conn, item["id"])
         events = {str(event["id"]): event for event in work._events(conn, item["id"])} if rows else {}
-        escalations = present.work_escalations(conn, item, rows, events, artifact_path)
+        escalations = present.work_escalations(conn, rows, events, artifact_path)
         result["escalations_html"] = templates.get_template("_work_escalations.html").render(escalations=escalations)
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
@@ -629,32 +630,6 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
             return "Project added. The onboarding agent is reading its sources.", f"/p/{key}/onboarding?after=0"
 
         return await act(request, "/projects/new", do, team=True)
-
-    @app.post("/p/{key}/my-work")
-    async def project_my_work(request: Request, key: str, conn: sqlite3.Connection = Depends(get_conn)):
-        project = project_or_404(conn, key)
-        pid = project["id"]
-
-        def do(f):
-            with db.transaction(conn):
-                selecting = "owner_person_id" in f
-                if selecting:
-                    selected_id = str(f["owner_person_id"])
-                    if selected_id:
-                        conn.execute("""
-                            INSERT INTO project_person(project_id, person_id)
-                            SELECT ?, id FROM person WHERE CAST(id AS TEXT) = ?
-                            ON CONFLICT(project_id, person_id) DO NOTHING
-                        """, (pid, selected_id))
-                    hand.set_project_owner(conn, pid, selected_id)
-                if "github_login" in f:
-                    person_id = work.owner_person_id(conn, pid)
-                    if person_id is None or str(person_id) != f.get("person_id", str(person_id) if selecting else None):
-                        raise InputError("Reload the page to see who My work tracks now.")
-                    hand.set_github_login(conn, person_id, str(f["github_login"]))
-            return "My work settings saved."
-
-        return await act(request, f"/settings/project?p={key}#my-work", do)
 
     @app.post("/p/{key}/edit")
     async def edit_project(request: Request, key: str, conn: sqlite3.Connection = Depends(get_conn)):
@@ -980,14 +955,6 @@ def create_app(config: Config, *, now: Callable[[], datetime] | None = None, con
     @app.post("/run")
     async def run_now(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
         return await act(request, "/settings/schedules", lambda _: start_run(conn, ["tick", "--trigger", "hand"]))
-
-    @app.post("/work/check")
-    async def check_work(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
-        def do(_):
-            start_run(conn, ["tick", "--trigger", "hand"])
-            return "Pull request and issue reads started."
-
-        return await act(request, "/", do)
 
     @app.post("/feeds/{name}/run")
     async def feed_now(request: Request, name: str, conn: sqlite3.Connection = Depends(get_conn)):

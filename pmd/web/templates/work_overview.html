@@ -1,18 +1,17 @@
 {% extends "base.html" %}
 {% from "_ui.html" import sticker %}
-{% from "_work.html" import check_now, work_reason, list_row %}
+{% from "_work.html" import service_status, work_reason, list_row %}
 {% block title %}My work · pm·dash{% endblock %}
 {% block main %}
 <div class="work-hero">
   <div class="section-title">{{ day_text }}</div>
   <h1>Your work.<br><em>{% if needs_count %}{{ needs_count }} {{ "thing needs" if needs_count == 1 else "things need" }} you.{% else %}Nothing needs you.{% endif %}</em></h1>
-  <p>Pull requests {{ reads.pulls }} · Issues {{ reads.issues }}{% if modes %} · {{ modes|join(" · ") }}{% endif %}</p>
+  <p>{{ service_status(agent_status) }}{% if modes %} · {{ modes|join(" · ") }}{% endif %}</p>
   {{ work_reason(reason, scope, manual_scope) }}
   {% if not reason and not pull_rows and not issue_rows and not owed_rows %}
   <p class="scope"><a href="{{ with_query('/settings/project', p=scope_key) }}">Project settings → Overview</a></p>
   {% endif %}
   <div class="tagrow">
-    {{ check_now("/work/check", scope_key, reading_work, head.running) }}
     <form method="post" action="{{ with_query('/work/agent/pause', p=scope_key) }}">
       <button type="submit" class="btn" name="paused" value="{{ '0' if agent_paused else '1' }}">{{ "Resume agent" if agent_paused else "Pause agent" }}</button>
     </form>

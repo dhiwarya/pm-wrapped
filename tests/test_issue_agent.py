@@ -1,8 +1,9 @@
-"""Issue agent feeds with a stub editor and GitHub transport."""
+"""Issue agent service with a stub editor and GitHub transport."""
 
 import json
 from dataclasses import replace
 from datetime import timedelta
+from threading import Event
 from types import SimpleNamespace
 
 import httpx
@@ -10,11 +11,11 @@ import pytest
 
 from pmd.data import hand, work
 from pmd.model import cli, editor
-from pmd.run import controller
 from pmd.sources.git import GitError
 from pmd.sources.github import ReadOnlyGitHub
 from pmd.work import loop, queue
 from pmd.work.actions import issue, plan
+from pmd.work.service import AgentService
 from pmd.work.tree import WorkTree
 
 from .conftest import NOW, post
@@ -32,9 +33,7 @@ def issue_feed(config, conn, monkeypatch, request):
     config = replace(config, git_name="Fixture Owner", git_email="fixture@example.invalid")
     project = hand.create_project(conn, "ISSUE", "Issue fixture")
     source = hand.add_source(conn, project, f"https://github.com/{REPO}", key="fixture", role="CODE")
-    owner = hand.add_person(conn, "Fixture Owner")
-    hand.add_alias(conn, owner, "GITHUB", "fixture-owner")
-    hand.set_setting(conn, "owner_person_id", str(owner))
+    hand.set_setting(conn, "work_login", "fixture-owner")
     folder = config.data_dir / "secrets"
     folder.mkdir(mode=0o700)
     for name in ("github-token", "github-write-token"):
@@ -48,23 +47,37 @@ def issue_feed(config, conn, monkeypatch, request):
              html_url=ISSUE_URL + "#issuecomment-1", created_at=NOW.isoformat()),
         dict(id=2, user=person, body="Owner's note", html_url=ISSUE_URL + "#issuecomment-2", created_at=NOW.isoformat()),
     ]
-    issue = dict(number=41, title="Adjust the example", body="Use the new value.", state="open", user=author,
+    raw_issue = dict(number=41, title="Adjust the example", body="Use the new value.", state="open", user=author,
                  assignees=[person], html_url=ISSUE_URL, updated_at=NOW.isoformat(), comments=len(comments))
-    posts = []
+    posts, pulls = [], []
     remote = {}
 
     def get(request):
         assert request.method == "GET"
         path = request.url.path
+        if path == "/user":
+            return httpx.Response(200, json=person)
         if path == API:
             return httpx.Response(200, json={"default_branch": "main"})
         if path == f"{API}/issues":
-            return httpx.Response(200, json=[issue])
+            assert request.url.params["assignee"] == person["login"]
+            return httpx.Response(200, json=[raw_issue])
         if path == f"{API}/issues/41":
-            return httpx.Response(200, json=issue)
+            return httpx.Response(200, json=raw_issue)
         if path == f"{API}/issues/41/comments":
             return httpx.Response(200, json=comments)
-        assert path in {f"{API}/issues/41/{name}" for name in ("timeline", "sub_issues")} | {f"{API}/pulls"}
+        if path == f"{API}/pulls":
+            return httpx.Response(200, json=pulls)
+        if path == f"{API}/pulls/55":
+            return httpx.Response(200, json=pulls[0])
+        if path == f"{API}/branches/main":
+            return httpx.Response(200, json={"commit": {"sha": "fixture-base"}})
+        if path.endswith("/check-runs"):
+            return httpx.Response(200, json={"check_runs": []})
+        if path.endswith("/status"):
+            return httpx.Response(200, json={"statuses": []})
+        assert path in {f"{API}/issues/41/{name}" for name in ("timeline", "sub_issues")} or path.endswith(
+            ("/55/comments", "/55/reviews", "/55/timeline"))
         return httpx.Response(200, json=[])
 
     def write(request):
@@ -74,31 +87,36 @@ def issue_feed(config, conn, monkeypatch, request):
             return httpx.Response(201, json={"html_url": ISSUE_URL + "#issuecomment-1"})
         body = posts[-1][1]
         sha = git(remote["path"], "rev-parse", f"refs/heads/{body['head']}").strip()
-        return httpx.Response(201, json={
+        pull = {
             "number": 55, "state": "open", "draft": True, "user": person, "title": body["title"],
-            "comments": 0, "review_comments": 0,
+            "comments": 0, "review_comments": 0, "mergeable": True, "mergeable_state": "clean",
             "body": body["body"], "html_url": f"https://github.com/{REPO}/pull/55",
             "head": {"ref": body["head"], "sha": sha, "repo": {"full_name": REPO}},
             "base": {"ref": body["base"], "repo": {"full_name": REPO}},
-        }, headers={"github-authentication-token-expiration": "2027-01-15 13:00:00 UTC"})
+        }
+        pulls.append(pull)
+        return httpx.Response(201, json=pull, headers={"github-authentication-token-expiration": "2027-01-15 13:00:00 UTC"})
 
     def tree(settings, item, **kwargs):
         return WorkTree(settings, item, remote_path=remote["path"], **kwargs)
 
-    real_tick = loop.run_tick
+    now = NOW
 
-    def run_tick(*args, **kwargs):
-        assert kwargs["part"] == "ISSUES"
-        return real_tick(*args, **kwargs, transport=httpx.MockTransport(write), tree_factory=tree)
+    def factory(token, log):
+        return ReadOnlyGitHub(token, log=log, transport=httpx.MockTransport(get))
 
-    monkeypatch.setattr(loop, "run_tick", run_tick)
+    service = AgentService(conn, config, factory, lambda: now, Event())
 
     def poll(minutes):
-        outcome = controller.feed(config, "issues", trigger="hand", now=NOW + timedelta(minutes=minutes),
-                                  github_factory=lambda token, log: ReadOnlyGitHub(token, log=log, transport=httpx.MockTransport(get)))
-        assert outcome.result == "OK" and not outcome.problems, outcome
+        nonlocal now
+        now = NOW + timedelta(minutes=minutes)
+        service.cycle(model=None, transport=httpx.MockTransport(write), tree_factory=tree)
+        assert not work.setting(conn, "agent_service_error")
 
-    return source, posts, remote, poll
+    try:
+        yield source, posts, remote, poll
+    finally:
+        service.close()
 
 
 @pytest.mark.parametrize("mode", ("AUTO", "ASK"))
@@ -160,16 +178,20 @@ def test_issue_plan_then_approved_work_opens_draft(conn, client, tmp_path, monke
 
 @pytest.mark.parametrize("issue_feed", ["fixture-reporter"], indirect=True)
 @pytest.mark.parametrize("prior_card", [False, True])
-def test_anyone_source_plans_outside_issue(conn, tmp_path, monkeypatch, issue_feed, prior_card):
+def test_service_plans_issue_from_any_author(conn, tmp_path, monkeypatch, issue_feed, prior_card):
     hand.set_setting(conn, "agent_provider", "claude")
     source, requests, remote, poll = issue_feed
     remote["path"] = tmp_path
     settings = {"mode": "AUTO", "confirm": "1"}
     if prior_card:
-        hand.save_source_agent(conn, source, settings)
         poll(0)
-        assert tuple(conn.execute("SELECT state, rule FROM escalation").fetchone()) == ("OPEN", "R-W6 case 4")
-    hand.save_source_agent(conn, source, dict(settings, input_from="ANYONE"))
+        item = work.my_issues(conn)["items"][0]
+        conn.execute("""
+            INSERT INTO escalation(work_item_id, kind, rule, question, recommended, created_at)
+            VALUES (?, 'RULE', 'R-W6 case 4', 'Should I work on this issue?', 0, ?)
+        """, (item["id"], work.stamp(NOW)))
+        # The next service read replaces the legacy trust policy.
+    hand.save_source_agent(conn, source, settings)
 
     def prepare_issue(tree, base):
         tree.path.mkdir(parents=True, exist_ok=True)

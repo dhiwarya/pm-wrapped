@@ -82,28 +82,6 @@ def test_freshness_and_stale_notice_with_a_baseline_snapshot(client, conn):
     assert "1 feed failed" in page
 
 
-def test_project_my_work_saves_both_fields_and_rolls_back_invalid_login(client, conn):
-    project = hand.create_project(conn, "FIXTURE", "Fixture project")
-    hand.set_project_team(conn, project, "First person\nSecond person")
-    first, second = hand.project_team_details(conn, project)
-    back = client.get("/settings/project?p=FIXTURE").text
-    assert back.index('id="my-work"') < back.index("Edit project")
-    assert back.count('action="/p/FIXTURE/my-work"') == 1
-
-    response = post(client, "/p/FIXTURE/my-work", {
-        "owner_person_id": str(first["id"]), "person_id": str(first["id"]), "github_login": "first-fixture",
-    })
-    assert "My work settings saved." in response.text
-    assert hand.get_project(conn, "FIXTURE")["owner_person_id"] == first["id"]
-    assert hand.person_with_github(conn, first["id"])["github_login"] == "first-fixture"
-
-    response = post(client, "/p/FIXTURE/my-work", {
-        "owner_person_id": str(second["id"]), "person_id": str(second["id"]), "github_login": "first-fixture",
-    })
-    assert "already belongs to First person" in response.text
-    assert hand.get_project(conn, "FIXTURE")["owner_person_id"] == first["id"]
-
-
 def test_problem_groups_replace_references_urls_and_numbers():
     problems = [
         {"stage": "ST-4", "adapter": "fixture", "reason": "Missing example/alpha#14 at https://example.test/a: line 86"},
@@ -173,8 +151,7 @@ def layout_stress(conn, monkeypatch):
     source = hand.add_source(conn, project, f"https://github.com/{repo}", key="layout")
     team = "Name,GitHub username\n" + "\n".join(f"Fixture Person {n:02d},fixture-user-{n:02d}" for n in range(23))
     hand.set_project_team(conn, project, team)
-    owner = hand.project_team_details(conn, project)[0]["id"]
-    hand.set_setting(conn, "owner_person_id", str(owner))
+    hand.set_setting(conn, "work_login", "fixture-user-00")
     run = records.start_run(conn, "SCHEDULE", "", True, NOW, feed="DOCS")
     snapshot = records.new_snapshot(conn, run, NOW)
     stages = [SimpleNamespace(key=f"stage-{i}", label=f"Stage {i}") for i in range(1, 19)]
@@ -309,22 +286,8 @@ def test_run_history_and_detail_limit_initial_lists(client, conn):
         assert f"Show all {total}</summary>" in remainder and remainder.count(marker) == total - 20
 
 
-def test_project_my_work_can_add_an_outside_person_atomically(client, conn):
-    project = hand.create_project(conn, "EMPTY", "No team fixture")
-    former = hand.add_person(conn, "Other fixture")
-    member = hand.add_person(conn, "Outside fixture")
-    hand.set_github_login(conn, former, "used-fixture")
-    hand.set_github_login(conn, member, "outside-fixture")
+def test_project_does_not_offer_a_my_work_person_selector(client, conn):
+    hand.create_project(conn, "EMPTY", "No team fixture")
     page = client.get("/settings/project?p=EMPTY").text
-    assert 'optgroup label="Other people"' in page and 'data-login="outside-fixture"' in page
-
-    fields = {"owner_person_id": str(member), "person_id": str(member)}
-    failed = post(client, "/p/EMPTY/my-work", dict(fields, github_login="used-fixture"))
-    assert "already belongs to Other fixture" in failed.text and not hand.project_team(conn, project)
-    assert hand.get_project(conn, "EMPTY")["owner_person_id"] is None
-
-    saved = post(client, "/p/EMPTY/my-work", dict(fields, github_login="edited-fixture"))
-    assert "My work settings saved." in saved.text
-    assert hand.project_team(conn, project) == ["Outside fixture"]
-    assert hand.get_project(conn, "EMPTY")["owner_person_id"] == member
-    assert 'name="github_login" value="edited-fixture"' in saved.text
+    assert "My work tracks" not in page
+    assert post(client, "/p/EMPTY/my-work", {"owner_person_id": "1"}).status_code == 404

@@ -16,28 +16,6 @@
 {# ================================================================ overview #}
 {% if tab == "overview" %}
 <div class="layout-grid">
-  <section class="settings-section s12" id="my-work">
-    <h2 class="section-title">My work</h2>
-    <form class="group settings-form" method="post" action="/p/{{ p.key }}/my-work" data-my-work-settings>
-      <input type="hidden" name="person_id" value="{{ work_owner.id if work_owner else '' }}">
-        <label class="row setting-row"><span>My work tracks</span>
-          <select name="owner_person_id" id="project-owner">
-            <option value="" data-person="{{ default_owner.id if default_owner else '' }}" data-login="{{ default_owner.github_login if default_owner else '' }}"{% if not p.owner_person_id %} selected{% endif %}>Default ({{ default_owner.display_name if default_owner else "no person selected" }})</option>
-            {% for member in team %}<option value="{{ member.id }}"{% if member.id == p.owner_person_id %} selected{% endif %} data-person="{{ member.id }}" data-login="{{ member.github_login }}">{{ member.display_name }}</option>{% endfor %}
-            {% if other_people %}
-            <optgroup label="Other people">
-              {% for member in other_people %}<option value="{{ member.id }}"{% if member.id == p.owner_person_id %} selected{% endif %} data-person="{{ member.id }}" data-login="{{ member.github_login }}">{{ member.display_name }}</option>{% endfor %}
-            </optgroup>
-            {% endif %}
-          </select>
-        </label>
-        <label class="row setting-row"><span>GitHub username</span>
-          <input id="project-owner-login" name="github_login" value="{{ work_owner.github_login if work_owner else '' }}" maxlength="40"{% if not work_owner %} disabled{% endif %}>
-        </label>
-      <div class="row-end"><a class="src" href="/settings/project?p={{ p.key }}&amp;tab=sources#project-team">Project team →</a><button class="btn primary" type="submit">Save</button></div>
-    </form>
-    <p class="hint">Pull requests this GitHub user opened, issues assigned to them and reviews requested from them appear in My work for this project.</p>
-  </section>
   <div class="card {{ card }} s5">
     <div class="section-title">Scope {{ badge("hand") }}</div>
     <p class="scope">{{ p.scope_note or "No scope written yet." }}</p>

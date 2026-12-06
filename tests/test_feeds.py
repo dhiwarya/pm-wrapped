@@ -485,42 +485,30 @@ def test_migration_marks_existing_digest_snapshots_daily():
         assert [r[0] for r in conn.execute("SELECT daily FROM snapshot ORDER BY id")] == [0, 1]
 
 
-def test_pulls_feed_invokes_work_after_snapshot_publication(config, conn, monkeypatch):
+@pytest.mark.parametrize(("feed", "table"), [("pulls", "pr_state"), ("issues", "issue_state")])
+def test_pm_feed_publishes_snapshot_without_driving_my_work(config, conn, monkeypatch, feed, table):
     from pmd.work import loop
 
-    mock, factory, _, _ = setup_linked(conn, monkeypatch)
-    calls = []
-
-    def run_tick(db, settings, run_id, *, now, observed, github_factory, part, cycle, service_now):
-        with exclusive(config.data_dir / "locks" / "snapshot.lock", "test the released snapshot lock"):
-            assert db.execute("SELECT result FROM run WHERE id = ?", (run_id,)).fetchone()[0] == "OK"
-            assert db.execute("SELECT 1 FROM current_snapshot").fetchone()
-        assert settings == config and github_factory is factory
-        calls.append((run_id, part, {number for _, number in observed}))
-        return ""
-
-    monkeypatch.setattr(loop, "run_tick", run_tick)
-    result = controller.feed(config, "pulls", trigger="hand", now=WED, github_factory=factory)
-    assert result.result == "OK"
-    assert calls == [(result.run_id, "PULLS", {entry["pr"]["number"] for entry in mock["pulls"]})]
-
-
-def test_pulls_publication_keeps_newer_agent_work_observation(config, conn, monkeypatch):
-    mock, factory, _, _ = setup_linked(conn, monkeypatch)
-    owner = hand.add_person(conn, "Fixture owner")
-    hand.add_alias(conn, owner, "GITHUB", "rani-p")
-    hand.set_setting(conn, "owner_person_id", str(owner))
+    mock, factory, pid, _ = setup_linked(conn, monkeypatch)
+    hand.set_setting(conn, "work_login", "rani-p")
+    source = hand.list_sources(conn, pid)[0]["id"]
+    hand.save_source_agent(conn, source, {"mode": "AUTO", "confirm": "1"})
     prefix = "/repos/example-fixtures/demo"
-    mock["github_answers"] = {f"{prefix}/issues/12/comments": ([], ""), f"{prefix}/pulls/12/comments": ([], "")}
-    assert controller.feed(config, "pulls", trigger="hand", now=WED, github_factory=factory).result == "OK"
-    polled_at = records.stamp(WED + timedelta(minutes=16))
-    hand.set_setting(conn, "agent_service_polled_at", polled_at)
-    conn.execute("UPDATE work_item SET title = 'New agent observation', checked_at = ? WHERE kind = 'PR' AND number = 12",
-                 (polled_at,))
-    outcome = controller.feed(config, "pulls", trigger="hand", now=WED + timedelta(minutes=15), github_factory=factory)
-    assert outcome.result == "OK"
-    assert next(row["title"] for row in rows(conn, "pr_state", outcome.snapshot_id) if row["number"] == 12) == mock["pulls"][0]["pr"]["title"]
-    assert conn.execute("SELECT title FROM work_item WHERE kind = 'PR' AND number = 12").fetchone()[0] == "New agent observation"
+    mock["github_answers"] = {
+        f"{prefix}/issues": ([dict(number=1, title="Assigned fixture", state="open",
+                                  assignees=[{"login": "rani-p"}])], None),
+    }
+
+    def unexpected_tick(*args, **kwargs):
+        pytest.fail("The PM feed called the agent")
+
+    monkeypatch.setattr(loop, "run_tick", unexpected_tick)
+    result = controller.feed(config, feed, trigger="hand", now=WED, github_factory=factory)
+    assert result.result == "OK"
+    assert rows(conn, table, result.snapshot_id)
+    for work_table in ("work_item", "work_link", "work_request", "agent_action"):
+        assert not conn.execute(f"SELECT 1 FROM {work_table}").fetchone()
+    assert not any(path.endswith(("/comments", "/sub_issues", "/issues/1/timeline")) for path in mock["paths"])
 
 
 def test_digest_uses_pull_readiness_from_the_snapshot_it_freezes(config, conn, client, monkeypatch):

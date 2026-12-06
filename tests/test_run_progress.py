@@ -188,7 +188,7 @@ def test_running_schedule_work_and_run_pages_render_progress(client, config, con
     assert activity["detail"]["steps"][1]["count"] == "120 of 194"
 
     work = client.get("/work/pulls").text
-    assert 'data-reading-label="Checking…" disabled>Checking…' in work
+    assert "Check now" not in work
     assert 'data-freshness-reading href="/settings/schedules">Reading…' in work
 
     progress.step("Publishing")

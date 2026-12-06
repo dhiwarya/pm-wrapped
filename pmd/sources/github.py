@@ -306,6 +306,14 @@ def fetch_pulls(gh: ReadOnlyGitHub, repo: str, dest: Path, *, since: datetime | 
     return {"pulls": len(pulls), "unread_checks": unread_checks}
 
 
+def read_issue(gh, repo, issue, known):
+    number = issue["number"]
+    url = f"/repos/{repo}/issues/{number}"
+    return {**issue, **_work_comments(gh, repo, number, known),
+            "timeline": gh.paged(f"{url}/timeline", max_pages=None),
+            "sub_issues": gh.paged(f"{url}/sub_issues", max_pages=None)}
+
+
 def fetch_issues(gh: ReadOnlyGitHub, repo: str, dest: Path, *, since: datetime | None,
                  closed_window_days: int = 30, now: datetime | None = None,
                  owners=(), known_work=None, progress=lambda *_: None) -> dict:
@@ -329,9 +337,7 @@ def fetch_issues(gh: ReadOnlyGitHub, repo: str, dest: Path, *, since: datetime |
     progress(reading, 0, len(issues))
     for done, (number, issue) in enumerate(issues.items(), 1):
         if issue.get("state") == "open" and owner_issue(issue, owners):
-            issue.update(_work_comments(gh, repo, number, known_work.get(number, {})))
-            issue["timeline"] = gh.paged(f"{url}/{number}/timeline", max_pages=None)
-            issue["sub_issues"] = gh.paged(f"{url}/{number}/sub_issues", max_pages=None)
+            issues[number] = read_issue(gh, repo, issue, known_work.get(number, {}))
         progress(reading, done, len(issues))
     (dest / "issues.json").write_text(json.dumps(list(issues.values())), encoding="utf-8")
     return {"issues": len(issues)}

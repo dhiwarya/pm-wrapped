@@ -75,35 +75,10 @@ def owner_person_id(conn, project_id=None):
 
 
 def owner_logins(conn, project_id=None):
-    if project_id is None:
-        people = conn.execute("""
-            SELECT DISTINCT coalesce(owner_person_id, (SELECT id FROM person WHERE id =
-                (SELECT value FROM setting WHERE key = 'owner_person_id')))
-            FROM project WHERE state = 'ACTIVE'
-        """)
-        ids = [row[0] for row in people if row[0] is not None]
-    else:
-        person_id = owner_person_id(conn, project_id)
-        ids = [person_id] if person_id is not None else []
-    if not ids:
-        return set(), "Choose who My work tracks in Settings → Project → Overview."
-    aliases = conn.execute("""
-        SELECT value FROM person_alias WHERE kind = 'GITHUB' AND person_id IN (SELECT value FROM json_each(?))
-    """, (json.dumps(ids),))
-    names = {name for row in aliases if (name := row[0].strip().lower().removeprefix("@"))}
-    if names:
-        return names, ""
-    people = conn.execute("""
-        SELECT display_name FROM person WHERE id IN (SELECT value FROM json_each(?))
-        ORDER BY display_name COLLATE NOCASE
-    """, (json.dumps(ids),))
-    label = ", ".join(row[0] for row in people)
-    return names, f"Add a GitHub username for {label} in Settings → Project → Team."
-
-
-def _scope_reason(conn, project_key):
-    project = conn.execute("SELECT id FROM project WHERE key = ?", (project_key,)).fetchone()
-    return owner_logins(conn, project[0] if project else None)[1]
+    name = setting(conn, "work_login", "").strip().lower()
+    if name:
+        return {name}, ""
+    return set(), "My work needs the GitHub read token; the agent service reads your GitHub login from it."
 
 
 def _event_ids(escalation):
@@ -121,11 +96,10 @@ def _open_escalations(conn, item_id):
     )]
 
 
-def poll_records(conn, source_id, owners):
-    records = {"PULLS": {}, "ISSUES": {}}
-    if not owners:
-        return records
-    for row in conn.execute("SELECT * FROM work_item WHERE source_id = ? AND github_state = 'OPEN' ORDER BY kind", (source_id,)):
+def poll_records(conn, source_id, owners, *, kind):
+    records = {}
+    for row in conn.execute("SELECT * FROM work_item WHERE source_id = ? AND kind = ? AND github_state = 'OPEN'",
+                            (source_id, kind)):
         if not _belongs(row, owners) or not json.loads(row["details"]).get("active"):
             continue
         fields = {"REVIEW_COMMENT": "review_comments", "COMMENT": "comments"}
@@ -138,8 +112,7 @@ def poll_records(conn, source_id, owners):
                 field, _, number = event["github_id"].partition(":")
                 if field == fields.get(event["kind"]) and number.isdecimal():
                     verify.append((field, number))
-        part = "ISSUES" if row["kind"] == "ISSUE" else "PULLS"
-        records[part].setdefault(row["number"], {"checked_at": row["checked_at"], "verify_comments": verify})
+        records[row["number"]] = {"checked_at": row["checked_at"], "verify_comments": verify}
     return records
 
 
@@ -164,7 +137,7 @@ def insert_events(conn, item_id, events):
     )
 
 
-def replace_links(conn, items, links, at, *, removed=()):
+def replace_links(conn, items, links, at, *, removed=(), closed_evidence=()):
     """Refresh links incident to the checked items, keeping disappeared links as history."""
     affected = items.union(removed)
     if not affected:
@@ -172,12 +145,17 @@ def replace_links(conn, items, links, at, *, removed=()):
     wanted = {identity(row): row for row in links if items.intersection(endpoints(row))}
     with transaction(conn):
         for row in conn.execute("SELECT * FROM work_link WHERE gone_at IS NULL").fetchall():
-            if not affected.intersection(endpoints(row)):
+            ends = endpoints(row)
+            if not affected.intersection(ends):
                 continue
             current = wanted.pop(identity(row), None)
             if row["seen_at"] > at:
                 continue
             if current is None:
+                evidence = row["src_source_id"], row["src_object"], row["src_number"]
+                if (evidence in closed_evidence and row["kind"] in ("CLOSES", "REFERENCES", "DEPENDS_ON", "PARENT_OF")
+                        and not set(ends).intersection(removed)):
+                    continue
                 conn.execute("UPDATE work_link SET gone_at = ? WHERE id = ?", (at, row["id"]))
             else:
                 updates = ", ".join(f"{key} = :{key}" for key in current)
@@ -213,29 +191,19 @@ def _agent_mode(conn, source_id):
     return row[0] if row else "OFF"
 
 
-def _team(conn, project_id):
-    return {row["value"].strip().lower().removeprefix("@"): (row["person_id"], bool(row["team"])) for row in conn.execute(
-        "SELECT a.*, pp.person_id AS team FROM person_alias a LEFT JOIN project_person pp "
-        "ON pp.person_id = a.person_id AND pp.project_id = ? WHERE a.kind = 'GITHUB'", (project_id,),
+def _github_people(conn):
+    return {row["value"].strip().lower().removeprefix("@"): row["person_id"] for row in conn.execute(
+        "SELECT value, person_id FROM person_alias WHERE kind = 'GITHUB'"
     )}
 
 
 class _TrustedLogins:
-    def __init__(self, members=(), *, anyone=False):
-        self.members = members
-        self.anyone = anyone
-
     def __contains__(self, actor):
-        actor = actor.strip().lower().removeprefix("@")
-        return bool(actor) and (self.anyone or actor in self.members)
+        return bool(actor.strip().removeprefix("@"))
 
 
 def trusted_logins(conn, project_id, source_id):
-    row = conn.execute("SELECT input_from FROM source_agent WHERE source_id = ?", (source_id,)).fetchone()
-    if row and row[0] == "ANYONE":
-        return _TrustedLogins(anyone=True)
-    owners, _ = owner_logins(conn, project_id)
-    return _TrustedLogins(owners | {actor for actor, (_, trusted) in _team(conn, project_id).items() if trusted})
+    return _TrustedLogins()
 
 
 def agent_item(conn, item_id, *, include_off=False):
@@ -406,11 +374,7 @@ def refresh_pr_turn(conn, item, *, at, mode):
     actions = [dict(row) for row in conn.execute("SELECT * FROM agent_action WHERE work_item_id = ?", (item["id"],))]
     result = state.pr_state(pr, events=events, escalations=_open_escalations(conn, item["id"]), actions=actions,
                             reviews=details.get("reviewers", ()), control=agent_control(conn, item), mode=mode)
-    turn_person = None
-    if result.turn == "OWNER":
-        turn_person = owner_person_id(conn, item["project_id"])
-    elif result.reviewer:
-        turn_person = _team(conn, item["project_id"]).get(result.reviewer.lower(), (None, False))[0]
+    turn_person = _github_people(conn).get(result.reviewer.lower()) if result.reviewer else None
     details["turn_reviewer"] = result.reviewer
     conn.execute("UPDATE work_item SET state = ?, turn = ?, turn_person_id = ?, details = ?, "
                  "changed_at = CASE WHEN state <> ? THEN max(changed_at, ?) ELSE changed_at END WHERE id = ?",
@@ -442,19 +406,18 @@ def refresh_issue_turn(conn, item_id, *, at):
     actions = conn.execute("SELECT * FROM agent_action WHERE work_item_id = ? ORDER BY id DESC", (item_id,))
     result = _issue_turn(conn, item_id, {"state": item["github_state"]}, _open_escalations(conn, item_id), closing,
                          actions, agent_control(conn, item), _agent_mode(conn, item["source_id"]))
-    owner = owner_person_id(conn, item["project_id"]) if result.turn == "OWNER" else None
     conn.execute("""
-        UPDATE work_item SET state = ?, turn = ?, turn_person_id = ?,
+        UPDATE work_item SET state = ?, turn = ?, turn_person_id = NULL,
           changed_at = CASE WHEN state <> ? THEN max(changed_at, ?) ELSE changed_at END
         WHERE id = ?
-    """, (result.state, result.turn, owner, result.state, at, item_id))
+    """, (result.state, result.turn, result.state, at, item_id))
 
 
-def _observed_events(item, previous, payload, team, trusted):
+def _observed_events(item, previous, payload, people, trusted):
     def event(github_id, kind, raw, *, body="", actor=None):
         actor = actor or raw.get("user") or raw.get("actor") or {}
         actor_login = login(actor)
-        person_id, _ = team.get(actor_login, (None, False))
+        person_id = people.get(actor_login)
         return {"github_id": github_id, "kind": kind, "actor_raw": actor.get("login") or "",
                 "actor_person_id": person_id, "trusted": int(actor_login in trusted),
                 "body": body or raw.get("body") or "", "path": raw.get("path") or "",
@@ -494,7 +457,8 @@ def _belongs(item, owners):
     if item["kind"] == "REVIEW_OWED":
         return author not in owners and bool(owners.intersection(details.get("owner_logins", ())))
     field = "assignees" if item["kind"] == "PR" else "owner_logins"
-    return author in owners or any(assignee.lower() in owners for assignee in details.get(field, ()))
+    return (item["kind"] == "PR" and author in owners
+            or any(assignee.lower() in owners for assignee in details.get(field, ())))
 
 
 def _stale_escalations(conn, item, item_id, events, deleted, control, closing_pr, at, trusted):
@@ -552,7 +516,7 @@ def update_item(conn, source, row, payload, kind, owners, reviews, at, *, closin
     participants = assignees if kind != "REVIEW_OWED" else {
         login(person) for person in raw.get("requested_reviewers") or []} - {""}
     active = (review_owed(raw, owners) if kind == "REVIEW_OWED"
-              else author in owners or bool(owners & assignees))
+              else owner_issue(raw, owners) if is_issue else author in owners or bool(owners & assignees))
     github_state = row["state"].upper()
     if not previous and (github_state != "OPEN" or not active):
         return None
@@ -588,10 +552,10 @@ def update_item(conn, source, row, payload, kind, owners, reviews, at, *, closin
             "turn_person_id": previous["turn_person_id"] if previous else None, "details": json.dumps(details),
             "active": (owner_issue(raw, owners) if is_issue else owner_pull(raw, owners) if kind == "PR" else active)}
     item_id = upsert_item(conn, item)
-    team = _team(conn, source["project_id"])
+    people = _github_people(conn)
     trusted = trusted_logins(conn, source["project_id"], source["id"])
     if observed:
-        insert_events(conn, item_id, _observed_events(item, previous, payload, team, trusted))
+        insert_events(conn, item_id, _observed_events(item, previous, payload, people, trusted))
     events = _events(conn, item_id)
     control = state.controls(_controls(conn, item), paused=conn.execute(
         "SELECT 1 FROM setting WHERE key = 'agent_paused' AND lower(value) IN ('1', 'true', 'on', 'yes')"
@@ -622,32 +586,28 @@ def update_item(conn, source, row, payload, kind, owners, reviews, at, *, closin
     else:
         classification = state.State(github_state, "OWNER" if github_state == "OPEN" and active else "NOBODY")
     details["turn_reviewer"] = classification.reviewer
-    turn_person = team.get(classification.reviewer.lower(), (None, False))[0]
-    if classification.turn == "OWNER":
-        turn_person = owner_person_id(conn, source["project_id"])
+    turn_person = people.get(classification.reviewer.lower()) if classification.reviewer else None
     upsert_item(conn, dict(item, state=classification.state, turn=classification.turn,
                           turn_person_id=turn_person, details=json.dumps(details)))
     return classification
 
 _WORK_SCOPE = """SELECT w.*, s.key AS source_key, s.github_repo AS repository,
                        p.key AS project_key, p.name AS project, p.id AS project_id, ps.colour,
-                       coalesce(a.input_from, 'TEAM') AS input_from,
-                       coalesce(a.mode, 'OFF') AS agent_mode, person.display_name AS turn_person
+                       coalesce(a.mode, 'OFF') AS agent_mode
                 FROM work_item w JOIN source s ON s.id = w.source_id
                 JOIN project p ON p.id = s.project_id JOIN project_setting ps ON ps.project_id = p.id
-                LEFT JOIN source_agent a ON a.source_id = s.id LEFT JOIN person ON person.id = w.turn_person_id
+                LEFT JOIN source_agent a ON a.source_id = s.id
                 WHERE s.enabled AND p.state = 'ACTIVE' AND (? IS NULL OR p.key = ?)"""
 
 
 def _items(conn, project_key):
     items = []
-    owners_by_project = {}
+    owners, _ = owner_logins(conn)
+    if not owners:
+        return items
     for row in conn.execute(_WORK_SCOPE + " ORDER BY w.changed_at DESC, s.github_repo, w.number, w.kind",
                             (project_key, project_key)):
-        pid = row["project_id"]
-        if pid not in owners_by_project:
-            owners_by_project[pid] = owner_logins(conn, pid)[0]
-        if not _belongs(row, owners_by_project[pid]):
+        if not _belongs(row, owners):
             continue
         details = json.loads(row["details"])
         if not details.get("active") and (row["github_state"] == "OPEN" or row["kind"] == "REVIEW_OWED"):
@@ -658,7 +618,7 @@ def _items(conn, project_key):
 
 def _item_list(conn, project_key, predicate):
     return {"items": [item for item in _items(conn, project_key) if predicate(item)],
-            "reason": _scope_reason(conn, project_key)}
+            "reason": owner_logins(conn)[1]}
 
 
 def visible_item(conn, item_id):
@@ -707,7 +667,7 @@ def needs_you(conn, project_key=None, *, snapshot_id=None):
         ORDER BY g.date, p.key, g.key
     """, (snapshot_id, project_key, project_key))]
     rows = escalations + ready + owed + gates
-    return {"items": rows, "count": len(rows), "reason": _scope_reason(conn, project_key)}
+    return {"items": rows, "count": len(rows), "reason": owner_logins(conn)[1]}
 
 
 def _detail_items(conn, source_key, kind, number, project_key):
@@ -718,7 +678,7 @@ def _detail_items(conn, source_key, kind, number, project_key):
 def work_item_detail(conn, source_key, kind, number, *, project_key=None):
     candidates = _detail_items(conn, source_key, kind, number, project_key)
     if len(candidates) != 1:
-        reason = _scope_reason(conn, project_key)
+        reason = owner_logins(conn)[1]
         return {"item": None, "reason": reason or ("Choose a source unique to one project." if candidates else "Work item not found.")}
     item = candidates[0]
     item_id = item["id"]
@@ -728,7 +688,7 @@ def work_item_detail(conn, source_key, kind, number, *, project_key=None):
             "escalation": escalations[0] if escalations else None, "open_escalations": escalations,
             "escalation_history": [dict(e) for e in conn.execute("SELECT * FROM escalation WHERE work_item_id = ? ORDER BY id DESC", (item_id,))],
             "controls": _controls(conn, item), "details": item["details"], "reason": "",
-            "links": [link for link in _graph_links(conn, _current_snapshot(conn), _items(conn, None))
+            "links": [link for link in _work_links(conn)
                       if (item["source_id"], "PR" if item["kind"] == "REVIEW_OWED" else item["kind"], number) in endpoints(link)]}
 
 
@@ -736,22 +696,16 @@ def _current_snapshot(conn):
     return conn.execute("SELECT s.* FROM current_snapshot c JOIN snapshot s ON s.id = c.snapshot_id").fetchone()
 
 
+def _work_links(conn):
+    return [dict(row) for row in conn.execute("SELECT * FROM work_link WHERE gone_at IS NULL ORDER BY id")]
+
+
 def _graph_links(conn, snapshot, items):
-    stamp = snapshot["created_at"] if snapshot else ""
-    snapshot_links = [dict(row) for row in conn.execute("SELECT * FROM link WHERE snapshot_id = ? ORDER BY rowid",
-                                                       (snapshot["id"] if snapshot else None,))]
-    live = [dict(row) for row in conn.execute("SELECT * FROM work_link WHERE seen_at > ? OR gone_at > ? ORDER BY id", (stamp, stamp))]
     owner_keys = {(item["source_id"], item["kind"], item["number"]) for item in items if item["kind"] != "REVIEW_OWED"}
-    # A gone row is evidence that an empty replacement is newer, too.
-    newer = {key for link in live for key in endpoints(link) if key in owner_keys}
-    replacements = {}
-    if newer:
-        for row in conn.execute("SELECT * FROM work_link WHERE gone_at IS NULL ORDER BY id"):
-            if newer.intersection(endpoints(row)):
-                replacements[identity(row)] = dict(row)
-    for link in snapshot_links:
-        if not newer.intersection(endpoints(link)):
-            replacements.setdefault(identity(link), link)
+    replacements = {identity(row): row for row in _work_links(conn) if owner_keys.intersection(endpoints(row))}
+    for row in conn.execute("SELECT * FROM link WHERE snapshot_id = ? ORDER BY rowid", (snapshot["id"] if snapshot else None,)):
+        if not owner_keys.intersection(endpoints(row)):
+            replacements.setdefault(identity(row), dict(row))
     return list(replacements.values())
 
 
@@ -819,7 +773,7 @@ def graph_data(conn, project_key=None, scope="mine", open_only=True, show_gates=
             selected.add(start)
     return {"nodes": [node for key, node in nodes.items() if key in selected],
             "links": [edge for edge in edges if edge["source"] in selected and edge["target"] in selected],
-            "reason": _scope_reason(conn, project_key) if mine else ""}
+            "reason": owner_logins(conn)[1] if mine else ""}
 
 
 def work_href(item):

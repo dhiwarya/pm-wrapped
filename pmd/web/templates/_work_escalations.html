@@ -3,7 +3,7 @@
   <section class="card esc s12" id="escalation-{{ escalation.id }}">
     <div class="section-title">⚑ {{ escalation.kind_label }}</div>
     <h2 class="esc-q">{{ escalation.question }}</h2>
-    {% if escalation.reason %}<p class="esc-reason">{{ escalation.reason }}{% if escalation.team_href %} <a href="{{ escalation.team_href }}">Add them to the project team</a>. This closes the card and the agent applies their input at its next run.{% endif %}</p>{% endif %}
+    {% if escalation.reason %}<p class="esc-reason">{{ escalation.reason }}</p>{% endif %}
     {% if escalation.also_asked %}
     <p class="esc-label">Also asked</p>
     <ul class="esc-also">

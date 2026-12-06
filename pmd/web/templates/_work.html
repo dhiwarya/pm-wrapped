@@ -1,21 +1,15 @@
 {% from "_ui.html" import sticker %}
-{% from "_activity.html" import start_error %}
 
 {% macro work_reason(reason, scope, manual_scope) -%}
 {% if reason %}
-<p class="scope">{{ reason }} <a href="{{ with_query('/settings/project', p=scope.key if scope else '') }}">Project settings → Overview</a></p>
+<p class="scope">{{ reason }} <a href="{{ with_query('/settings/agent', p=scope.key if scope else '') }}">Agent settings</a></p>
 {% elif manual_scope %}
 <p class="scope">{{ scope.name }} has no enabled GitHub repositories. <a href="{{ with_query('/settings/project', p=scope.key, tab='sources') }}">Project settings → Sources</a></p>
 {% endif %}
 {%- endmacro %}
 
-{% macro check_now(action, scope_key, checking, busy, feed="TICK") -%}
-<div data-read-control="WORK">
-  <form method="post" action="{{ with_query(action, p=scope_key) }}" data-read-start="{{ feed }}" data-read-scope="{{ '' if feed == 'TICK' else scope_key }}">
-    <button type="submit" class="btn" data-read-button="Check now" data-reading-label="Checking…"{% if busy %} disabled{% endif %}>{{ "Checking…" if checking else "Check now" }}</button>
-  </form>
-  {{ start_error(scope_key) }}
-</div>
+{% macro service_status(status) -%}
+{% if status.service_running %}Agent service running · checked GitHub {{ status.service_poll_age }} s ago{% else %}Agent service not running{% endif %}
 {%- endmacro %}
 
 {% macro path_to_close(item) -%}

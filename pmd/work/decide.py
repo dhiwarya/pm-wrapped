@@ -101,7 +101,7 @@ def blocked_before_action(*, kind, fork, stacked, events, attempts, budget, max_
     if stacked and kind != "CHAT":
         return None
     if kind != "CHAT" and any(not event["trusted"] for event in events):
-        return "RULE", "R-W6 case 4", "An input came from outside the project team."
+        return "RULE", "R-W6 case 4", "An input is missing a GitHub login."
     if provider == "claude" and budget < 0.01:
         return "LIMIT", "R-W6 case 9", "The remaining action budget is below one cent."
     if kind != "CHAT" and attempts >= max_attempts:

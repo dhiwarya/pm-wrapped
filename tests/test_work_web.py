@@ -11,7 +11,6 @@ import pytest
 
 from pmd.data import hand, run as records, work
 from pmd.run import controller
-from pmd.web.present import outside_team_reason
 from .conftest import NOW, post
 
 API = "pmd-test-fixtures/widget-api"
@@ -38,9 +37,7 @@ def save_item(conn, source, kind, number, title, state, turn="OWNER", **fields):
 
 @pytest.fixture
 def saved_work(conn):
-    owner = hand.add_person(conn, "Mock Owner")
-    hand.set_setting(conn, "owner_person_id", str(owner))
-    hand.add_alias(conn, owner, "GITHUB", "mock-owner")
+    hand.set_setting(conn, "work_login", "mock-owner")
     pid = hand.create_project(conn, "WIDGET", "Widget project")
     other = hand.create_project(conn, "LAB", "Lab project")
     api = hand.add_source(conn, pid, GITHUB + API, key="api")
@@ -73,7 +70,8 @@ def saved_work(conn):
                    details={"additions": 19, "deletions": 3, "changed_files": 2,
                             "reviewers": [{"reviewer_raw": "mock-reviewer", "state": "CHANGES_REQUESTED"}]})
     save_item(conn, api, "PR", 12, "Ready widget export", "READY_TO_MERGE", url=GITHUB + API + "/pull/12")
-    save_item(conn, web, "PR", 13, "Widget layout review", "WAITING_REVIEW", "REVIEWER")
+    save_item(conn, web, "PR", 13, "Widget layout review", "WAITING_REVIEW", "REVIEWER",
+              details={"turn_reviewer": "mock-reviewer"}, turn_person_id=hand.add_person(conn, "Reviewer display name"))
     save_item(conn, web, "PR", 14, "Earlier widget merge", "MERGED", "NOBODY")
     save_item(conn, web, "PR", 15, "Widget agent refresh", "AGENT_WORKING", "AGENT")
     save_item(conn, web, "ISSUE", 21, "Widget slow load", "PR_OPEN", details={
@@ -126,7 +124,7 @@ def test_work_overview_matches_needs_you_and_sidebar(client, conn, saved_work):
     assert count == 4 and f"{count} things need you." in text and "Your work." in text
     assert "Which behaviour?" in text and "Gate needs your call" in text and "Pilot review" in text
     assert f'href="{GITHUB}{API}/pull/12"' in text and "Review widget caching" in text
-    assert "Pull requests read today 08:55 · Issues read today 08:50" in text and f"OFF on {API}, {WEB}" in text
+    assert "Agent service not running" in text and f"OFF on {API}, {WEB}" in text
     sidebar = text.split('id="page-sidebar"', 1)[1].split("</aside>", 1)[0]
     assert sidebar.index('href="/today?p=WIDGET"') < sidebar.index('href="/work/pulls?p=WIDGET"')
     assert sidebar.index('href="/timeline?p=WIDGET"') < sidebar.index('href="/graph?p=WIDGET"')
@@ -235,7 +233,7 @@ def test_attempt_limit_escalation_card(client, conn, saved_work, kind, limit, la
     assert "Today's attempt limit is reached." not in card
 
 
-def test_outside_team_escalation_links_to_team_and_input(client, conn, saved_work):
+def test_legacy_input_escalation_shows_the_input(client, conn, saved_work):
     item_id, event_id = conn.execute("SELECT work_item_id, id FROM work_event").fetchone()
     escalation_id = conn.execute(
         "INSERT INTO escalation (work_item_id, kind, rule, question, context, options, recommended, created_at) "
@@ -247,49 +245,11 @@ def test_outside_team_escalation_links_to_team_and_input(client, conn, saved_wor
     assert response.status_code == 200
     card = response.text.split(f'id="escalation-{escalation_id}"', 1)[1].split("</section>", 1)[0]
     body, details = card.split('<details class="esc-more">', 1)
-    assert '<a href="/settings/project?p=WIDGET&amp;tab=sources#project-team">Add them to the project team</a>' in body
-    assert "This closes the card and the agent applies their input at its next run." in body
-    assert "mock-reviewer is not on the project team." in body
+    assert "This repository now accepts input from anyone who can comment." in body
+    assert "project team" not in body
     assert "Details · 1 input" in details
     assert "<b>mock-reviewer</b> · Comment" in details
     assert f'<a class="src" href="{SOURCE}">Open on GitHub</a>' in details
-
-
-def test_open_outside_team_escalation_uses_current_source_setting(client, conn, saved_work):
-    item_id, event_id = conn.execute("SELECT work_item_id, id FROM work_event").fetchone()
-    question = "An input came from outside the project team."
-    escalation_id = conn.execute(
-        "INSERT INTO escalation (work_item_id, kind, rule, question, context, options, recommended, created_at) "
-        "VALUES (?, 'RULE', 'R-W6 case 4', ?, ?, ?, 0, ?)",
-        (item_id, question, json.dumps({"event_ids": [event_id]}), json.dumps(["Ignore this input"]), WHEN),
-    ).lastrowid
-    hand.save_source_agent(conn, saved_work, {"mode": "OFF", "input_from": "ANYONE"})
-
-    detail = client.get(PR + "?p=WIDGET").text
-    card = detail.split(f'id="escalation-{escalation_id}"', 1)[1].split("</section>", 1)[0]
-    for page in (card, client.get("/?p=WIDGET").text):
-        assert "This repository now accepts input from anyone who can comment." in page
-        assert question not in page
-    assert "mock-reviewer is not on the project team." not in card
-    assert "Add them to the project team" not in card
-
-
-@pytest.mark.parametrize(("authors", "kind", "author", "trusted", "reason"), [
-    (["mock-a"], "PR", "mock-opener", set(), "mock-a is not on the project team."),
-    (["mock-a", "mock-b"], "PR", "", set(), "mock-a and mock-b are not on the project team."),
-    (["mock-b", "Unknown", "mock-a", "mock-b", "", "mock-c"], "PR", "", set(),
-     "mock-b, mock-a and mock-c are not on the project team."),
-    (["mock-a", "mock-b", "mock-c", "mock-d", "mock-e", "mock-f"], "PR", "", set(),
-     "mock-a, mock-b, mock-c and 3 others are not on the project team."),
-    (["Unknown", ""], "PR", "mock-opener", set(), "The input came from someone outside the project team."),
-    ([], "ISSUE", "mock-opener", set(), "mock-opener is not on the project team."),
-    (["@Mock-A", "mock-b"], "PR", "", {"mock-a"}, "mock-b is not on the project team."),
-    (["@Mock-A", "Mock-B"], "PR", "", {"mock-a", "mock-b"}, "The input came from someone outside the project team."),
-    ([], "ISSUE", "@Mock-Opener", {"mock-opener"}, "The input came from someone outside the project team."),
-])
-def test_outside_team_reason(authors, kind, author, trusted, reason):
-    inputs = [{"author": name} for name in authors]
-    assert outside_team_reason(inputs, {"kind": kind, "author_raw": author}, trusted) == reason
 
 
 def test_agent_settings_validate_and_save(client, conn, saved_work):
@@ -309,12 +269,9 @@ def test_agent_settings_validate_and_save(client, conn, saved_work):
     assert json.loads(row["protected_paths"]) == ["docs/", "**/schema.yml"]
     assert (row["branch_prefix"], row["max_lines"], row["max_files"], row["check_network"]) == ("pmd/fixture/", 120, 6, 1)
     page = client.get("/settings/agent").text
-    assert "selected>ASK" in page and '<option value="TEAM" selected>Project team only</option>' in page
-    assert "Act on input from is not a valid choice." in post(client, endpoint, dict(fields, confirm="1", input_from="ALL")).text
-    assert "Agent source settings saved." in post(client, endpoint, dict(fields, confirm="1", input_from="ANYONE")).text
-    assert conn.execute("SELECT input_from FROM source_agent").fetchone()[0] == "ANYONE"
-    source_form = client.get("/settings/agent").text.split(f'action="{endpoint}"', 1)[1].split("</form>", 1)[0]
-    assert '<option value="ANYONE" selected>Anyone who can comment</option>' in source_form
+    assert "selected>ASK" in page and "Act on input from" not in page
+    assert "My work follows GitHub user mock-owner (the read token's user)." in page
+    source_form = page.split(f'action="{endpoint}"', 1)[1].split("</form>", 1)[0]
     for label in ("Merging", "Merge approved PRs", "Merge method", "Don't merge into",
                   "Wait after the approval (minutes)", "Delete the branch after merging", "Ask reviewers again after a fix",
                   "The GitHub write token needs Contents and Pull requests write access to merge and to ask for reviews."):
@@ -501,6 +458,9 @@ def test_reviews_links_to_github_and_to_owned_pr(client, saved_work):
     assert f'href="{GITHUB}{API}/pull/31" class="row lrow work-row"' in text
     assert 'href="/work/pulls/web/13?p=WIDGET" class="row lrow work-row"' in text
     assert "Your pull requests waiting on others" in text and "Ready widget export" not in text
+    overview = client.get("/?p=WIDGET").text
+    waiting = overview.split("Widget layout review", 1)[1].split("</div>", 1)[0]
+    assert "mock-reviewer" in waiting and "Reviewer display name" not in waiting
 
 
 def test_graph_svg_and_table_share_links(client, saved_work):
@@ -548,22 +508,16 @@ def test_local_model_link_opens_the_source_fact(client, conn, saved_work):
     assert source["quote"] in client.get(href).text
 
 
-def test_legacy_pulls_and_check_now(client, saved_work, monkeypatch):
+def test_legacy_pulls_redirect_and_check_now_is_removed(client, saved_work):
     response = client.get("/pulls?p=WIDGET&f=agent", follow_redirects=False)
     assert response.status_code == 303 and response.headers["location"] == "/work/pulls?p=WIDGET&f=agent"
-    commands = []
-    monkeypatch.setattr(client.app.state, "spawn", commands.append)
-    assert client.post("/work/check?p=WIDGET").status_code == 403
-    response = post(client, "/work/check?p=WIDGET")
-    assert commands == [["tick", "--trigger", "hand"]]
-    assert response.url.path == "/" and response.url.params["p"] == "WIDGET"
+    assert "Check now" not in client.get("/?p=WIDGET").text
+    assert post(client, "/work/check?p=WIDGET").status_code == 404
 
 
-def test_no_owner_and_no_login_reasons(client, conn):
+def test_empty_work_login_reason(client, conn):
     hand.create_project(conn, "OWNER", "Owner fixture")
-    text = client.get("/?p=OWNER").text
-    assert "Choose who My work tracks" in text and 'href="/settings/project?p=OWNER">Project settings → Overview' in text
-    owner = hand.add_person(conn, "Owner without alias")
+    owner = hand.add_person(conn, "Digest person")
     hand.set_setting(conn, "owner_person_id", str(owner))
-    for path in ("/", "/work/pulls", "/work/issues", "/work/reviews", "/graph"):
-        assert "Add a GitHub username for Owner without alias" in client.get(path).text
+    for path in ("/", "/work/pulls", "/work/issues", "/work/reviews", "/graph", "/settings/agent"):
+        assert "My work needs the GitHub read token; the agent service reads your GitHub login from it." in client.get(path).text

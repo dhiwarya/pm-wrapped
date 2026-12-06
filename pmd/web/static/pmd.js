@@ -259,13 +259,6 @@
       picks(field.dataset.all, document.getElementById(field.dataset.group)).forEach(box => { box.checked = field.checked; });
     }
     if (field.matches("[data-pick],[data-all]")) updateSelections();
-    if (field.matches('[name="owner_person_id"]') && field.form?.hasAttribute("data-my-work-settings")) {
-      const {person, login} = field.selectedOptions[0].dataset;
-      const username = field.form.elements.github_login;
-      field.form.elements.person_id.value = person;
-      username.value = login;
-      username.disabled = !person;
-    }
   });
 
   document.addEventListener("input", event => {
@@ -705,10 +698,6 @@
     if (confirmation && !window.confirm(confirmation)) return;
     const data = new FormData(form, event.submitter || undefined);
     if (form.hasAttribute("data-read-start")) { await startRead(form, data); return; }
-    if (form.hasAttribute("data-my-work-settings")) {
-      const initialLogin = form.elements.owner_person_id.selectedOptions[0]?.dataset.login;
-      if (data.get("github_login") === initialLogin) data.delete("github_login");
-    }
     if (form.hasAttribute("data-agent-source") && ["ASK", "AUTO"].includes(data.get("mode"))) {
       const mode = data.get("mode");
       const merge = data.get("merge_approved") === "1" ? " It may also merge approved PRs." : "";

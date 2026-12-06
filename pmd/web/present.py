@@ -569,7 +569,7 @@ def work_rows(conn, now, items):
         details = item["details"]
         reviewers = ", ".join(dict.fromkeys(r["reviewer_raw"] for r in details.get("reviewers", ()) if r["reviewer_raw"]))
         turn = {"OWNER": "You", "AGENT": "Agent", "NOBODY": "Nobody",
-                "REVIEWER": item["turn_person"] or details.get("turn_reviewer") or "Reviewer"}[item["turn"]]
+                "REVIEWER": details.get("turn_reviewer") or "Reviewer"}[item["turn"]]
         closing = details.get("closing_pr")
         action = pushed.get(item["id"])
         agent_last = bool(action and (
@@ -648,30 +648,8 @@ def work_gate_tags(conn, now, projects):
     return tags
 
 
-def work_read_times(conn, project_key):
-    stamps = dict(conn.execute("""
-        SELECT c.part, max(c.read_at) FROM current_snapshot cs
-        JOIN source_checkpoint c ON c.snapshot_id = cs.snapshot_id
-        JOIN source s ON s.id = c.source_id JOIN project p ON p.id = s.project_id
-        WHERE c.part IN ('PULLS', 'ISSUES') AND c.read_at <> '' AND s.enabled AND s.github_repo <> ''
-          AND p.state = 'ACTIVE' AND (? IS NULL OR p.key = ?)
-        GROUP BY c.part
-    """, (project_key, project_key)))
-    if len(stamps) < 2:
-        # Older baselines recorded GitHub reads on the run, before feed checkpoints.
-        legacy = conn.execute("""
-            SELECT max(r.started_at) FROM run r JOIN run_source rs ON rs.run_id = r.id
-            JOIN source s ON s.id = rs.source_id JOIN project p ON p.id = s.project_id
-            WHERE r.feed = 'BASELINE' AND r.result IN ('OK', 'PARTIAL') AND rs.github_read
-              AND s.enabled AND s.github_repo <> '' AND p.state = 'ACTIVE' AND (? IS NULL OR p.key = ?)
-        """, (project_key, project_key)).fetchone()[0]
-        for part in ("PULLS", "ISSUES"):
-            stamps.setdefault(part, legacy)
-    return stamps
-
-
-def work_escalation_question(row, item):
-    if row.get("rule") == "R-W6 case 4" and item["input_from"] == "ANYONE":
+def work_escalation_question(row):
+    if row.get("rule") == "R-W6 case 4":
         return "This repository now accepts input from anyone who can comment."
     return row["question"]
 
@@ -698,20 +676,17 @@ def work_overview(conn, now, scope):
             if entry["kind"] == "ESCALATION" and item["kind"] != "REVIEW_OWED":
                 escalation = entry["escalation"]
                 url = f"{work.work_href(item)}#escalation-{escalation['id']}"
-                entry = dict(entry, escalation=dict(escalation, question=work_escalation_question(escalation, item)))
+                entry = dict(entry, escalation=dict(escalation, question=work_escalation_question(escalation)))
             entry = dict(entry, ref=work_ref(item["repository"], item["number"]), url=url)
         rows.append(entry)
     prs = sorted(filter(open_work, lists["pulls"]["items"]), key=lambda item: PR_ORDER.get(item["state"], len(PR_ORDER)))
-    tz = zone(conn)
-    reads = {part.lower(): f"read {when_text(stamp, tz, now)}" if stamp else "not yet read"
-             for part, stamp in work_read_times(conn, project_key).items()}
     modes = {}
     for source in work_sources(conn, project_key):
         modes.setdefault(source["mode"], []).append(source["repository"])
     projects = [scope] if scope else hand.list_projects(conn, ("ACTIVE",))
     return {"day_text": full_date(today(conn, now)), "needs_count": need["count"], "needs_rows": rows,
             "agent_paused": hand.get_setting(conn, "agent_paused", "0").lower() in ("1", "true", "on", "yes"),
-            "reason": need["reason"], "reads": reads,
+            "reason": need["reason"],
             "modes": [f"{mode} on {', '.join(repos)}" for mode, repos in modes.items()],
             "pull_rows": work_rows(conn, now, prs),
             "issue_rows": work_rows(conn, now, list(filter(open_work, lists["issues"]["items"]))),
@@ -724,7 +699,6 @@ def agent_settings(conn, config, project_key):
 
     sources = conn.execute("""
         SELECT s.id, s.github_repo, p.name AS project, coalesce(a.mode, 'OFF') AS mode,
-               coalesce(a.input_from, 'TEAM') AS input_from,
                coalesce(a.check_command, '') AS check_command, coalesce(a.protected_paths, '[]') AS protected_paths,
                coalesce(a.branch_prefix, 'pmd/') AS branch_prefix, coalesce(a.max_lines, 200) AS max_lines,
                coalesce(a.max_files, 10) AS max_files, coalesce(a.check_network, 0) AS check_network,
@@ -741,7 +715,9 @@ def agent_settings(conn, config, project_key):
     model = work.agent_model(conn)
     cli_status, isolation_error = codex_editor.status(config, model["provider"])
     suggestions = dict(codex=work.AGENT_MODEL_DEFAULTS["model"], claude=config.claude_model or "")
-    return {"agent_sources": [dict(row, protected_paths="\n".join(json.loads(row["protected_paths"])),
+    owners, reason = work.owner_logins(conn)
+    return {"work_login": next(iter(owners), ""), "work_login_reason": reason,
+            "agent_sources": [dict(row, protected_paths="\n".join(json.loads(row["protected_paths"])),
                                   merge_exclude_bases="\n".join(json.loads(row["merge_exclude_bases"]))) for row in sources],
             "agent_limits": limits,
             "agent_model": model, "model_suggestions": suggestions, "agent_cli_status": cli_status,
@@ -821,23 +797,7 @@ def work_escalation_inputs(context, events):
     return inputs
 
 
-def outside_team_reason(inputs, item, trusted):
-    names = list(dict.fromkeys(author for entry in inputs if (author := entry["author"]) and author != "Unknown"))
-    if not names and item["kind"] == "ISSUE" and (author := item.get("author_raw")):
-        names = [author]
-    names = [name for name in names if name.lower().removeprefix("@") not in trusted]
-    if not names:
-        return "The input came from someone outside the project team."
-    if len(names) == 1:
-        return f"{names[0]} is not on the project team."
-    if len(names) > 4:
-        people = f"{', '.join(names[:3])} and {len(names) - 3} others"
-    else:
-        people = f"{', '.join(names[:-1])} and {names[-1]}"
-    return f"{people} are not on the project team."
-
-
-def work_escalation(conn, row, events, item, trusted, artifact):
+def work_escalation(conn, row, events, artifact):
     context = json.loads(row["context"])
     options = work.escalation_options(row)
     kind, rule, prepared = row["kind"], row["rule"], row["prepared"]
@@ -859,13 +819,7 @@ def work_escalation(conn, row, events, item, trusted, artifact):
     inputs = work_escalation_inputs(context, events)
     kind_label = ESCALATION_KIND_LABELS.get(kind, kind.replace("_", " ").capitalize())
     reason = ESCALATION_REASONS.get(rule, "")
-    team_href = ""
-    if rule == "R-W6 case 4" and item["input_from"] == "TEAM":
-        reason = outside_team_reason(inputs, item, trusted)
-        project_key = item.get("project_key")
-        project_query = f"p={url_quote(project_key, safe='')}&" if project_key else ""
-        team_href = f"/settings/project?{project_query}tab=sources#project-team"
-    elif rule == "R-W8":
+    if rule == "R-W8":
         if kind == "UNSURE":
             kind_label = "Attempt limit"
         tries = "one try" if queue.attempt_limit(conn) == 1 else "two tries"
@@ -878,9 +832,9 @@ def work_escalation(conn, row, events, item, trusted, artifact):
                 source_urls=list(dict.fromkeys(url for value in urls if isinstance(value, str) and (url := https_url(value)))),
                 editable=kind in ("PLAN", "CLOSE", "QUESTION"),
                 prepared="" if prepared.endswith(("/diff.patch", "/check.log")) else prepared,
-                kind_label=kind_label, question=work_escalation_question(row, item),
-                reason=reason, team_href=team_href, choices=choices, instruction=instruction,
-                also_asked=[work_escalation_question(case, item) for case in context.get("cases", ())
+                kind_label=kind_label, question=work_escalation_question(row),
+                reason=reason, choices=choices, instruction=instruction,
+                also_asked=[work_escalation_question(case) for case in context.get("cases", ())
                             if (case.get("question") or "").strip()],
                 inputs=inputs, head_short=context.get("head_sha", "")[:7])
 
@@ -901,10 +855,8 @@ def work_chat(conn, item):
     }
 
 
-def work_escalations(conn, item, rows, events, artifact):
-    trusted = (work.trusted_logins(conn, item["project_id"], item["source_id"])
-               if any(row["rule"] == "R-W6 case 4" for row in rows) else set())
-    return [work_escalation(conn, row, events, item, trusted, artifact) for row in rows]
+def work_escalations(conn, rows, events, artifact):
+    return [work_escalation(conn, row, events, artifact) for row in rows]
 
 
 def work_detail(conn, now, detail, artifact):
@@ -962,7 +914,7 @@ def work_detail(conn, now, detail, artifact):
                              doubt_links=doubt_links[action["id"]]))
     activity.sort(key=lambda entry: (datetime.fromisoformat(entry["at"]), entry["id"]), reverse=True)
     events = {str(event["id"]): event for event in detail["events"]}
-    escalations = work_escalations(conn, item, detail["open_escalations"], events, artifact)
+    escalations = work_escalations(conn, detail["open_escalations"], events, artifact)
     owners, _ = work.owner_logins(conn, item["project_id"])
     chat = work_chat(conn, item) if work.chat_available(dict(item, mode=item["agent_mode"]), owners) else None
     return {"item": item, "links": links, "activity": activity, "escalations": escalations, "closing_url": closing_url,
@@ -1033,17 +985,14 @@ def build_project(conn: sqlite3.Connection, project: sqlite3.Row, now: datetime)
     sources = hand.list_sources(conn, project["id"])
     reads = views.last_source_reads(conn, project["id"])
     team = hand.project_team_details(conn, project["id"])
-    team_ids = {member["id"] for member in team}
     return {
         "project": project, "tile": COLOUR_TILE[project["colour"]], "day": day, "gates": gate_views, "closed": closed,
         "tasks": tasks, "late_count": sum(1 for t in tasks if t["late"]), "holidays": hand.list_holidays(conn, project["id"]),
         "global_holidays": hand.list_holidays(conn), "people": hand.list_people(conn), "link_kinds": LINK_WORD,
         "sources": [{"row": s, "read": reads.get(s["id"]), "read_when": when_text(reads[s["id"]]["commit_date"], tz, now) if s["id"] in reads and reads[s["id"]]["commit_date"] else ""} for s in sources],
         "setting": hand.project_setting(conn, project["id"]),
-        "team": team, "other_people": [person for person in hand.people_with_projects(conn) if person["id"] not in team_ids],
+        "team": team,
         "onboardings": views.onboardings(conn, project["id"])[:5],
-        "default_owner": hand.person_with_github(conn, work.owner_person_id(conn)),
-        "work_owner": hand.person_with_github(conn, work.owner_person_id(conn, project["id"])),
         "open_proposals": views.open_proposal_count(conn, project["id"]),
     }
 
