@@ -246,20 +246,17 @@ def checks_state(gh: ReadOnlyGitHub, repo: str, sha: str) -> str:
 
 
 def _work_comments(gh, repo, number, record, *, pull=False):
+    # Read the whole lists rather than checking each known comment on its own: with ETags an
+    # unchanged list costs one conditional request per 100 comments, and a known comment that
+    # is missing from its list was deleted.
     prefix = f"/repos/{repo}"
-    params = {"since": record["checked_at"]} if record.get("checked_at") else None
-    fields = {"comments": (f"{prefix}/issues/{number}/comments", f"{prefix}/issues/comments")}
+    fields = {"comments": f"{prefix}/issues/{number}/comments"}
     if pull:
-        fields["review_comments"] = (f"{prefix}/pulls/{number}/comments", f"{prefix}/pulls/comments")
-    answers = {field: gh.paged(path, params, max_pages=None) for field, (path, _) in fields.items()}
-    deleted = []
-    for field, comment_id in record.get("verify_comments", ()):
-        if field not in fields or any(str(c.get("id")) == comment_id for c in answers[field]):
-            continue
-        try:
-            answers[field].append(gh.json(f"{fields[field][1]}/{comment_id}"))
-        except GitHubNotFound:
-            deleted.append(f"{field}:{comment_id}")
+        fields["review_comments"] = f"{prefix}/pulls/{number}/comments"
+    answers = {field: gh.paged(path, max_pages=None) for field, path in fields.items()}
+    seen = {(field, str(comment.get("id"))) for field, comments in answers.items() for comment in comments}
+    deleted = [f"{field}:{comment_id}" for field, comment_id in (record or {}).get("verify_comments", ())
+               if field in fields and (field, str(comment_id)) not in seen]
     return {**answers, "deleted_inputs": deleted}
 
 

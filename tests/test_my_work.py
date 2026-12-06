@@ -114,8 +114,7 @@ def test_service_publishes_work_and_links_independently_of_baseline(conn, source
     run("agent", 45)
     assert conn.execute("SELECT count(*) FROM work_event").fetchone()[0] == starting_events
     requests = mock["requests"]
-    assert any(path.endswith("/pulls/12/comments") and params["since"] == mine[0]["checked_at"]
-               for path, params, _ in requests if "since" in params)
+    assert any(path.endswith("/pulls/12/comments") and "since" not in params for path, params, _ in requests)
     assert len([1 for path, _, _ in requests if path.endswith("/issues/1/sub_issues")]) == 1
 
 
@@ -182,15 +181,14 @@ def test_service_keeps_fetched_comments_separate_from_pm_counts(conn, source):
             (r["from_kind"], r["from_number"], r["to_kind"], r["to_number"], r["src_url"])
             for r in conn.execute("SELECT * FROM work_link WHERE kind = 'REFERENCES' AND gone_at IS NULL")
         }
-        # Later comment polls return only changes since the previous observation.
-        for path in ("/issues/1/comments", "/issues/12/comments", "/pulls/12/comments"):
-            answers[ROOT + path] = ([], None)
         if minute == 0:
             issues = answers[ROOT + "/issues"][0]
             issues[0]["updated_at"] = "2026-11-25T02:25:00Z"
             answers[ROOT + "/issues"] = (issues, '"changed-comment-count"')
-    assert any(path == ROOT + "/issues/1/comments" and params.get("since") == work.stamp(WED)
-               for path, params, _ in mock["requests"])
+    # Comment lists are read whole (ETag-cached), never one known comment at a time.
+    issue_reads = [params for path, params, _ in mock["requests"] if path == ROOT + "/issues/1/comments"]
+    assert len(issue_reads) >= 2 and not any("since" in params for params in issue_reads)
+    assert not any("/issues/comments/" in path or "/pulls/comments/" in path for path, _, _ in mock["requests"])
 
 
 def test_escalation_stales_on_deleted_input_and_work_remains_after_close(conn, source):
